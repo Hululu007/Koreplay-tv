@@ -1,0 +1,41 @@
+name: 清理原生版分支残留
+on:
+  push:
+    branches: [feiplay-tv]
+    paths: [.github/workflows/cleanup-native.yml]
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 清理旧版残留并补齐图片
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/assets.zip "https://muse.ai/files/1542537692268182/1684525073169914/szry3or4ygd41elgcy7lzq3t/cleanup-assets.zip"
+          unzip -o -q /tmp/assets.zip -d /tmp/assets
+          git clone --depth 1 --branch feiplay-tv "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" work
+          cd work
+          sort -u /tmp/assets/keep.txt > /tmp/keep.txt
+          git ls-files | sort > /tmp/all.txt
+          comm -23 /tmp/all.txt /tmp/keep.txt > /tmp/delete.txt
+          comm -13 /tmp/all.txt /tmp/keep.txt > /tmp/missing.txt
+          echo "tracked=$(wc -l < /tmp/all.txt) keep=$(wc -l < /tmp/keep.txt) delete=$(wc -l < /tmp/delete.txt) missing=$(wc -l < /tmp/missing.txt)"
+          cat /tmp/missing.txt
+          test "$(wc -l < /tmp/missing.txt)" -eq 2
+          grep -qx 'app/src/main/res/drawable-nodpi/tmdb_rating_marks.png' /tmp/missing.txt
+          grep -qx 'app/src/main/res/mipmap-xxxhdpi/ic_launcher.png' /tmp/missing.txt
+          d=$(wc -l < /tmp/delete.txt); test "$d" -ge 800 -a "$d" -le 1100
+          grep -q '^app-mobile/' /tmp/delete.txt
+          ! grep -q '^app/' /tmp/delete.txt
+          tr '\n' '\0' < /tmp/delete.txt | xargs -0 git rm -q --
+          mkdir -p app/src/main/res/drawable-nodpi app/src/main/res/mipmap-xxxhdpi
+          cp /tmp/assets/tmdb_rating_marks.png app/src/main/res/drawable-nodpi/
+          cp /tmp/assets/ic_launcher.png app/src/main/res/mipmap-xxxhdpi/
+          git add -A
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m '清理旧版残留，只留原生版整树并补齐图片'
+          git push origin HEAD:feiplay-tv
+          echo "final tracked: $(git ls-files | wc -l)"
