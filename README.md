@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="https://ingriddaleusag-dotcom.github.io/Koreplay-site/"><strong>官方网站</strong></a> ·
-  <a href="https://github.com/wentuo121/Koreplay/releases/latest/download/FeiPlay-TV-v1.6.1.apk"><strong>下载安装包</strong></a> ·
+  <a href="https://github.com/wentuo121/Koreplay/releases/latest/download/FeiPlay-TV-v1.6.1.apk"><strong>下载 FeiPlay TV 安装包</strong></a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#功能概览">功能概览</a> ·
   <a href="#常见问题">常见问题</a> ·
