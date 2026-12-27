@@ -33,7 +33,7 @@
 
 准备一台 **Android 8.0 及以上的 ARM 手机或平板**，以及你有权使用的媒体接口。Koreplay 不内置媒体源，也不托管或分发影视及直播内容。
 
-1. **安装本体。** 从 [GitHub Releases](https://github.com/ingriddaleusag-dotcom/Koreplay-site/releases) 下载并安装文件名含 `mobile-universal` 的 `.apk`。同一个 APK 兼容 ARM32 和 ARM64。
+1. **安装本体。** 从 [GitHub Releases](https://github.com/wentuo121/Koreplay/releases) 下载并安装`FeiPlay-v1.6.1.apk`（原生骨架版）。
 2. **连接插件市场。** 首次打开应用，点「文件管理」旁的「插件管理」→「浏览插件市场」→「添加 JSON 市场源」。粘贴以下地址，点「保存并连接」。
 
    ```text
