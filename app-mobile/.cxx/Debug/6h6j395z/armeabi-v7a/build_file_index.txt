@@ -1,1 +1,0 @@
-/home/hatch/workspace/koreplay-tv/Koreplay/app-mobile/src/main/cpp/CMakeLists.txt

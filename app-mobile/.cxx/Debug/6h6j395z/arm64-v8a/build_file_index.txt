@@ -1,1 +1,0 @@
-/home/hatch/workspace/feiplay-tv-fluent/app-mobile/src/main/cpp/CMakeLists.txt
