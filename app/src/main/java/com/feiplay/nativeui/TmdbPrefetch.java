@@ -235,7 +235,8 @@ final class TmdbPrefetch {
             JSONArray logos = images.optJSONArray("logos");
             if (logos != null) for (int i = 0; i < logos.length(); i++) {
                 JSONObject o = logos.optJSONObject(i);
-                if (o == null || o.optString("file_path", "").isEmpty()) continue;
+                if (o == null || o.optString("file_path", "").isEmpty()
+                        || o.optString("file_path", "").toLowerCase(java.util.Locale.ROOT).endsWith(".svg")) continue;
                 double aspect = o.optDouble("aspect_ratio", 1);
                 double score = o.optDouble("vote_average", 0) * 10
                         + o.optInt("width", 0) / 1000.0

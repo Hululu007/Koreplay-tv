@@ -95,6 +95,14 @@ public class Movie implements Serializable {
                 public String urls;
                 public List<InfoBean> beanList;
 
+                /** 站源工具伪线路判定（如「摸鱼弹幕搜索」）：不是播放源，全局删
+                 *  （Koh 2026-12-27）。归一化后判，空格/零宽/符号隔开也挡得住。 */
+                public static boolean isToolFlag(String flag) {
+                    if (flag == null) return false;
+                    String n = flag.replaceAll("[\\s\\u200b\\u200c\\u200d\\ufeff\\u00a0·・\\-_|/\\\\()（）\\[\\]【】:：,，.。!！?？'\"“”‘’]", "");
+                    return n.contains("摸鱼") || n.contains("弹幕搜索");
+                }
+
                 public static class InfoBean implements Serializable {
                     public String name;
                     public String url;

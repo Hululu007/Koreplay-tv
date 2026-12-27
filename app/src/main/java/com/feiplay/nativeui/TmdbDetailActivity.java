@@ -397,14 +397,23 @@ public class TmdbDetailActivity extends TvActivity {
         topLogoIv.setScaleType(ImageView.ScaleType.FIT_START);
         topLogoIv.setAdjustViewBounds(true);
         topLogoIv.setVisibility(View.GONE);
-        LinearLayout.LayoutParams tllp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 28));
-        tllp.leftMargin = Ui.dp(this, 8);
-        top.addView(topLogoIv, tllp);
-        LinearLayout.LayoutParams ttlp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        ttlp.leftMargin = Ui.dp(this, style2 ? 8 : 14);
-        top.addView(topTitle, ttlp);
+        // 样式二左上剧名/艺术字小logo不要（Koh 2026-12-27），hero大字保留；
+        // 顶栏只留返回+弹性空位+右上预告。样式一顶栏剧名照旧。
+        if (!style2) {
+            LinearLayout.LayoutParams tllp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 28));
+            tllp.leftMargin = Ui.dp(this, 8);
+            top.addView(topLogoIv, tllp);
+            LinearLayout.LayoutParams ttlp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            ttlp.leftMargin = Ui.dp(this, 14);
+            top.addView(topTitle, ttlp);
+        } else {
+            topTitle.setVisibility(View.GONE);
+            topLogoIv.setVisibility(View.GONE);
+            top.addView(new View(this), new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
         syncTopTitle();
         if (style2) {
             // 样式二右上预告钮 40dp（照 A Style2NavButton）
@@ -434,10 +443,34 @@ public class TmdbDetailActivity extends TvActivity {
             top.addView(trailerBtn, new LinearLayout.LayoutParams(
                     Ui.dp(this, 40), Ui.dp(this, 40)));
         }
+        if (style2) {
+            // 右上角摸鱼标若是背景图自带水印，顶栏摘孩子摘不掉：右上角
+            // 渐变压暗盖住该区域（预告钮在顶栏层、盖在其上不受影响）。
+            View corner = new View(this);
+            corner.setBackground(new android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{Color.TRANSPARENT, Color.argb(190, 17, 22, 27)}));
+            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                    Ui.dp(this, 190), Ui.dp(this, 76));
+            clp.gravity = Gravity.TOP | Gravity.END;
+            root.addView(corner, clp);
+        }
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         topLp.gravity = Gravity.TOP;
         root.addView(top, topLp);
+        // 右上摸鱼标全局删（Koh 2026-12-27 真机：预告圆钮旁鱼形标）：
+        // 本仓顶栏只建返回/剧名/logo/预告，鱼标来路不在本仓；绘制前强制
+        // 顶栏只许这四件，多出的孩子画出来之前摘掉，预告钮不动、不闪现。
+        top.getViewTreeObserver().addOnPreDrawListener(() -> {
+            for (int i = top.getChildCount() - 1; i >= 0; i--) {
+                View c = top.getChildAt(i);
+                if (c != backBtn && c != topTitle && c != topLogoIv && c != trailerBtn
+                        && c.getClass() != View.class)
+                    top.removeViewAt(i);
+            }
+            return true;
+        });
 
         overlay = new FrameLayout(this);
         overlay.setBackgroundColor(pageColor);
@@ -465,19 +498,17 @@ public class TmdbDetailActivity extends TvActivity {
                 ? (style2 ? "" : poster) : backdrop;
         if (url != null && url.equals(appliedBackdrop)) return;
         appliedBackdrop = url;
-        Object model = Ui.picModel(url);
-        if (model == null) {
-            Glide.with(this).clear(backdropIv);
+        if (url == null || url.isEmpty()) {
+            backdropIv.setTag(null);
             backdropIv.setImageDrawable(
                     new android.graphics.drawable.ColorDrawable(pageColor));
             return;
         }
-        Glide.with(this).load(model)
-                .override(Ui.dp(this, 960), Ui.dp(this, 540))
-                .placeholder(backdropIv.getDrawable() != null
-                        ? backdropIv.getDrawable()
-                        : new android.graphics.drawable.ColorDrawable(pageColor))
-                .dontAnimate().centerCrop().into(backdropIv);
+        // 直连加载（与 TMDB API 同路）；全失败清标记，下次重建行重试，
+        // 不再一次失败永久蓝空。
+        Ui.loadDirectImage(this, backdropIv, url,
+                Ui.dp(this, 960), Ui.dp(this, 540),
+                () -> appliedBackdrop = null);
         // 样式二页底固定 S2_PAGE，不取色换底（取色把底换成图色，
         // 与窗口/渐变对不上就是蓝空）；取色只样式一。
         if (!style2) samplePageColor(url);
@@ -597,9 +628,12 @@ public class TmdbDetailActivity extends TvActivity {
                                 tmdbGet(HeroArt.detailPath(isMovie, tmdbId)));
                     }
                     final JSONObject detailJson = d;
+                    // 大 JSON（演职/图片/预告/推荐）遍历解析在 io 线程做完，
+                    // 主线程只刷界面；旧版 parseDetail 在 main.post 里跑，
+                    // 进页卡一帧就是它。代次过期不解析，免得污染新一轮字段。
+                    if (gen == generation) parseDetail(detailJson);
                     main.post(() -> {
                         if (gen != generation || isFinishing()) return;
-                        parseDetail(detailJson);
                         detailLoaded = true;
                         if (!isMovie) selectedSeason = pickFeaturedSeason();
                         notice = "";
@@ -814,7 +848,8 @@ public class TmdbDetailActivity extends TvActivity {
             double bs = -1, bzs = -1;
             if (logos != null) for (int i = 0; i < logos.length(); i++) {
                 JSONObject o = logos.optJSONObject(i);
-                if (o == null || o.optString("file_path", "").isEmpty()) continue;
+                if (o == null || o.optString("file_path", "").isEmpty()
+                        || o.optString("file_path", "").toLowerCase(java.util.Locale.ROOT).endsWith(".svg")) continue;
                 double aspect = o.optDouble("aspect_ratio", 1);
                 double score = o.optDouble("vote_average", 0) * 10
                         + o.optInt("width", 0) / 1000.0
@@ -1061,6 +1096,38 @@ public class TmdbDetailActivity extends TvActivity {
         if (id == null || !id.matches("tt[0-9]+")) return;
         final int gen = generation;
         io.execute(() -> {
+            // 家长指导缓存：旧版每次进样式二都现拉 IMDb GraphQL。
+            // 有结果缓存 7 天，空结果缓存 1 天（防无指导的片每次重试）。
+            try {
+                String rawCache = Hawk.get("tmdbParentalGuideCache", "");
+                if (rawCache != null && !rawCache.isEmpty()) {
+                    JSONObject hit = new JSONObject(rawCache).optJSONObject(id);
+                    if (hit != null) {
+                        long age = System.currentTimeMillis() - hit.optLong("at", 0);
+                        JSONArray cachedRows = hit.optJSONArray("rows");
+                        boolean hasRows = cachedRows != null && cachedRows.length() > 0;
+                        if (age >= 0 && age < (hasRows ? 7L : 1L) * 24 * 3600_000L) {
+                            if (!hasRows) return;
+                            List<String[]> cached = new ArrayList<>();
+                            for (int i = 0; i < cachedRows.length(); i++) {
+                                JSONArray r = cachedRows.optJSONArray(i);
+                                if (r != null && r.length() >= 4)
+                                    cached.add(new String[]{r.optString(0), r.optString(1),
+                                            r.optString(2), r.optString(3)});
+                            }
+                            if (!cached.isEmpty()) {
+                                main.post(() -> {
+                                    if (gen != generation || isFinishing()) return;
+                                    parentalGuide.clear();
+                                    parentalGuide.addAll(cached);
+                                    rebuildRows();
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             try {
                 JSONObject payload = new JSONObject()
                         .put("operationName", "TitleParentalGuide")
@@ -1095,7 +1162,7 @@ public class TmdbDetailActivity extends TvActivity {
                 if (!id.equals(titleObj.optString("id"))) return;
                 JSONObject guide = titleObj.optJSONObject("parentsGuide");
                 JSONArray cats = guide == null ? null : guide.optJSONArray("categories");
-                if (cats == null) return;
+                if (cats == null) { saveParentalGuideCache(id, null); return; }
                 String[][] order = {{"NUDITY", "性与裸露"}, {"VIOLENCE", "暴力与血腥"},
                         {"PROFANITY", "粗俗语言"}, {"ALCOHOL", "烟酒与药物"},
                         {"FRIGHTENING", "惊悚与紧张"}};
@@ -1128,7 +1195,8 @@ public class TmdbDetailActivity extends TvActivity {
                     String[] v = found.get(pair[0]);
                     if (v != null) out.add(new String[]{pair[1], v[0], v[1], v[2]});
                 }
-                if (out.isEmpty()) return;
+                if (out.isEmpty()) { saveParentalGuideCache(id, null); return; }
+                saveParentalGuideCache(id, out);
                 main.post(() -> {
                     if (gen != generation || isFinishing()) return;
                     parentalGuide.clear();
@@ -1137,6 +1205,25 @@ public class TmdbDetailActivity extends TvActivity {
                 });
             } catch (Throwable ignored) {}
         });
+    }
+
+    /** 家长指导落缓存（io 线程调用）：按 imdb id 存 {at, rows}，超 60 条清旧。 */
+    private void saveParentalGuideCache(String id, List<String[]> rows) {
+        try {
+            String raw = Hawk.get("tmdbParentalGuideCache", "");
+            JSONObject map = raw == null || raw.isEmpty()
+                    ? new JSONObject() : new JSONObject(raw);
+            if (map.length() > 60) map = new JSONObject();
+            JSONArray arr = new JSONArray();
+            if (rows != null) for (String[] r : rows) {
+                JSONArray row = new JSONArray();
+                for (String v : r) row.put(v == null ? "" : v);
+                arr.put(row);
+            }
+            map.put(id, new JSONObject()
+                    .put("at", System.currentTimeMillis()).put("rows", arr));
+            Hawk.put("tmdbParentalGuideCache", map.toString());
+        } catch (Throwable ignored) {}
     }
 
     private void parseWorks(JSONObject obj, List<Work> out) {
@@ -1343,8 +1430,8 @@ public class TmdbDetailActivity extends TvActivity {
             } catch (Throwable ignored) {}
             final boolean success = ok;
             main.post(() -> {
-                if (gen != generation || isFinishing()) return;
                 seasonLoading = false;
+                if (gen != generation || isFinishing()) return;
                 seasonLoadingNumber = -1;
                 // 失败不缓存空集：重选该季还能重试，不永久「暂无分集」
                 if (success) seasonEpisodes.put(number, eps);
@@ -1399,16 +1486,24 @@ public class TmdbDetailActivity extends TvActivity {
 
     private void syncTopTitle() {
         if (topTitle == null) return;
+        if (style2) { // 左上剧名不要，恒隐藏（hero大字不动）
+            topTitle.setVisibility(View.GONE);
+            if (topLogoIv != null) topLogoIv.setVisibility(View.GONE);
+            return;
+        }
         topTitle.setText(displayTitle());
         boolean showLogo = style2 && logo != null && !logo.isEmpty() && topLogoIv != null;
         if (showLogo) {
             if (!logo.equals(topLogoUrl)) {
                 topLogoUrl = logo;
-                Object model = Ui.picModel(logo);
-                if (model != null) Glide.with(this).load(model)
-                        .override(Ui.dp(this, 200), Ui.dp(this, 56))
-                        .placeholder(topLogoIv.getDrawable())
-                        .dontAnimate().fitCenter().into(topLogoIv);
+                Ui.loadDirectImage(this, topLogoIv, logo,
+                        Ui.dp(this, 200), Ui.dp(this, 56), () -> {
+                            // logo 图挂了恢复文字标题，不留双不见
+                            topLogoUrl = null;
+                            topLogoIv.setVisibility(View.GONE);
+                            topTitle.setAlpha(1f);
+                            topTitle.setVisibility(View.VISIBLE);
+                        });
             }
             topLogoIv.setVisibility(View.VISIBLE);
             topTitle.setVisibility(View.INVISIBLE);
@@ -1768,10 +1863,9 @@ public class TmdbDetailActivity extends TvActivity {
         if (!logo.isEmpty()) {
             ImageView logoIv = new ImageView(this);
             logoIv.setScaleType(ImageView.ScaleType.FIT_START);
-            Object model = Ui.picModel(logo);
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, (int) (textWidth * 0.78f)), Ui.dp(this, 88))
-                    .dontAnimate().fitCenter().into(logoIv);
+            Ui.loadDirectImage(this, logoIv, logo,
+                    Ui.dp(this, (int) (textWidth * 0.78f)), Ui.dp(this, 88),
+                    null);
             col.addView(logoIv, new LinearLayout.LayoutParams(
                     Ui.dp(this, (int) (textWidth * 0.78f)), Ui.dp(this, 88)));
         } else {
@@ -1868,7 +1962,7 @@ public class TmdbDetailActivity extends TvActivity {
         play.setBackground(playBg);
         play.setTag(new int[]{rowIdx, 0, KIND_HERO, HERO_PLAY});
         heroPlayPos = 0;
-        play.setOnClickListener(v -> openSearch());
+        play.setOnClickListener(v -> openSearch(-1, -1));
         actions.addView(play, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 46)));
         int actionPos = 1;
@@ -2024,7 +2118,7 @@ public class TmdbDetailActivity extends TvActivity {
         playBg.addState(new int[]{}, roundBg(Color.argb(32, 255, 255, 255),
                 Color.argb(32, 255, 255, 255), 22));
         hero2PlayBtn.setBackground(playBg);
-        hero2PlayBtn.setOnClickListener(v -> openSearch());
+        hero2PlayBtn.setOnClickListener(v -> openSearch(-1, -1));
         actions.addView(hero2PlayBtn, new LinearLayout.LayoutParams(
                 Ui.dp(this, 180), Ui.dp(this, 44)));
         LinearLayout iconGroup = new LinearLayout(this);
@@ -2122,17 +2216,28 @@ public class TmdbDetailActivity extends TvActivity {
             ensurePlayFocus();
         hero2LogoIv.setVisibility(hasLogo ? View.VISIBLE : View.GONE);
         hero2LogoIv.setFocusable(hasLogo);
-        hero2TitleTv.setVisibility(hasLogo ? View.GONE : View.VISIBLE);
-        if (!hasLogo) hero2TitleTv.setText(displayTitle());
+        // 大字 logo 图没到之前先显文字标题占位，图到了再换艺术字，
+        // 不许整块空白（图挂了 onFail 同样恢复文字）。
+        boolean logoShown = hasLogo && hero2LogoIv.getDrawable() != null
+                && logo.equals(hero2LogoUrl);
+        hero2TitleTv.setVisibility(logoShown ? View.GONE : View.VISIBLE);
+        if (!logoShown) hero2TitleTv.setText(displayTitle());
         if (hasLogo) {
             hero2LogoIv.setTag(new int[]{rowIdx, focusPos++, KIND_HERO, HERO_LOGO});
             if (!logo.equals(hero2LogoUrl)) {
                 hero2LogoUrl = logo;
-                Object model = Ui.picModel(logo);
-                if (model != null) Glide.with(this).load(model)
-                        .override(Ui.dp(this, 300), Ui.dp(this, 84))
-                        .placeholder(hero2LogoIv.getDrawable())
-                        .dontAnimate().fitCenter().into(hero2LogoIv);
+                Ui.loadDirectImage(this, hero2LogoIv, logo,
+                        Ui.dp(this, 300), Ui.dp(this, 84), () -> {
+                            // logo 图挂了恢复文字标题，不留双不见
+                            hero2LogoUrl = null;
+                            hero2LogoIv.setVisibility(View.GONE);
+                            hero2TitleTv.setText(displayTitle());
+                            hero2TitleTv.setVisibility(View.VISIBLE);
+                        }, () -> {
+                            // 艺术字到了，撤掉文字占位
+                            hero2LogoIv.setVisibility(View.VISIBLE);
+                            hero2TitleTv.setVisibility(View.GONE);
+                        });
             }
         }
         List<String> metaParts = new ArrayList<>();
@@ -2400,10 +2505,7 @@ public class TmdbDetailActivity extends TvActivity {
             avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
             box.addView(avatar, new FrameLayout.LayoutParams(
                     Ui.dp(this, 86), Ui.dp(this, 116)));
-            Object model = Ui.picModel(p.avatar);
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, 86), Ui.dp(this, 116))
-                    .dontAnimate().centerCrop().into(avatar);
+            deferImage(avatar, p.avatar, Ui.dp(this, 86), Ui.dp(this, 116));
             View ring = new View(this);
             ring.setBackground(Ui.posterFrame(this));
             ring.setDuplicateParentStateEnabled(true);
@@ -2583,10 +2685,7 @@ public class TmdbDetailActivity extends TvActivity {
                         Ui.dp(this, w - 32), Ui.dp(this, h - 32));
                 ilp.gravity = Gravity.CENTER;
                 box.addView(img, ilp);
-                Object model = Ui.picModel(HeroArt.img(items.get(i), "w500"));
-                if (model != null) Glide.with(this).load(model)
-                        .override(Ui.dp(this, w - 32), Ui.dp(this, h - 32))
-                        .dontAnimate().fitCenter().into(img);
+                deferImage(img, HeroArt.img(items.get(i), "w500"), Ui.dp(this, w - 32), Ui.dp(this, h - 32));
                 View ring = new View(this);
                 ring.setBackground(Ui.posterFrame(this));
                 ring.setDuplicateParentStateEnabled(true);
@@ -2633,10 +2732,7 @@ public class TmdbDetailActivity extends TvActivity {
             ilp.leftMargin = Ui.dp(this, 20); ilp.rightMargin = Ui.dp(this, 20);
             ilp.topMargin = Ui.dp(this, 10); ilp.bottomMargin = Ui.dp(this, 10);
             pill.addView(img, ilp);
-            Object model = Ui.picModel(studioLogo);
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, 140), Ui.dp(this, 28))
-                    .dontAnimate().fitCenter().into(img);
+            Ui.loadDirectImage(this, img, studioLogo, Ui.dp(this, 140), Ui.dp(this, 28), null);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2719,10 +2815,7 @@ public class TmdbDetailActivity extends TvActivity {
         img.setScaleType(ImageView.ScaleType.FIT_CENTER);
         if (lightboxTab == 2)
             img.setBackgroundColor(Color.rgb(112, 117, 121));
-        Object model = Ui.picModel(url);
-        if (model != null) Glide.with(this).load(model)
-                .override(Ui.dp(this, 960), Ui.dp(this, 540))
-                .dontAnimate().fitCenter().into(img);
+        Ui.loadDirectImage(this, img, url, Ui.dp(this, 960), Ui.dp(this, 540), null);
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
                 Ui.dp(this, 960), Ui.dp(this, 540));
         ilp.gravity = Gravity.CENTER;
@@ -2832,6 +2925,9 @@ public class TmdbDetailActivity extends TvActivity {
                 FrameLayout f = (FrameLayout) holder.itemView;
                 f.removeAllViews();
                 View card = cards.get(p);
+                // 卡图延迟加载：上百张卡预建时不全量发 Glide 请求，
+                // 绑到屏上（RecyclerView 预取范围）才真加载。
+                loadDeferredImages(card);
                 if (card.getParent() != null)
                     ((ViewGroup) card.getParent()).removeView(card);
                 f.addView(card);
@@ -2839,6 +2935,26 @@ public class TmdbDetailActivity extends TvActivity {
             @Override public int getItemCount() { return cards.size(); }
         });
         return rv;
+    }
+
+    /** 延迟图标记：url + 目标像素宽高，绑卡时 loadDeferredImages 消费。 */
+    private void deferImage(ImageView img, String url, int wPx, int hPx) {
+        if (url == null || url.isEmpty()) return;
+        img.setTag(new Object[]{url, wPx, hPx});
+    }
+
+    private void loadDeferredImages(View v) {
+        if (v instanceof ImageView && v.getTag() instanceof Object[]) {
+            Object[] t = (Object[]) v.getTag();
+            v.setTag(null);
+            Ui.loadDirectImage(this, (ImageView) v, (String) t[0],
+                    (Integer) t[1], (Integer) t[2], null);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++)
+                loadDeferredImages(g.getChildAt(i));
+        }
     }
 
     private LinearLayout cardRoot(int wDp, int gapDp, int rowIdx, int pos) {
@@ -2863,12 +2979,7 @@ public class TmdbDetailActivity extends TvActivity {
         img.setBackground(roundBg(Color.argb(15, 255, 255, 255), 0, radiusDp));
         box.addView(img, new FrameLayout.LayoutParams(
                 Ui.dp(this, wDp), Ui.dp(this, hDp)));
-        Object model = Ui.picModel(url);
-        if (model != null) Glide.with(this).load(model)
-                .override(Ui.dp(this, wDp), Ui.dp(this, hDp))
-                .placeholder(new android.graphics.drawable.ColorDrawable(
-                        Color.argb(15, 255, 255, 255)))
-                .dontAnimate().centerCrop().into(img);
+        deferImage(img, url, Ui.dp(this, wDp), Ui.dp(this, hDp));
         View ring = new View(this);
         ring.setBackground(Ui.posterFrame(this));
         ring.setDuplicateParentStateEnabled(true);
@@ -2972,7 +3083,9 @@ public class TmdbDetailActivity extends TvActivity {
                 ov.setIncludeFontPadding(false);
                 card.addView(ov, wrapLp(4));
             }
-            card.setOnClickListener(v -> openSearch());
+            final int epSeason = selectedSeason;
+            final int epNumber = ep.number;
+            card.setOnClickListener(v -> openSearch(epSeason, epNumber));
             cards.add(card);
         }
         root.addView(horizontalRow(cards));
@@ -3110,7 +3223,9 @@ public class TmdbDetailActivity extends TvActivity {
             ov.setLineSpacing(0, 13f / 10.5f);
             ov.setIncludeFontPadding(false);
             card.addView(ov, wrapLp(2));
-            card.setOnClickListener(v -> openSearch());
+            final int epSeason = selectedSeason;
+            final int epNumber = ep.number;
+            card.setOnClickListener(v -> openSearch(epSeason, epNumber));
             cards.add(card);
         }
         LinearLayout.LayoutParams lp = wrapLp(8);
@@ -3228,10 +3343,8 @@ public class TmdbDetailActivity extends TvActivity {
             avatar.setBackground(circleBg(Color.rgb(38, 50, 56), 0));
             avatarBox.addView(avatar, new FrameLayout.LayoutParams(
                     Ui.dp(this, 84), Ui.dp(this, 84)));
-            Object model = Ui.picModel(p.avatar);
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, 84), Ui.dp(this, 84))
-                    .dontAnimate().circleCrop().into(avatar);
+            if (!p.avatar.isEmpty())
+                deferImage(avatar, p.avatar, Ui.dp(this, 84), Ui.dp(this, 84));
             else {
                 TextView initial = Ui.text(this,
                         p.name.isEmpty() ? "?" : p.name.substring(0, 1), 26,
@@ -3710,11 +3823,7 @@ public class TmdbDetailActivity extends TvActivity {
             ImageView posterIv = new ImageView(this);
             posterIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             posterIv.setBackground(roundBg(Ui.PANEL, 0, 8));
-            Object model = Ui.picModel(
-                    HeroArt.img(o.optString("poster_path", ""), "w185"));
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, 50), Ui.dp(this, 75))
-                    .dontAnimate().centerCrop().into(posterIv);
+            Ui.loadDirectImage(this, posterIv, HeroArt.img(o.optString("poster_path", ""), "w185"), Ui.dp(this, 50), Ui.dp(this, 75), null);
             row.addView(posterIv, new LinearLayout.LayoutParams(
                     Ui.dp(this, 50), Ui.dp(this, 75)));
             LinearLayout texts = new LinearLayout(this);
@@ -3791,8 +3900,10 @@ public class TmdbDetailActivity extends TvActivity {
 
     // ---------------------------------------------------------------- 搜索播放
     /** 照推荐页原点击链：绑定站源在该源搜片名，未绑定多站源搜。 */
-    private void openSearch() {
-        // 带站源进页（样式二/内联入口）：播放直达该站源详情播，不绕搜索
+    private void openSearch(int season, int episodeNumber) {
+        // 带站源进页（样式二/内联入口）：播放直达该站源详情播，不绕搜索。
+        // 分集卡点击必须带季+集号（旧版假选集：点哪集都从续播/第一集播）；
+        // DetailActivity 按季/集号在源集名里定位真集，定位不到才退顺序号。
         if (hasVodRef()) {
             Intent detail = new Intent(this, DetailActivity.class);
             detail.putExtra("sourceKey", vodSourceKey);
@@ -3800,10 +3911,15 @@ public class TmdbDetailActivity extends TvActivity {
             detail.putExtra("name", vodName.isEmpty() ? title : vodName);
             detail.putExtra("pic", vodPic);
             Intent in = getIntent();
-            if (in.hasExtra("episodeIndex"))
-                detail.putExtra("episodeIndex", in.getIntExtra("episodeIndex", -1));
-            if (in.hasExtra("resumePos"))
-                detail.putExtra("resumePos", in.getLongExtra("resumePos", 0));
+            if (episodeNumber > 0) {
+                detail.putExtra("episodeSeason", season);
+                detail.putExtra("episodeNumber", episodeNumber);
+            } else {
+                if (in.hasExtra("episodeIndex"))
+                    detail.putExtra("episodeIndex", in.getIntExtra("episodeIndex", -1));
+                if (in.hasExtra("resumePos"))
+                    detail.putExtra("resumePos", in.getLongExtra("resumePos", 0));
+            }
             if (in.hasExtra("playFlag"))
                 detail.putExtra("playFlag", in.getStringExtra("playFlag"));
             startActivity(detail);
@@ -3869,10 +3985,7 @@ public class TmdbDetailActivity extends TvActivity {
         avatarBox.addView(avatar, new FrameLayout.LayoutParams(
                 Ui.dp(this, 160), Ui.dp(this, 200)));
         String profile = HeroArt.img(d.optString("profile_path", ""), "w342");
-        Object model = Ui.picModel(profile.isEmpty() ? seed.avatar : profile);
-        if (model != null) Glide.with(this).load(model)
-                .override(Ui.dp(this, 160), Ui.dp(this, 200))
-                .dontAnimate().centerCrop().into(avatar);
+        Ui.loadDirectImage(this, avatar, profile.isEmpty() ? seed.avatar : profile, Ui.dp(this, 160), Ui.dp(this, 200), null);
         head.addView(avatarBox, new LinearLayout.LayoutParams(
                 Ui.dp(this, 160), Ui.dp(this, 200)));
         LinearLayout texts = new LinearLayout(this);
@@ -3977,10 +4090,7 @@ public class TmdbDetailActivity extends TvActivity {
         overlay.setVisibility(View.VISIBLE);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        Object model = Ui.picModel(stills.get(stillIndex));
-        if (model != null) Glide.with(this).load(model)
-                .override(Ui.dp(this, 960), Ui.dp(this, 540))
-                .dontAnimate().fitCenter().into(img);
+        Ui.loadDirectImage(this, img, stills.get(stillIndex), Ui.dp(this, 960), Ui.dp(this, 540), null);
         overlay.addView(img, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         TextView caption = oneLine("剧照 " + (stillIndex + 1) + " / " + stills.size()

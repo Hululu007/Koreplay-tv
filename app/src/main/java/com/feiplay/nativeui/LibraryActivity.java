@@ -39,11 +39,17 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.bean.SourceBean;
+import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.bean.VodInfo;
 import com.github.tvbox.osc.cache.RoomDataManger;
 import com.github.tvbox.osc.cache.VodCollect;
 import com.github.tvbox.osc.cache.VodRecord;
 import com.github.tvbox.osc.data.AppDataManager;
+import com.github.tvbox.osc.cache.VodRecordDao;
+import com.github.tvbox.osc.util.HawkConfig;
+import com.github.tvbox.osc.util.HistoryHelper;
+import com.google.gson.Gson;
+import com.orhanobut.hawk.Hawk;
 
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -126,6 +132,35 @@ public class LibraryActivity extends TvActivity {
     private boolean resumed = false;
     private String loadError = null;
 
+    // 进页缓存先显（全局加载慢排查）：上次数据静态留存，首帧先画、后台刷新。
+    // 缓存带接口身份：历史按接口分表，切接口后旧缓存不许再当种子展示
+    // （旧版不记身份，切接口进历史先闪上一接口的记录、加载失败还留着）。
+    private static final List<Item> cacheHistory = new ArrayList<>();
+    private static final List<Item> cacheCollect = new ArrayList<>();
+    private static String cacheHistoryApi = null;
+    private static String cacheCollectApi = null;
+    // loadData 单飞：onCreate+onResume 曾各发一轮全表查询，
+    // 在飞时新请求合并为一轮补跑，不并发查两遍。
+    private boolean loadInFlight = false;
+    private boolean loadPending = false;
+    private Fid loadPendingRestore = null;
+    private boolean loadPendingInitial = false;
+    private boolean loadFromCreate = false;
+    private boolean loadPendingForce = false;
+    // 行内容指纹：结构同序时只重绑内容真变了的行
+    private final List<String> rowFingerprints = new ArrayList<>();
+    // 刮削回调合并刷新货架/主视觉（每刮到一部整行重绑太贵）
+    private boolean scrapeShelfDirty = false;
+    private final Runnable scrapeRefresh = this::flushScrapeRefresh;
+
+    private void flushScrapeRefresh() {
+        if (!scrapeShelfDirty) return;
+        scrapeShelfDirty = false;
+        int shelf = rowPosOfType(ROW_SHELF);
+        if (shelf >= 0) adapter.notifyItemChanged(shelf);
+        int hero = rowPosOfType(ROW_HERO);
+        if (hero >= 0) adapter.notifyItemChanged(hero);
+    }
     private final List<Item> all = new ArrayList<>();
     private final List<Item> watching = new ArrayList<>();
     private final List<Item> pool = new ArrayList<>();
@@ -192,6 +227,19 @@ public class LibraryActivity extends TvActivity {
         buildUi();
         // 首帧焦点停靠列表本身（无视觉）：数据回来前不让焦点闪到顶栏按钮。
         parkOnList();
+        String apiNow = Hawk.get(HawkConfig.API_URL, "");
+        boolean seedValid = historyMode
+                ? apiNow.trim().equals(cacheHistoryApi)
+                : apiNow.equals(cacheCollectApi);
+        List<Item> seed = !seedValid ? new ArrayList<>()
+                : historyMode ? cacheHistory : cacheCollect;
+        if (!seed.isEmpty()) {
+            all.addAll(seed);
+            firstLoadDone = true;
+            derive();
+            rebuildRows(Fid.of(Fid.HERO_PLAY), false);
+            updateTopBar();
+        }
         loadData(null, true);
     }
 
@@ -659,41 +707,118 @@ public class LibraryActivity extends TvActivity {
     }
 
     // ------------------------------------------------------------ 数据
+    /** 封面地址：刮到的 TMDB 海报优先，源图兜底。源图常带防盗链/
+     *  过期签名，下边海报墙整排蓝块多是源图死了；刮削图是稳定直链。 */
+    private String posterUrl(Item it) {
+        HeroArt art = HeroArt.cachedByKey(this, it.sourceKey, it.vodId);
+        if (art != null && art.poster != null && !art.poster.isEmpty())
+            return art.poster;
+        return it.pic;
+    }
+
+    /** 给历史/收藏条目刮 TMDB 封面（集成开+填了 Token 才跑，没填不假装）。
+     *  刮到一部只刷它那一行海报+货架/主视觉，不整表刷新抢焦点。 */
+    private void scrapeCovers() {
+        if (!HeroArt.active() || all.isEmpty()) return;
+        List<Movie.Video> stubs = new ArrayList<>();
+        for (Item it : all) {
+            if (stubs.size() >= 40) break;
+            if (it.vodId == null || it.vodId.isEmpty()
+                    || it.name == null || it.name.isEmpty()) continue;
+            HeroArt hit = HeroArt.cachedByKey(this, it.sourceKey, it.vodId);
+            if (hit != null && hit.poster != null && !hit.poster.isEmpty())
+                continue;
+            Movie.Video v = new Movie.Video();
+            v.id = it.vodId;
+            v.name = clean(it.name);
+            v.pic = it.pic;
+            v.sourceKey = it.sourceKey;
+            stubs.add(v);
+        }
+        if (stubs.isEmpty()) return;
+        // 回调按 key 查 map（旧版每刮到一部线性扫 all+扫 rows，
+        // 40 部就是 O(n×40)），货架/主视觉 300ms 合并刷一次，
+        // 不每部整行重绑内层列表。
+        Map<String, Item> byArtKey = new HashMap<>();
+        for (Item it : all) byArtKey.put(it.sourceKey + ":" + it.vodId, it);
+        HeroArt.load(this, null, stubs, (key, art) -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (art == null || art.poster == null || art.poster.isEmpty()) return;
+            Item it = byArtKey.get(key);
+            if (it != null) {
+                int pos = posterRowPos(it.key);
+                if (pos >= 0) adapter.notifyItemChanged(pos);
+            }
+            if (!scrapeShelfDirty) {
+                scrapeShelfDirty = true;
+                main.postDelayed(scrapeRefresh, 300);
+            }
+        });
+    }
+
     private void loadData(Fid restore, boolean initial) {
+        // 单飞合并：onCreate 与紧随的 onResume 曾各查一轮全表；
+        // 在飞期间的新请求（删后刷新/详情回来）合并成一轮补跑。
+        if (loadInFlight) {
+            // 首载在飞时紧随的 onResume 刷新与首载同批数据，合并掉
+            // 不补跑；删除/清空后的刷新 loadPendingForce 标记必须补跑。
+            if (loadFromCreate && !loadPendingForce && !initial) return;
+            loadPending = true;
+            if (restore != null) loadPendingRestore = restore;
+            loadPendingInitial = loadPendingInitial || initial;
+            return;
+        }
+        loadInFlight = true;
+        loadFromCreate = initial;
+        loadPendingForce = false;
+        final String apiAtLoad = Hawk.get(HawkConfig.API_URL, "");
         new Thread(() -> {
             List<Item> items = new ArrayList<>();
             long watched = 0;
             String error = null;
             try {
                 if (historyMode) {
-                    // 条目/合并/上限口径同旧版 getAllVodRecord；updateTime 它不带，
-                    // 再查 VodRecord 表按 sourceKey+vodId 对上（原版 HistoryItem.updateTime）。
-                    List<VodInfo> list = RoomDataManger.getAllVodRecord(Integer.MAX_VALUE);
-                    Map<String, Long> times = new HashMap<>();
-                    try {
-                        List<VodRecord> recs = AppDataManager.get().getVodRecordDao()
-                                .getAll(RoomDataManger.currentHistoryApi(), Integer.MAX_VALUE);
-                        if (recs != null) for (VodRecord r : recs)
-                            times.put(r.sourceKey + "|" + r.vodId, r.updateTime);
-                    } catch (Throwable ignored) {}
-                    long sumPos = 0;
-                    if (list != null) for (VodInfo v : list) {
-                        Item it = fromHistory(v);
-                        Long t = times.get(it.sourceKey + "|" + it.vodId);
-                        it.updateTime = t == null ? 0 : t;
-                        if (v.playPosition > 0) sumPos += v.playPosition;
+                    // 单查 VodRecord 一张表：updateTime 就在行上。
+                    // 旧版 getAllVodRecord 全表读+逐条解析 dataJson，
+                    // 再把同一张表全查一遍只为对 updateTime（全表两次）。
+                    // 口径照 RoomDataManger.getAllVodRecord：按 updateTime
+                    // 倒序、合并同名去重、上限 hisNum、超限修剪旧记录；
+                    // 非合并时 SQL 限量（多取一些容错坏行），不整表进内存。
+                    String api = RoomDataManger.currentHistoryApi();
+                    int hisNum = HistoryHelper.getHisNum(
+                            Hawk.get(HawkConfig.HISTORY_NUM, 0));
+                    boolean merge = Hawk.get(HawkConfig.HISTORY_MERGE, false);
+                    VodRecordDao dao = AppDataManager.get().getVodRecordDao();
+                    int sqlLimit = merge ? Integer.MAX_VALUE
+                            : Math.max(hisNum * 3, hisNum + 30);
+                    List<VodRecord> recs = dao.getAll(api, sqlLimit);
+                    Gson gson = new Gson();
+                    Set<String> names = merge ? new HashSet<>() : null;
+                    if (recs != null) for (VodRecord r : recs) {
+                        if (items.size() >= hisNum) break;
+                        VodInfo info = null;
+                        try {
+                            if (r.dataJson != null && !r.dataJson.isEmpty()) {
+                                info = gson.fromJson(r.dataJson, VodInfo.class);
+                                if (info != null) info.sourceKey = r.sourceKey;
+                                if (info != null && info.name == null) info = null;
+                            }
+                        } catch (Throwable ignored) {}
+                        if (info == null) continue;
+                        if (merge) {
+                            String name = info.name.trim();
+                            if (!name.isEmpty() && !names.add(name)) continue;
+                        }
+                        Item it = fromHistory(info);
+                        it.updateTime = r.updateTime;
                         items.add(it);
                     }
-                    // 累计观看原版口径 WatchTimeStore（watch_time 存储）；
-                    // C 版播放暂未写该存储（DetailActivity 不在本次范围），
-                    // 取存储值与历史进度合计的较大者，都是真数据不编数。
-                    long store = 0;
                     try {
-                        store = getSharedPreferences("watch_time", MODE_PRIVATE)
-                                .getLong("total_watched_ms:"
-                                        + RoomDataManger.currentHistoryApi(), 0L);
+                        if (dao.getCount(api) > hisNum) dao.reserver(api, hisNum);
                     } catch (Throwable ignored) {}
-                    watched = Math.max(store, sumPos);
+                    // 累计观看照原版口径：实际播放墙钟累计（WatchTime，
+                    // 详情页播放时写入），不再拿历史进度合计冒充。
+                    watched = WatchTime.totalMs(LibraryActivity.this, api);
                 } else {
                     List<VodCollect> list = AppDataManager.get().getVodCollectDao().getAll();
                     if (list != null) for (VodCollect c : list) items.add(fromCollect(c));
@@ -704,10 +829,19 @@ public class LibraryActivity extends TvActivity {
             final String err = error;
             final long watchedMs = watched;
             main.post(() -> {
+                loadInFlight = false;
                 if (isFinishing() || isDestroyed()) return;
                 boolean wasFirst = !firstLoadDone;
                 firstLoadDone = true;
                 loadError = err;
+                if (err != null && !all.isEmpty()) {
+                    // 加载失败保旧数据/旧缓存，不清屏不失效：
+                    // 旧版失败也 all.clear()+缓存清空，闪一下空页。
+                    updateTopBar();
+                    restartCarousel();
+                    drainPendingLoad();
+                    return;
+                }
                 all.clear();
                 all.addAll(items);
                 // 原版：按 updateTime 倒序，历史按 key 去重
@@ -724,15 +858,34 @@ public class LibraryActivity extends TvActivity {
                     for (Item it : all) if (sourceFilter.equals(sourceLabel(it))) stillThere = true;
                     if (!stillThere) sourceFilter = null;
                 }
+                if (err == null) {
+                    List<Item> cache = historyMode ? cacheHistory : cacheCollect;
+                    cache.clear();
+                    cache.addAll(all);
+                    if (historyMode) cacheHistoryApi = apiAtLoad.trim();
+                    else cacheCollectApi = apiAtLoad;
+                }
                 derive();
                 Fid target = restore;
                 if (target == null && (wasFirst || initial))
                     target = all.isEmpty() ? Fid.of(Fid.BACK) : Fid.of(Fid.HERO_PLAY);
                 rebuildRows(target, false);
+                scrapeCovers();
                 updateTopBar();
                 restartCarousel();
+                drainPendingLoad();
             });
         }, "library-load").start();
+    }
+
+    private void drainPendingLoad() {
+        if (!loadPending) return;
+        loadPending = false;
+        Fid restore = loadPendingRestore;
+        boolean initial = loadPendingInitial;
+        loadPendingRestore = null;
+        loadPendingInitial = false;
+        loadData(restore, initial);
     }
 
     private static Set<String> keySet(List<Item> items) {
@@ -961,6 +1114,72 @@ public class LibraryActivity extends TvActivity {
      *   落回原控件，全程不经过顶栏「管理/清空」；焦点在顶栏/坞上则
      *   不抢（搜索输入时列表重建不丢字）。
      */
+    /** 行内容指纹：绑定真正用到的字段。结构同序时只重绑指纹变了的行，
+     *  旧版 notifyItemRangeChanged 全行重绑（主视觉/货架内层列表跟着
+     *  整排重绑），每次回页/进出编辑都卡一下。 */
+    private String itemFingerprint(Item it) {
+        if (it == null) return "";
+        return it.key + '|' + it.name + '|' + posterUrl(it) + '|'
+                + it.updateTime + '|' + it.watchedText + '|'
+                + it.progressRatio + '|' + it.hasProgress + it.finished
+                + it.inProgress + '|' + it.sourceName + '|'
+                + editing + selected.contains(it.key);
+    }
+
+    private String rowFingerprint(Row r) {
+        switch (r.type) {
+            case ROW_POSTER:
+                return "p" + itemFingerprint(r.item);
+            case ROW_HERO: {
+                StringBuilder sb = new StringBuilder("hero");
+                sb.append(heroIndex).append('|').append(heroKey).append('|')
+                        .append(editing);
+                for (Item it : pool) sb.append('|').append(itemFingerprint(it));
+                Item hi = heroItem();
+                if (hi != null) sb.append('|').append(itemFingerprint(hi));
+                return sb.toString();
+            }
+            case ROW_SHELF: {
+                StringBuilder sb = new StringBuilder("shelf");
+                for (Item it : watching)
+                    sb.append('|').append(itemFingerprint(it));
+                return sb.toString();
+            }
+            case ROW_TOOLBAR:
+                return "tb" + filter + byName + editing + sourceFilter
+                        + all.size() + '|' + watching.size() + '|'
+                        + visible.size() + '|' + totalWatchedMs;
+            case ROW_SOURCES: {
+                StringBuilder sb = new StringBuilder("src");
+                sb.append(sourceFilter);
+                for (Map.Entry<String, List<Item>> e : sourceGroups.entrySet())
+                    sb.append('|').append(e.getKey()).append(':')
+                            .append(e.getValue().size());
+                return sb.toString();
+            }
+            default:
+                return "r" + r.type + '|' + r.label + '|' + r.hint
+                        + '|' + r.trailing;
+        }
+    }
+
+    /** 只重绑内容真变了的行；指纹表与行数对不上时整表刷并重建指纹。 */
+    private void refreshChangedRows() {
+        if (rowFingerprints.size() != rows.size()) {
+            rowFingerprints.clear();
+            for (Row r : rows) rowFingerprints.add(rowFingerprint(r));
+            if (!rows.isEmpty()) adapter.notifyItemRangeChanged(0, rows.size());
+            return;
+        }
+        for (int i = 0; i < rows.size(); i++) {
+            String fp = rowFingerprint(rows.get(i));
+            if (!fp.equals(rowFingerprints.get(i))) {
+                rowFingerprints.set(i, fp);
+                adapter.notifyItemChanged(i);
+            }
+        }
+    }
+
     private void rebuildRows(Fid restore, boolean scrollTop) {
         List<Row> next = buildRows();
         String sig = signatureOf(next);
@@ -969,7 +1188,7 @@ public class LibraryActivity extends TvActivity {
         rows.addAll(next);
         rowsSignature = sig;
         if (!full) {
-            if (!rows.isEmpty()) adapter.notifyItemRangeChanged(0, rows.size());
+            refreshChangedRows();
             // 结构同序早退也要保焦点：从详情返回同签名时焦点可能已丢
             // （null/停在 list 本身），旧版直接 return 就再也落不回来。
             // 焦点正常在顶栏/搜索输入/多选坞时不抢；restore 明确给了
@@ -996,6 +1215,8 @@ public class LibraryActivity extends TvActivity {
         Fid target = restore != null ? restore : currentFid;
         if (target == null && focusInList) target = defaultFid();
         if (focusInList || restore != null) parkOnList();
+        rowFingerprints.clear();
+        for (Row r : rows) rowFingerprints.add(rowFingerprint(r));
         adapter.notifyDataSetChanged();
         if (scrollTop) list.scrollToPosition(0);
         if (target != null && (focusInList || restore != null)) {
@@ -1125,7 +1346,7 @@ public class LibraryActivity extends TvActivity {
         editing = on;
         if (!on) selected.clear();
         updateTopBar();
-        if (!rows.isEmpty()) adapter.notifyItemRangeChanged(0, rows.size());
+        refreshChangedRows();
         restartCarousel();
         if (moveFocus) focusIdentity(Fid.of(on ? Fid.DONE : Fid.MANAGE), false);
     }
@@ -1135,7 +1356,7 @@ public class LibraryActivity extends TvActivity {
         selected.clear();
         selected.add(it.key);
         updateTopBar();
-        if (!rows.isEmpty()) adapter.notifyItemRangeChanged(0, rows.size());
+        refreshChangedRows();
         restartCarousel();
     }
 
@@ -1152,7 +1373,7 @@ public class LibraryActivity extends TvActivity {
         if (!visible.isEmpty() && selected.size() >= visible.size()) selected.clear();
         else for (Item it : visible) selected.add(it.key);
         updateTopBar();
-        if (!rows.isEmpty()) adapter.notifyItemRangeChanged(0, rows.size());
+        refreshChangedRows();
     }
 
     // ------------------------------------------------------------ 打开/删除
@@ -1250,8 +1471,15 @@ public class LibraryActivity extends TvActivity {
                 if (isFinishing() || isDestroyed()) return;
                 Toast.makeText(this, done ? "已删除" : "删除失败",
                         Toast.LENGTH_SHORT).show();
+                if (done) {
+                    Set<String> gone = new HashSet<>();
+                    for (Item it : targets) gone.add(it.key);
+                    (historyMode ? cacheHistory : cacheCollect)
+                            .removeIf(it -> gone.contains(it.key));
+                }
                 for (Item it : targets) selected.remove(it.key);
                 lastOpenFid = null;
+                loadPendingForce = true;
                 loadData(after, false);
             });
         }, "library-delete").start();
@@ -1290,10 +1518,15 @@ public class LibraryActivity extends TvActivity {
                 Toast.makeText(this, done
                         ? (historyMode ? "历史已清空" : "收藏已清空") : "清空失败",
                         Toast.LENGTH_SHORT).show();
+                if (done) {
+                    if (historyMode) { cacheHistory.clear(); cacheHistoryApi = null; }
+                    else { cacheCollect.clear(); cacheCollectApi = null; }
+                }
                 editing = false;
                 selected.clear();
                 lastOpenFid = null;
                 lastPosterKey = null;
+                loadPendingForce = true;
                 loadData(Fid.of(Fid.BACK), false);
             });
         }, "library-clear").start();
@@ -1336,7 +1569,7 @@ public class LibraryActivity extends TvActivity {
         if (fid.kind == Fid.POSTER) {
             lastPosterKey = fid.key;
             if (!historyMode && !editing && heroVisible()
-                    && !fid.key.equals(heroKey)) {
+                    && fid.key != null && !fid.key.equals(heroKey)) {
                 // 收藏大图跟随货架焦点瞬切（原版 D 版，无轮播）
                 heroKey = fid.key;
                 list.post(() -> {
@@ -2288,7 +2521,10 @@ public class LibraryActivity extends TvActivity {
         playBtn.addView(playText, ptlp);
         // 白焦点框 overlay 挂按钮外层
         FrameLayout playWrap = new FrameLayout(this);
-        playWrap.setDuplicateParentStateEnabled(true);
+        // 焦点在 playWrap 本身：绝不能开 duplicateParentState，那会用父级
+        // 状态覆盖自身，state_focused 永远到不了 foreground 白框
+        // （真机历史页看不见焦点即此）。内层按钮复制父级状态显聚焦底。
+        playBtn.setDuplicateParentStateEnabled(true);
         // 内层 WRAP + 白框走 foreground：MATCH_PARENT 子控件会把
         // WRAP 胶囊撑满整行（真机「继续播放」胶囊过长即此）
         playWrap.addView(playBtn, new FrameLayout.LayoutParams(
@@ -2361,7 +2597,6 @@ public class LibraryActivity extends TvActivity {
                         Color.TRANSPARENT, 0, 999));
                 dotWrap.addView(bar, new FrameLayout.LayoutParams(dp(7), dp(7),
                         Gravity.CENTER));
-                dotWrap.setDuplicateParentStateEnabled(true);
                 dotWrap.setForeground(ringBg(999));
                 makeFocusable(dotWrap, Fid.idx(Fid.DOT, idx),
                         v -> selectHero(idx), null);
@@ -2393,7 +2628,6 @@ public class LibraryActivity extends TvActivity {
         for (int slot = 2; slot >= 0; slot--) {
             final int s = slot;
             FrameLayout card = new FrameLayout(this);
-            card.setDuplicateParentStateEnabled(true);
             float pw = historyMode ? heroPosterW : favPosterW;
             float ph = historyMode ? heroPosterH : favPosterH;
             ImageView img = new ImageView(this);
@@ -2543,7 +2777,7 @@ public class LibraryActivity extends TvActivity {
                 }
                 h.stack.get(slot).setVisibility(View.VISIBLE);
                 Item si = pool.get((heroIndex + slot) % pool.size());
-                Ui.loadPoster(this, h.stackImgs.get(slot), si.pic,
+                Ui.loadPoster(this, h.stackImgs.get(slot), posterUrl(si),
                         dp(heroPosterW), dp(heroPosterH));
             }
         } else {
@@ -2578,7 +2812,7 @@ public class LibraryActivity extends TvActivity {
                 h.stack.get(slot).setVisibility(View.VISIBLE);
                 Item si = all.get((idx + slot) % all.size());
                 float ph = heroH - (compact ? 52 : 64);
-                Ui.loadPoster(this, h.stackImgs.get(slot), si.pic,
+                Ui.loadPoster(this, h.stackImgs.get(slot), posterUrl(si),
                         dp(ph * 2f / 3f), dp(ph));
             }
         }
@@ -2631,11 +2865,20 @@ public class LibraryActivity extends TvActivity {
             boolean same = list.size() == items.size();
             if (same) for (int i = 0; i < items.size(); i++)
                 if (!items.get(i).key.equals(list.get(i).key)) { same = false; break; }
+            if (same) {
+                // 同批只刷内容变了的卡，不整排重绑
+                for (int i = 0; i < items.size(); i++) {
+                    if (!itemFingerprint(items.get(i))
+                            .equals(itemFingerprint(list.get(i)))) {
+                        items.set(i, list.get(i));
+                        notifyItemChanged(i);
+                    }
+                }
+                return;
+            }
             items.clear();
             items.addAll(list);
-            if (same) {
-                if (!items.isEmpty()) notifyItemRangeChanged(0, items.size());
-            } else notifyDataSetChanged();
+            notifyDataSetChanged();
         }
         int posOfKey(String key) {
             for (int i = 0; i < items.size(); i++)
@@ -2654,7 +2897,6 @@ public class LibraryActivity extends TvActivity {
             float cardW = compact ? 280 : 344;
             float cardH = cardW * 9f / 16f;
             FrameLayout card = new FrameLayout(LibraryActivity.this);
-            card.setDuplicateParentStateEnabled(true);
             card.setBackground(roundBg(Color.parseColor("#16171C"),
                     Color.argb(26, 255, 255, 255), 1, 20));
             clipRound(card, 20);
@@ -2764,7 +3006,7 @@ public class LibraryActivity extends TvActivity {
             // 底图小图解码拉大即柔（原版 TV 48px），不做实时模糊
             Ui.loadPoster(LibraryActivity.this, h.bgImg, it.pic, dp(64), dp(36), 0);
             float cardH = (compact ? 280 : 344) * 9f / 16f;
-            Ui.loadPoster(LibraryActivity.this, h.poster, it.pic,
+            Ui.loadPoster(LibraryActivity.this, h.poster, posterUrl(it),
                     dp((cardH - 24) * 2f / 3f), dp(cardH - 24));
             bindCheck(h.check, selected.contains(it.key));
             h.check.setVisibility(editing ? View.VISIBLE : View.GONE);
@@ -2896,7 +3138,6 @@ public class LibraryActivity extends TvActivity {
         for (int i = 0; i < chipCount; i++) {
             final int idx = i;
             FrameLayout chip = new FrameLayout(this);
-            chip.setDuplicateParentStateEnabled(true);
             TextView tv = Ui.text(this, "", 13.5f, Ui.MUTED);
             tv.setSingleLine(true);
             tv.setGravity(Gravity.CENTER);
@@ -3049,7 +3290,6 @@ public class LibraryActivity extends TvActivity {
     private PosterHolder buildPosterHolder() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setDuplicateParentStateEnabled(true);
         card.setPadding(dp(11), dp(13), dp(11), dp(13));
         card.setLayoutParams(new RecyclerView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3141,7 +3381,7 @@ public class LibraryActivity extends TvActivity {
     private void bindPoster(PosterHolder h, Row row) {
         Item it = row.item;
         h.title.setText(clean(it.name));
-        Ui.loadPoster(this, h.img, it.pic, dp(posterW), dp(posterH));
+        Ui.loadPoster(this, h.img, posterUrl(it), dp(posterW), dp(posterH));
         if (historyMode) {
             String meta = it.watchedText != null && !it.watchedText.isEmpty()
                     ? it.watchedText + " · " + relativeTime(it.updateTime)
@@ -3266,7 +3506,6 @@ public class LibraryActivity extends TvActivity {
             LinearLayout card = new LinearLayout(LibraryActivity.this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setDuplicateParentStateEnabled(true);
             card.setPadding(dp(12), dp(12), dp(12), dp(12));
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(cardH));

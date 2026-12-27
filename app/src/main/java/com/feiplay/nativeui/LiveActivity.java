@@ -159,6 +159,11 @@ public class LiveActivity extends TvActivity {
     private int variantIndex = 0;
     private String logoTemplate = "";
     private String configEpg = "";
+    // 上次见到的自填 EPG：从设置改完回来只重拉节目单，不重启播放
+    private String lastUserEpg = null;
+    // supportsCatchup 逐行调用缓存（programTag 每行都问）：键=线路+规则
+    private String catchupCacheKey = null;
+    private boolean catchupCacheValue = false;
     private int epgSeq = 0;
     private LiveEpgNative.Token epgToken = null;
     private int liveLoadSeq = 0;
@@ -893,6 +898,13 @@ public class LiveActivity extends TvActivity {
         return findAutoplayTargetIn(groups);
     }
 
+    private boolean isEncryptedGroupIn(List<LiveChannelGroup> list, int group) {
+        if (list == null || group < 0 || group >= list.size()
+                || list.get(group) == null) return false;
+        String pwd = list.get(group).getGroupPassword();
+        return pwd != null && !pwd.trim().isEmpty();
+    }
+
     private int[] findAutoplayTargetIn(List<LiveChannelGroup> list) {
         // 上次频道照 A 键 last_live_channel_name，旧 native_ 键迁移读；
         // 另记分组名：同名频道跨组重复时先按「分组名+频道名」对上，
@@ -907,7 +919,8 @@ public class LiveActivity extends TvActivity {
                         ? "" : list.get(g).getGroupName().trim();
                 String shown = TextUtils.isEmpty(raw) || raw.startsWith("http://")
                         || raw.startsWith("https://") ? "分组" + (g + 1) : raw;
-                if (!lastGroup.equals(shown) && !lastGroup.equals(raw)) continue;
+                if (isEncryptedGroupIn(list, g)) continue;
+            if (!lastGroup.equals(shown) && !lastGroup.equals(raw)) continue;
                 List<LiveChannelItem> channels = channelsOfList(list, g);
                 for (int c = 0; c < channels.size(); c++) {
                     if (last.equals(channelName(channels.get(c), c))) return new int[]{g, c};
@@ -916,6 +929,7 @@ public class LiveActivity extends TvActivity {
         }
         if (!TextUtils.isEmpty(last)) {
             for (int g = 0; g < list.size(); g++) {
+                if (isEncryptedGroupIn(list, g)) continue;
                 List<LiveChannelItem> channels = channelsOfList(list, g);
                 for (int c = 0; c < channels.size(); c++) {
                     if (last.equals(channelName(channels.get(c), c))) return new int[]{g, c};
@@ -923,6 +937,7 @@ public class LiveActivity extends TvActivity {
             }
         }
         for (int g = 0; g < list.size(); g++) {
+            if (isEncryptedGroupIn(list, g)) continue;
             if (!channelsOfList(list, g).isEmpty()) return new int[]{g, 0};
         }
         return null;
@@ -1482,7 +1497,7 @@ public class LiveActivity extends TvActivity {
                 return true;
             });
             h.itemView.setOnFocusChangeListener((v, focused) -> {
-                if (focused && !playing) schedulePrefetch(item, name);
+                if (focused && !playing && !isEncryptedGroup(group)) schedulePrefetch(item, name);
             });
         }
         @Override public int getItemCount() { return browseEntries().size(); }
@@ -1575,9 +1590,57 @@ public class LiveActivity extends TvActivity {
         }
     }
 
+    /**
+     * EPG 发布保焦：整表 notifyDataSetChanged 会回收焦点行，焦点被
+     * 系统甩到抽屉外/左上源按钮，抽屉开着却按不动=死区（EPG 抢焦）。
+     * 发布前记下节目行位置，发布后焦点真丢了才落回同行（钳到新
+     * 列表范围）；焦点还在有效位置绝不抢。空单时焦点被迫停在
+     * 抽屉「节目单」页签、单到了则顺势进列表当前行，不留死区。
+     */
+    private void restoreEpgFocus(int drawerPos, int programPos,
+                                 boolean wasEmpty) {
+        View f = getCurrentFocus();
+        if (drawerOpen && drawerTab == 2 && drawerList != null) {
+            if (drawerPos >= 0 && !programs.isEmpty()
+                    && focusedAdapterPos(drawerList, f) < 0) {
+                focusRow(drawerList,
+                        Math.min(drawerPos, programs.size() - 1), 46);
+                return;
+            }
+            if (wasEmpty && !programs.isEmpty()
+                    && drawerTabs[2] != null && f == drawerTabs[2]) {
+                focusRow(drawerList, drawerTargetRow(), 46);
+                return;
+            }
+            if (drawerPos >= 0 && programs.isEmpty()
+                    && (f == null || !f.isShown())
+                    && drawerTabs[2] != null) {
+                drawerTabs[2].requestFocus();
+                return;
+            }
+        }
+        if (!fullscreen && programPos >= 0 && programList != null) {
+            if (!programs.isEmpty()
+                    && focusedAdapterPos(programList, f) < 0
+                    && (f == null || !f.isShown() || f == sourceBtn)) {
+                focusProgramRow(Math.min(programPos, programs.size() - 1));
+            } else if (programs.isEmpty()
+                    && (f == null || !f.isShown() || f == sourceBtn)
+                    && dayChips[epgDayOffset] != null) {
+                dayChips[epgDayOffset].requestFocus();
+            }
+        }
+    }
+
     private void selectEpgDay(int offset, boolean focusList) {
         epgDayOffset = Math.max(0, Math.min(6, offset));
         syncDayChips();
+        View focusBefore = getCurrentFocus();
+        int drawerFocusPos = drawerList == null ? -1
+                : focusedAdapterPos(drawerList, focusBefore);
+        int programFocusPos = programList == null ? -1
+                : focusedAdapterPos(programList, focusBefore);
+        boolean wasEmpty = programs == null || programs.isEmpty();
         List<LiveEpgNative.Program> day = dayCache.get(epgDayOffset);
         programs = day == null ? new ArrayList<>() : day;
         if (programAdapter != null) programAdapter.notifyDataSetChanged();
@@ -1606,6 +1669,13 @@ public class LiveActivity extends TvActivity {
         }
         updateStripProgram();
         updateEpgProgress();
+        // 整表刷新后焦点行被回收才落回；用户已自己移走不抢
+        if (drawerFocusPos >= 0 || programFocusPos >= 0
+                || (wasEmpty && drawerOpen && drawerTab == 2)) {
+            final int dp = drawerFocusPos, pp = programFocusPos;
+            final boolean we = wasEmpty;
+            main.post(() -> restoreEpgFocus(dp, pp, we));
+        }
     }
 
     /** 节目单调度照原版 A 的 LiveViewModel.loadEpg：
@@ -1623,8 +1693,24 @@ public class LiveActivity extends TvActivity {
         epgDayOffset = 0;
         dayCache.clear();
         todayPrograms = new ArrayList<>();
+        View focusBeforeClear = getCurrentFocus();
+        int drawerPosBeforeClear = drawerList == null ? -1
+                : focusedAdapterPos(drawerList, focusBeforeClear);
+        int programPosBeforeClear = programList == null ? -1
+                : focusedAdapterPos(programList, focusBeforeClear);
         programs = new ArrayList<>();
         if (programAdapter != null) programAdapter.notifyDataSetChanged();
+        if (drawerList != null && drawerList.getAdapter() != null
+                && drawerOpen && drawerTab == 2) {
+            drawerList.getAdapter().notifyDataSetChanged();
+        }
+        // 换台清节目单时焦点正停在节目行：整表清空后焦点无处落
+        // 就是死区，先落日期胶囊/抽屉页签，单到了 restoreEpgFocus
+        // 再顺势进列表（wasEmpty 路径）
+        if (drawerPosBeforeClear >= 0 || programPosBeforeClear >= 0) {
+            main.post(() -> restoreEpgFocus(
+                    drawerPosBeforeClear, programPosBeforeClear, false));
+        }
         syncDayChips();
         if (programEmpty != null) {
             programEmpty.setText("节目单加载中…");
@@ -1844,14 +1930,24 @@ public class LiveActivity extends TvActivity {
         return out;
     }
 
+    /** 分组带密码（订阅 #genre# 密码分组）：C 版未搬密码解锁，
+     *  明示并拒绝直接播放，不许绕过分组密码照常播。 */
+    private boolean isEncryptedGroup(int group) {
+        if (group == FAV_GROUP || groups == null
+                || group < 0 || group >= groups.size()
+                || groups.get(group) == null) return false;
+        String pwd = groups.get(group).getGroupPassword();
+        return pwd != null && !pwd.trim().isEmpty();
+    }
+
     private String groupName(int group) {
         if (group == FAV_GROUP) return "我的收藏";
         String name = groups != null && group >= 0 && group < groups.size()
                 && groups.get(group) != null ? groups.get(group).getGroupName() : null;
         if (TextUtils.isEmpty(name) || name.startsWith("http://") || name.startsWith("https://")) {
-            return "分组" + (group + 1);
+            name = "分组" + (group + 1);
         }
-        return name;
+        return isEncryptedGroup(group) ? name + "（加密）" : name;
     }
 
     /** 分组原始名（无「分组N」兜底），上次频道记忆/匹配用。 */
@@ -1942,7 +2038,13 @@ public class LiveActivity extends TvActivity {
     /** 当前直播源地址（A entry.url）：手动条目优先，其次 LIVE_API_URL/API_URL。 */
     private String entryUrl() {
         org.json.JSONObject entry = Prefs.currentLiveEntry();
-        if (entry != null && !entry.optString("url").isEmpty()) return entry.optString("url");
+        // 手动条目不是当前直播地址时不算当前源（切接口后收藏/
+        // 台标底键不串到手动源上，与 LiveLoader 同口径）
+        if (entry != null && !entry.optString("url").isEmpty()
+                && entry.optString("url").trim().equals(
+                        Prefs.str(HawkConfig.LIVE_API_URL, "").trim())) {
+            return entry.optString("url");
+        }
         String live = Prefs.str(HawkConfig.LIVE_API_URL, "");
         if (!TextUtils.isEmpty(live)) return live;
         String api = Prefs.str(HawkConfig.API_URL, "");
@@ -2414,6 +2516,17 @@ public class LiveActivity extends TvActivity {
     }
 
     private void startChannel(int group, int channel, int line) {
+        if (isEncryptedGroup(group)) {
+            // 未搬密码解锁就明示、不直接播（旧版完全不查
+            // groupPassword，加密分组点开照常播放等于没加密）
+            String msg = "「" + groupName(group)
+                    + "」是加密分组，密码解锁还没搬过来，暂时不能播放。";
+            statusNotice = true;
+            if (stripSub != null) stripSub.setText(msg);
+            showFsInfo(msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            return;
+        }
         triedLines = 1;
         reconnectedOnce = false;
         liveEndedStreak = 0;
@@ -2426,7 +2539,9 @@ public class LiveActivity extends TvActivity {
     private Map<String, String> headersFor(LiveChannelItem item) {
         Map<String, String> headers = new HashMap<>();
         org.json.JSONObject liveEntry = Prefs.currentLiveEntry();
-        if (liveEntry != null && !liveEntry.optString("ua").isEmpty()) {
+        if (liveEntry != null && !liveEntry.optString("ua").isEmpty()
+                && liveEntry.optString("url").trim().equals(
+                        Prefs.str(HawkConfig.LIVE_API_URL, "").trim())) {
             headers.put("User-Agent", liveEntry.optString("ua"));
         }
         try {
@@ -2570,6 +2685,7 @@ public class LiveActivity extends TvActivity {
         // 只比下标会跳过 loadEpg、节目单串旧台；源戳+variant+
         // 分组名+频道名都对上才算同台换线不重拉节目单
         String identity = liveSourceStamp() + "|" + variantIndex
+                + "|" + Prefs.str("native_user_epg_url", "")
                 + "|" + rawGroupName(group) + "|" + name;
         boolean sameChannel = group == playingGroup && channel == playingChannel
                 && identity.equals(playingIdentity);
@@ -2760,6 +2876,9 @@ public class LiveActivity extends TvActivity {
                     || "hls".equalsIgnoreCase(item.getChannelFormat());
             if (!hls || !(lower.startsWith("http://") || lower.startsWith("https://"))
                     || lower.contains("/proxy?")) return;
+            // 带签名/令牌的地址不预取：预取请求可能烧掉一次性
+            // 签名，确认换台时真播反而 403（旧版只挡 /proxy?）。
+            if (hasSignedQuery(url)) return;
             if (url.equals(curPlayUrl)) return;
             long now = System.currentTimeMillis();
             synchronized (prefetchLock) {
@@ -2808,6 +2927,9 @@ public class LiveActivity extends TvActivity {
                     String seg = lastPlaylistEntry(playlist);
                     if (seg == null) return;
                     String segUrl = resolveUrl(mediaUrl, seg);
+                    // 分片地址带签名不预读：烧掉分片令牌得不偿失，
+                    // 清单已预热到连接层就够了
+                    if (hasSignedQuery(segUrl)) return;
                     okhttp3.Request.Builder rb = new okhttp3.Request.Builder()
                             .url(segUrl).header("Range", "bytes=0-65535");
                     applyPrefetchHeaders(rb, headers);
@@ -2836,6 +2958,25 @@ public class LiveActivity extends TvActivity {
                 }
             }, "live-prefetch").start();
         } catch (Throwable ignored) {}
+    }
+
+    /** 地址查询串里带签名类参数（sign/token/auth/expires 等） */
+    private static boolean hasSignedQuery(String url) {
+        if (url == null) return false;
+        int q = url.indexOf('?');
+        if (q < 0 || q >= url.length() - 1) return false;
+        String query = url.substring(q + 1).toLowerCase(Locale.ROOT);
+        for (String part : query.split("&")) {
+            String name = part.split("=", 2)[0];
+            if (name.contains("sign") || name.contains("token")
+                    || name.contains("auth") || name.contains("expire")
+                    || name.equals("key") || name.equals("ak")
+                    || name.equals("sk") || name.contains("session")
+                    || name.contains("ticket") || name.contains("secret")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void applyPrefetchHeaders(okhttp3.Request.Builder rb,
@@ -3140,15 +3281,27 @@ public class LiveActivity extends TvActivity {
         String url = currentLineUrl();
         if (TextUtils.isEmpty(url)) return false;
         JsonObject obj = pickCatchup();
+        String regex = catchupHasSource(obj) ? catchupValue(obj, "regex") : "";
+        // programTag 逐行调用：旧版每行现编译回看正则 + 现算线路
+        // 地址，节目单滚动逐行烧 CPU。按线路+规则缓存判定结果。
+        String key = url + "\n" + (catchupHasSource(obj) ? "1" : "0") + regex;
+        if (key.equals(catchupCacheKey)) return catchupCacheValue;
+        boolean value;
         if (catchupHasSource(obj)) {
-            String regex = catchupValue(obj, "regex");
-            if (regex.isEmpty()) return true;
-            try {
-                return url.contains(regex)
-                        || Pattern.compile(regex).matcher(url).find();
-            } catch (Throwable e) { return false; }
+            if (regex.isEmpty()) {
+                value = true;
+            } else {
+                try {
+                    value = url.contains(regex)
+                            || Pattern.compile(regex).matcher(url).find();
+                } catch (Throwable e) { value = false; }
+            }
+        } else {
+            value = url.contains("/PLTV/");
         }
-        return url.contains("/PLTV/");
+        catchupCacheKey = key;
+        catchupCacheValue = value;
+        return value;
     }
 
     private String buildCatchupUrl(LiveEpgNative.Program program) {
@@ -3178,8 +3331,13 @@ public class LiveActivity extends TvActivity {
         return replay + src;
     }
 
+    private static final Pattern CATCHUP_TOKEN_PATTERN =
+            Pattern.compile("(\\$?\\{[^}]*\\})");
+    private static final Pattern CATCHUP_TAG_PATTERN =
+            Pattern.compile("\\{([^}]*)\\}");
+
     private String formatCatchupSource(String source, LiveEpgNative.Program program) {
-        Matcher m = Pattern.compile("(\\$?\\{[^}]*\\})").matcher(source);
+        Matcher m = CATCHUP_TOKEN_PATTERN.matcher(source);
         StringBuffer sb = new StringBuffer();
         while (m.find()) {
             m.appendReplacement(sb, Matcher.quoteReplacement(
@@ -3190,7 +3348,7 @@ public class LiveActivity extends TvActivity {
     }
 
     private String catchupToken(String token, LiveEpgNative.Program program) {
-        Matcher m = Pattern.compile("\\{([^}]*)\\}").matcher(token);
+        Matcher m = CATCHUP_TAG_PATTERN.matcher(token);
         if (!m.find()) return "";
         String tag = m.group(1);
         if (tag.startsWith("utcend:")) return String.valueOf(program.stop / 1000);
@@ -4251,6 +4409,19 @@ public class LiveActivity extends TvActivity {
         boolean sourceChanged = lastLiveUrl != null
                 && !TextUtils.equals(cur, lastLiveUrl);
         lastLiveUrl = cur;
+        // 自填 EPG 改动不进源戳（进戳会整源重载重启播放），单独比：
+        // 变了只为当前台重拉节目单。旧版源戳不含自填、设置保存也
+        // 不 bump 修订号，返回直播页当前台节目单永不更新=自填不生效。
+        String userEpg = Prefs.str("native_user_epg_url", "");
+        boolean epgChanged = lastUserEpg != null
+                && !TextUtils.equals(userEpg, lastUserEpg);
+        lastUserEpg = userEpg;
+        if (!sourceChanged && epgChanged) {
+            LiveChannelItem item = playingItem();
+            if (item != null) {
+                loadEpg(playingChannelName(), item.getChannelLogo(), item);
+            }
+        }
         if (sourceChanged) {
             firstLoadDone = false;
             pendingLineError = null;
@@ -4554,7 +4725,7 @@ public class LiveActivity extends TvActivity {
                 return true;
             });
             h.itemView.setOnFocusChangeListener((v, focused) -> {
-                if (focused && !playing) schedulePrefetch(item, name);
+                if (focused && !playing && !isEncryptedGroup(group)) schedulePrefetch(item, name);
             });
         }
         @Override public int getItemCount() { return browseEntries().size(); }

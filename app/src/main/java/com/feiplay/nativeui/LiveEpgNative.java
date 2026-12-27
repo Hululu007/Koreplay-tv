@@ -202,11 +202,19 @@ final class LiveEpgNative {
         } catch (Throwable ignored) {}
     }
     /** 主链总预算与单请求 callTimeout：超时进下一路，预算耗尽进兜底 */
-    private static final long MAIN_BUDGET_TODAY_MS = 14_000L;
-    private static final long MAIN_BUDGET_PAST_MS = 8_000L;
-    private static final long MAIN_BUDGET_PAST_DEAD_MS = 4_000L;
-    private static final long PER_REQUEST_TODAY_MS = 9_000L;
-    private static final long PER_REQUEST_PAST_MS = 6_000L;
+    // 慢点封顶：旧版今天主链 14 秒 + 兜底竞速 15 秒 = 最坏 29 秒
+    // 才出空单，过去六天每天 8 秒串行 = 48 秒。现主链/单请求
+    // 收紧（能出的源实测都在 3 秒内回，403/204 更是秒回），
+    // 今天总封顶 18 秒、过去六天总封顶 24 秒（见 Session 截止），
+    // 兜底竞速 12 秒且补发间隔 0.8 秒。源顺序/胜出规则不变。
+    private static final long MAIN_BUDGET_TODAY_MS = 10_000L;
+    private static final long MAIN_BUDGET_PAST_MS = 6_000L;
+    private static final long MAIN_BUDGET_PAST_DEAD_MS = 3_000L;
+    private static final long PER_REQUEST_TODAY_MS = 6_000L;
+    private static final long PER_REQUEST_PAST_MS = 4_000L;
+    private static final long TODAY_TOTAL_MS = 18_000L;
+    private static final long REST_TOTAL_MS = 24_000L;
+    private static final long FALLBACK_RACE_MS = 12_000L;
     /** 结果缓存：七天齐全长缓存，部分覆盖短缓存允许后续补拉 */
     private static final long CACHE_COMPLETE_MS = 6 * 60 * 60 * 1000L;
     private static final long CACHE_PARTIAL_MS = 2 * 60 * 1000L;
@@ -335,8 +343,16 @@ final class LiveEpgNative {
     }
 
     /** 带频道 tvg-id/tvg-name 的会话（APTV tvg 匹配件） */
+    // 单会话：新会话建立即取消上一会话令牌。旧版快速换台时旧
+    // 会话 rest/兜底竞速与新会话 today 并行双跑，抢带宽抢 CPU，
+    // 新台节目单反而更慢（双会话竞速）。
+    private static volatile Token activeToken = null;
+
     static Session session(String channelName, String tagName, String configEpg,
                            Token token, String tvgId, String tvgName) {
+        Token prev = activeToken;
+        if (prev != null && prev != token) prev.cancel();
+        activeToken = token;
         return new Session(channelName, tagName, configEpg, token,
                 tvgId == null ? "" : tvgId.trim(),
                 tvgName == null ? "" : tvgName.trim());
@@ -364,6 +380,12 @@ final class LiveEpgNative {
          *  兜底没覆盖的那天仍给主链一次短预算机会，不锁死回看（审计批 1） */
         private boolean mainDeadToday = false;
         private boolean mainPastRetried = false;
+        /** 今天/补齐总截止：兜底竞速不许越过它（最坏时长封顶） */
+        private long activeDeadlineMs = Long.MAX_VALUE;
+        /** 今天够条数的源下标：过去天先试它，不逐天重走全队列 */
+        private int successSourceIndex = -1;
+        /** 今天单请求耗满超时仍 0 条的源地址：过去天跳过不重烧 */
+        private final Set<String> timeoutSources = new HashSet<>();
         /** 本会话兜底整份（可多份合并：一天源 + 后补的多天源） */
         private final List<String> fallbackBodies = new ArrayList<>();
         private final List<String> fallbackUrls = new ArrayList<>();
@@ -397,6 +419,7 @@ final class LiveEpgNative {
         private boolean shouldContinue() { return !token.cancelled; }
 
         List<Program> today() {
+            activeDeadlineMs = System.currentTimeMillis() + TODAY_TOTAL_MS;
             List<Program> list = day(0);
             publishTrace(list);
             return list;
@@ -407,6 +430,7 @@ final class LiveEpgNative {
          *  锁不住的过去六天）只短缓存，过期后重进允许补拉；
          *  今天为空更短。全空不缓存。键带源签名，换源不串旧单。 */
         List<Program> rest(List<Program> todayPrograms) {
+            activeDeadlineMs = System.currentTimeMillis() + REST_TOTAL_MS;
             List<Program> all = new ArrayList<>(todayPrograms);
             Set<String> seen = new HashSet<>();
             for (Program p : todayPrograms) {
@@ -415,7 +439,12 @@ final class LiveEpgNative {
             boolean complete = todayPrograms.size() >= MIN_DAY_PROGRAMS;
             for (int offset = 1; offset < REPLAY_DAYS; offset++) {
                 if (!shouldContinue()) return null;
-                List<Program> dayList = day(offset);
+                // 补齐总预算耗尽：剩下天只切已有兜底整份，不再逐天
+                // 发请求（旧版六天串行最坏 48 秒还占着会话）
+                List<Program> dayList =
+                        System.currentTimeMillis() > activeDeadlineMs
+                                ? fallbackSliceForOffset(offset)
+                                : day(offset);
                 if (dayList.size() < MIN_DAY_PROGRAMS) complete = false;
                 for (Program p : dayList) {
                     String key = p.start + "|" + p.stop + "|" + p.title;
@@ -428,12 +457,20 @@ final class LiveEpgNative {
                 long ttl = complete ? CACHE_COMPLETE_MS
                         : todayPrograms.size() >= MIN_DAY_PROGRAMS
                                 ? CACHE_PARTIAL_MS : CACHE_NO_TODAY_MS;
+                if (CACHE.size() > 64) CACHE.clear();
                 CACHE.put(cacheKey(channelName, sourceSig),
                         new CacheEntry(all, System.currentTimeMillis() + ttl));
             }
             // 补齐过程的轨迹（多天补拉等）刷新进 debugText，空单时能看到
             publishTrace(todayPrograms);
             return all;
+        }
+
+        private List<Program> fallbackSliceForOffset(int offset) {
+            Calendar cal = Calendar.getInstance();
+            cal.setTime(todayDate);
+            cal.add(Calendar.DAY_OF_YEAR, -offset);
+            return fallbackSlice(cal.getTime());
         }
 
         private List<Program> day(int offset) {
@@ -495,9 +532,18 @@ final class LiveEpgNative {
          */
         private List<Program> mainChain(Date date, boolean isToday, long budgetMs) {
             List<Program> best = new ArrayList<>();
-            long deadline = System.currentTimeMillis() + budgetMs;
+            long deadline = Math.min(System.currentTimeMillis() + budgetMs,
+                    activeDeadlineMs);
             long perRequestCap = isToday ? PER_REQUEST_TODAY_MS : PER_REQUEST_PAST_MS;
-            for (String[] source : sources) {
+            // 过去天先试今天够条数的源，其余按原序补；今天超时
+            // 耗满的源过去天跳过（403/204 快回的不跳，只跳真超时）
+            List<String[]> ordered = new ArrayList<>(sources);
+            if (!isToday && successSourceIndex > 0
+                    && successSourceIndex < ordered.size()) {
+                ordered.add(0, ordered.remove(successSourceIndex));
+            }
+            for (String[] source : ordered) {
+                if (!isToday && timeoutSources.contains(source[1])) continue;
                 List<String> query = isTemplate(source[1])
                         ? names : names.subList(0, Math.min(1, names.size()));
                 for (String name : query) {
@@ -510,12 +556,22 @@ final class LiveEpgNative {
                         return best;
                     }
                     long t0 = System.currentTimeMillis();
-                    List<Program> list = requestDay(url, date,
-                            Math.min(perRequestCap, remain));
-                    appendTrace(source[0], url,
-                            System.currentTimeMillis() - t0, list.size());
+                    long cap = Math.min(perRequestCap, remain);
+                    boolean wasCached = bodyCache.containsKey(url);
+                    List<Program> list = requestDay(url, date, cap);
+                    long took = System.currentTimeMillis() - t0;
+                    appendTrace(source[0], url, took, list.size());
+                    if (list.isEmpty() && cap > 0 && took >= cap - 100
+                            && !wasCached) {
+                        timeoutSources.add(source[1]);
+                    }
                     if (list.size() > best.size()) best = list;
-                    if (best.size() >= MIN_DAY_PROGRAMS) return best;
+                    if (best.size() >= MIN_DAY_PROGRAMS) {
+                        if (isToday) {
+                            successSourceIndex = sources.indexOf(source);
+                        }
+                        return best;
+                    }
                 }
             }
             // 救回路一：默认源绕开接口代理/hosts/DoH 状态，系统 DNS 直连
@@ -732,7 +788,10 @@ final class LiveEpgNative {
                 String[] mOut = new String[1];
                 parsed = parseXmlAll(body, tagName, tvgId, matchTargets, mOut);
                 if (lastMatch.isEmpty() && mOut[0] != null) lastMatch = mOut[0];
-                if (body == fallbackBody) FALLBACK_PARSED.put(parsedKey, parsed);
+                if (body == fallbackBody) {
+                    if (FALLBACK_PARSED.size() > 32) FALLBACK_PARSED.clear();
+                    FALLBACK_PARSED.put(parsedKey, parsed);
+                }
             }
             fallbackBodies.add(body);
             fallbackUrls.add(url == null ? "" : url);
@@ -765,7 +824,7 @@ final class LiveEpgNative {
 
         /**
          * 兜底竞速：候选主机错峰补发（国内三路先发，镜像/raw
-         * 每 1.5 秒补一路），总封顶 15 秒。审计批 1 胜出规则：
+         * 每 0.8 秒补一路），总封顶 12 秒且不越今天/补齐总截止。审计批 1 胜出规则：
          * 必须验本台请求日有条数（旧版只含台名就胜出）；
          * 覆盖≥6 天且请求日≥MIN 立即胜；覆盖少者先暂定，
          * 留等待窗口（一天源 5 秒、2-5 天 2.5 秒）等覆盖
@@ -791,7 +850,9 @@ final class LiveEpgNative {
                 last7.add(ymd(cal.getTime()));
                 cal.add(Calendar.DAY_OF_YEAR, -1);
             }
-            final long deadline = System.currentTimeMillis() + 15_000;
+            final long deadline = Math.min(
+                    System.currentTimeMillis() + FALLBACK_RACE_MS,
+                    activeDeadlineMs);
             java.util.concurrent.ExecutorService exec =
                     java.util.concurrent.Executors.newCachedThreadPool(r -> {
                         Thread t = new Thread(r, "epg-fallback-race");
@@ -818,7 +879,7 @@ final class LiveEpgNative {
                     // 前三路（国内）立即全发，之后每 1.5 秒补一路；
                     // 暂定窗口/总封顶 whichever 先到就收口
                     long waitMs = submitted < 3 ? 0
-                            : submitted < candidates.size() ? 1_500
+                            : submitted < candidates.size() ? 800
                             : Math.max(1, deadline - System.currentTimeMillis());
                     waitMs = Math.min(waitMs, Math.max(0,
                             Math.min(deadline, provisionalDeadline)
@@ -964,7 +1025,11 @@ final class LiveEpgNative {
                 if (resp.code() != 200 || resp.body() == null) {
                     return FallbackResult.fail(url, "HTTP" + resp.code());
                 }
-                byte[] bytes = resp.body().bytes();
+                byte[] bytes = readCapped(resp.body().byteStream(),
+                        DISK_BODY_MAX_BYTES);
+                if (bytes == null) {
+                    return FallbackResult.fail(url, "正文超限");
+                }
                 String body = decodeMaybeGzip(bytes);
                 if (!body.contains("<programme")) {
                     return FallbackResult.fail(url, "无节目" + body.length() + "字");
@@ -991,14 +1056,18 @@ final class LiveEpgNative {
          * 不做 DOM 解析，竞速各路并行扫也不重。
          * 返回 {请求日条数, 今天条数, 覆盖天数}。
          */
+        private static final Pattern SCAN_CHANNEL_PATTERN =
+                Pattern.compile("<channel\\b[^>]*>");
+        private static final Pattern SCAN_DISPLAY_PATTERN =
+                Pattern.compile("<display-name[^>]*>([^<]*)</display-name>");
+        private static final Pattern SCAN_PROGRAMME_PATTERN =
+                Pattern.compile("<programme\\b[^>]*>");
+
         private int[] scanCoverage(String body, String reqDate, String today,
                                    Set<String> last7) {
             Set<String> ids = new HashSet<>();
             int matchCode = 0;
-            Pattern display = Pattern.compile(
-                    "<display-name[^>]*>([^<]*)</display-name>");
-            java.util.regex.Matcher ch = Pattern.compile(
-                    "<channel\\b[^>]*>").matcher(body);
+            java.util.regex.Matcher ch = SCAN_CHANNEL_PATTERN.matcher(body);
             while (ch.find()) {
                 String tag = ch.group();
                 String id = attrOf(tag, "id");
@@ -1019,8 +1088,8 @@ final class LiveEpgNative {
                 // 自闭合 channel 不会吞掉后面的频道
                 int close = body.indexOf("</channel>", ch.end());
                 if (close < 0 || close - ch.end() > 4096) continue;
-                java.util.regex.Matcher dn =
-                        display.matcher(body.substring(ch.end(), close));
+                java.util.regex.Matcher dn = SCAN_DISPLAY_PATTERN
+                        .matcher(body.substring(ch.end(), close));
                 while (dn.find()) {
                     if (matchTargets.contains(normalize(dn.group(1)))) {
                         ids.add(id);
@@ -1034,9 +1103,14 @@ final class LiveEpgNative {
             // channel 是否本台按 id 缓存判定，整份十万条 programme
             // 不逐条跑 normalize 的正则
             HashMap<String, Boolean> channelMatch = new HashMap<>();
-            java.util.regex.Matcher pg = Pattern.compile(
-                    "<programme\\b[^>]*>").matcher(body);
+            java.util.regex.Matcher pg = SCAN_PROGRAMME_PATTERN.matcher(body);
+            int scanned = 0;
             while (pg.find()) {
+                // 会话已取消就停扫：整份十万条正则扫完才发现
+                // 没人要了，纯抢新会话 CPU
+                if ((++scanned & 0x3FF) == 0 && !shouldContinue()) {
+                    return new int[]{0, 0, 0, 0};
+                }
                 String tag = pg.group();
                 String channel = attrOf(tag, "channel");
                 if (channel == null) continue;
@@ -1081,7 +1155,13 @@ final class LiveEpgNative {
                                      new java.io.ByteArrayInputStream(bytes))) {
                     byte[] buf = new byte[16384];
                     int n;
-                    while ((n = gz.read(buf)) > 0) out.write(buf, 0, n);
+                    // gzip 炸弹限长：解压后超限直接抛，调用方按失败处理
+                    while ((n = gz.read(buf)) > 0) {
+                        if (out.size() + n > DISK_BODY_MAX_BYTES) {
+                            throw new java.io.IOException("gzip body too large");
+                        }
+                        out.write(buf, 0, n);
+                    }
                 }
                 return out.toString("UTF-8");
             }
@@ -1181,13 +1261,39 @@ final class LiveEpgNative {
                     new okhttp3.Request.Builder().url(url).build());
             token.add(call);
             try (okhttp3.Response resp = call.execute()) {
-                String body = resp.body() == null ? "" : resp.body().string();
-                if (body == null) body = "";
+                if (resp.body() == null) {
+                    lastFetchInfo = resp.code() + "/0字";
+                    return "";
+                }
+                // 流式限长读：旧版 resp.body().string() 无上限，
+                // 异常大正文直接 OOM，且大正文进会话/落盘缓存后
+                // 每台重复解析毒化后续节目单。超限整份丢弃。
+                byte[] bytes = readCapped(resp.body().byteStream(),
+                        DISK_BODY_MAX_BYTES);
+                if (bytes == null) {
+                    lastFetchInfo = resp.code() + "/正文超限";
+                    return "";
+                }
+                String body = new String(bytes, "UTF-8");
                 lastFetchInfo = resp.code() + "/" + body.length() + "字";
                 return resp.code() == 200 ? body : "";
             } finally {
                 token.remove(call);
             }
+        }
+
+        /** 限长读流：超过 cap 返回 null（不把超限正文留在内存） */
+        private byte[] readCapped(java.io.InputStream in, long cap)
+                throws java.io.IOException {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (out.size() + n > cap) return null;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
         }
 
         /** 轨迹结构化（APTV 调试件）：来源标签 主机 耗时 条数
@@ -1262,13 +1368,20 @@ final class LiveEpgNative {
 
     /** 读落盘正文并验保鲜：XML 整份须含今天节目且 36 小时内；
      *  逐日 JSON 过去日期 7 天、今天 2 小时；其余 2 小时。 */
+    private static final Pattern DISK_DATE_PATTERN =
+            Pattern.compile("date=(\\d{4}-\\d{2}-\\d{2})");
+
     private static String readDiskBody(String url) {
         File file = diskFile(url);
         if (file == null) return null;
         synchronized (DISK_LOCK) {
             try {
-                if (!file.isFile() || file.length() <= 0
-                        || file.length() > DISK_BODY_MAX_BYTES) return null;
+                if (!file.isFile() || file.length() <= 0) return null;
+                if (file.length() > DISK_BODY_MAX_BYTES) {
+                    // 超限毒文件删掉：留着每次读都白判一遍还占总量
+                    file.delete();
+                    return null;
+                }
                 long age = System.currentTimeMillis() - file.lastModified();
                 if (age < 0) age = 0;
                 byte[] bytes = new byte[(int) file.length()];
@@ -1293,8 +1406,7 @@ final class LiveEpgNative {
                     return body;
                 }
                 String day = null;
-                java.util.regex.Matcher m = Pattern.compile(
-                        "date=(\\d{4}-\\d{2}-\\d{2})").matcher(url);
+                java.util.regex.Matcher m = DISK_DATE_PATTERN.matcher(url);
                 if (m.find()) day = m.group(1);
                 SimpleDateFormat f =
                         new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
@@ -1314,16 +1426,23 @@ final class LiveEpgNative {
     private static boolean writeDiskBody(String url, String body) {
         File file = diskFile(url);
         if (file == null || body == null || body.isEmpty()) return false;
-        if (body.length() > DISK_BODY_MAX_BYTES) return false;
+        // 按字节判：旧版按字符数，中文正文落盘可达上限 3 倍，
+        // 写进去读不出来（读侧按字节拒）还挤掉正常缓存
+        byte[] bodyBytes;
+        try { bodyBytes = body.getBytes("UTF-8"); }
+        catch (Throwable th) { return false; }
+        if (bodyBytes.length > DISK_BODY_MAX_BYTES) return false;
         String trim = body.trim();
         if (!body.contains("<programme") && !trim.startsWith("{")) return false;
         synchronized (DISK_LOCK) {
             try {
                 File dir = file.getParentFile();
                 if (dir != null && !dir.exists()) dir.mkdirs();
-                File tmp = new File(dir, file.getName() + ".tmp");
+                File tmp = new File(dir, file.getName() + "."
+                        + Thread.currentThread().getId() + "."
+                        + System.nanoTime() + ".tmp");
                 try (FileOutputStream out = new FileOutputStream(tmp)) {
-                    out.write(body.getBytes("UTF-8"));
+                    out.write(bodyBytes);
                 }
                 if (file.exists()) file.delete();
                 if (!tmp.renameTo(file)) {

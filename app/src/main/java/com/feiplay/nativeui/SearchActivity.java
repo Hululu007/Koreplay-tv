@@ -135,6 +135,7 @@ public class SearchActivity extends TvActivity {
     private final StringBuilder input = new StringBuilder();
     private String keyword = "";
     private Button lastKeyBtn;
+    private View lastFocusView; // 焦点被刷新回收丢了时按方向键恢复到这里
     private final List<List<Button>> keyBtns = new ArrayList<>();
     private Button filterBtn;
     private final List<Button> topBtns = new ArrayList<>();
@@ -152,7 +153,10 @@ public class SearchActivity extends TvActivity {
     private SuggestAdapter suggestAdapter;
     private final List<String> suggestions = new ArrayList<>();
     private boolean suggestLoading = false;
-    private int suggestGen = 0;
+    private volatile int suggestGen = 0; // 联想后台线程读它判过期
+    // 在飞联想 HTTP 调用登记表：新键/隐藏/退出真取消，不再每键堆 3 线程
+    private final List<okhttp3.Call> suggestCalls =
+            Collections.synchronizedList(new ArrayList<>());
     private Runnable suggestRunnable;
 
     private LinearLayout historyBlock;
@@ -191,6 +195,8 @@ public class SearchActivity extends TvActivity {
     private final Set<SearchTask> runningTasks = Collections.synchronizedSet(new HashSet<>());
     private ThreadPoolExecutor searchExecutor;
     private ScheduledExecutorService searchScheduler;
+    // 已退役的搜索池（僵尸线程还在里面跑）：退役封顶，防反复新搜堆线程
+    private final List<ThreadPoolExecutor> retiredSearchExecutors = new ArrayList<>();
     private int lastPosterPos = -1;
     private String lastPosterKey = "";
     // 样式二预取：焦点停留 350ms 才后台拉整套详情，快速滑过不触发
@@ -351,6 +357,7 @@ public class SearchActivity extends TvActivity {
         main.removeCallbacks(railSelectRunnable);
         stopSearchRuntime(true, true);
         suggestGen++;
+        cancelSuggestCalls();
         hotGen++;
         super.onDestroy();
     }
@@ -837,7 +844,19 @@ public class SearchActivity extends TvActivity {
         statusTv.setText("输入片名首字母，右侧出联想；按「搜索」搜全部站源。");
     }
 
+    private void cancelSuggestCalls() {
+        List<okhttp3.Call> copy;
+        synchronized (suggestCalls) {
+            copy = new ArrayList<>(suggestCalls);
+            suggestCalls.clear();
+        }
+        for (okhttp3.Call c : copy) {
+            try { c.cancel(); } catch (Throwable ignored) {}
+        }
+    }
+
     private void scheduleSuggest() {
+        cancelSuggestCalls(); // 新键立刻取消上一轮在飞联想，不等防抖到点
         String text = input.toString().trim();
         if (suggestRunnable != null) main.removeCallbacks(suggestRunnable);
         if (text.isEmpty()) {
@@ -851,6 +870,7 @@ public class SearchActivity extends TvActivity {
 
     private void hideSuggest() {
         suggestGen++;
+        cancelSuggestCalls();
         if (suggestRunnable != null) main.removeCallbacks(suggestRunnable);
         suggestions.clear();
         suggestLoading = false;
@@ -860,21 +880,28 @@ public class SearchActivity extends TvActivity {
 
     /** 联想照现版：爱奇艺 + 腾讯视频两个公开接口并发，合并去重取 15。 */
     private void fetchSuggest(String word, int gen) {
+        cancelSuggestCalls();
         suggestLoading = true;
         suggestOverlay.setVisibility(View.VISIBLE);
         suggestAdapter.notifyDataSetChanged();
         new Thread(() -> {
             LinkedHashSet<String> merged = new LinkedHashSet<>();
             Thread t1 = new Thread(() -> {
-                List<String> r = fetchIqiyiSuggest(word);
+                List<String> r = fetchIqiyiSuggest(word, gen);
                 synchronized (merged) { merged.addAll(r); }
             });
             Thread t2 = new Thread(() -> {
-                List<String> r = fetchTencentSuggest(word);
+                List<String> r = fetchTencentSuggest(word, gen);
                 synchronized (merged) { merged.addAll(r); }
             });
             t1.start(); t2.start();
-            try { t1.join(6000); t2.join(6000); } catch (InterruptedException ignored) {}
+            // 总截止 6 秒（旧版两 join 各 6 秒串行等，最长拖 12 秒）
+            long deadline = System.currentTimeMillis() + 6000;
+            try {
+                t1.join(6000);
+                long left = deadline - System.currentTimeMillis();
+                if (left > 0) t2.join(left);
+            } catch (InterruptedException ignored) {}
             List<String> out = new ArrayList<>(merged);
             if (out.size() > 15) out = out.subList(0, 15);
             final List<String> result = out;
@@ -891,12 +918,12 @@ public class SearchActivity extends TvActivity {
         }, "search-suggest").start();
     }
 
-    private List<String> fetchIqiyiSuggest(String word) {
+    private List<String> fetchIqiyiSuggest(String word, int gen) {
         List<String> out = new ArrayList<>();
         try {
             JSONObject json = httpGetJson(
                     "https://suggest.video.iqiyi.com/?if=mobile&key=" + urlEncode(word),
-                    null, DESKTOP_UA);
+                    null, DESKTOP_UA, suggestCalls, gen);
             if (json == null || !"A00000".equals(json.optString("code"))) return out;
             JSONArray data = json.optJSONArray("data");
             if (data == null) return out;
@@ -909,13 +936,13 @@ public class SearchActivity extends TvActivity {
         return out;
     }
 
-    private List<String> fetchTencentSuggest(String word) {
+    private List<String> fetchTencentSuggest(String word, int gen) {
         List<String> out = new ArrayList<>();
         try {
             JSONObject json = httpGetJson(
                     "https://tv.aiseet.atianqi.com/i-tvbin/qtv_video/search/get_search_smart_box"
                             + "?format=json&page_num=0&page_size=20&key=" + urlEncode(word),
-                    null, DESKTOP_UA);
+                    null, DESKTOP_UA, suggestCalls, gen);
             if (json == null) return out;
             JSONObject result = json.optJSONObject("result");
             if (result == null || result.optInt("ret", -1) != 0) return out;
@@ -1038,15 +1065,31 @@ public class SearchActivity extends TvActivity {
         return hotGroups.isEmpty() ? new ArrayList<>() : hotGroups.get(0).items;
     }
 
-    /** 热榜照现版三源：komect/豆瓣/夸克 → 榜单A/B/C，每榜取 60。 */
+    /** 热榜照现版三源：komect/豆瓣/夸克 → 榜单A/B/C，每榜取 60。
+     *  三源并发拉（旧版串行，每源连接+读各 5 秒超时，最坏拖 ~30 秒
+     *  才出榜）；结果仍按 A/B/C 顺序组装，总截止 12 秒。 */
     private List<HotGroup> fetchTrending(int cat) {
+        @SuppressWarnings("unchecked")
+        List<HotItem>[] parts = new List[3];
+        Thread[] ts = new Thread[3];
+        ts[0] = new Thread(() -> parts[0] = fetchKomect(cat), "hot-komect");
+        ts[1] = new Thread(() -> parts[1] = fetchDouban(cat), "hot-douban");
+        ts[2] = new Thread(() -> parts[2] = fetchQuark(cat), "hot-quark");
+        for (Thread t : ts) t.start();
+        long deadline = System.currentTimeMillis() + 12000;
+        for (Thread t : ts) {
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) break;
+            try { t.join(left); } catch (InterruptedException ignored) { break; }
+        }
         List<HotGroup> out = new ArrayList<>();
-        List<HotItem> a = fetchKomect(cat);
-        if (!a.isEmpty()) out.add(new HotGroup("alpha", "榜单A", cap60(a)));
-        List<HotItem> b = fetchDouban(cat);
-        if (!b.isEmpty()) out.add(new HotGroup("beta", "榜单B", cap60(b)));
-        List<HotItem> c = fetchQuark(cat);
-        if (!c.isEmpty()) out.add(new HotGroup("gamma", "榜单C", cap60(c)));
+        String[] keys = {"alpha", "beta", "gamma"};
+        String[] labels = {"榜单A", "榜单B", "榜单C"};
+        for (int i = 0; i < 3; i++) {
+            if (parts[i] != null && !parts[i].isEmpty()) {
+                out.add(new HotGroup(keys[i], labels[i], cap60(parts[i])));
+            }
+        }
         return out;
     }
 
@@ -1356,10 +1399,17 @@ public class SearchActivity extends TvActivity {
         }
     }
 
+    private int searchPoolMax() {
+        int bySdk = android.os.Build.VERSION.SDK_INT >= 35 ? 24
+                : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12;
+        // 至少 BATCH+6：旧 SDK 上限 12=BATCH，慢源占满后 1.2 秒让位
+        // 永远启动不了下一个，只能等慢源跑完/60 秒硬截止。
+        return Math.max(bySdk, BATCH + 6);
+    }
+
     private void ensureSearchRuntime() {
         if (searchExecutor == null || searchExecutor.isShutdown()) {
-            int max = android.os.Build.VERSION.SDK_INT >= 35 ? 24
-                    : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12;
+            int max = searchPoolMax();
             searchExecutor = new ThreadPoolExecutor(0, max, 30, TimeUnit.SECONDS,
                     new SynchronousQueue<>(), r -> {
                         Thread t = new Thread(r, "native-search");
@@ -1386,13 +1436,29 @@ public class SearchActivity extends TvActivity {
         releasedKeys.clear();
         for (SearchTask t : new ArrayList<>(runningTasks)) detachTask(t);
         runningTasks.clear();
-        // 线程池不随取消销毁：阻塞中的爬虫调用不响应中断（僵尸任务），
-        // 销毁重建只会让新搜索再开一批线程与僵尸一起抢 loader 锁；
-        // 同一池封顶总线程，僵尸占位、新任务排队，僵尸结束时有回调补位。
-        // 真退出页面（onDestroy）才 shutdown。
+        // 僵尸占池：阻塞中的爬虫调用不响应中断，取消后仍占着池线程，
+        // 新搜索只能排队等它。退役旧池让新搜索用新池立刻开跑，僵尸
+        // 在退役池里自生自灭（结果按 gen 丢弃）；退役池活跃线程封顶
+        // 一个池的量，超了就不再退役、沿用现池排队，防反复新搜
+        // 无限堆线程抢 loader 锁。真退出页面全部 shutdown。
         if (shutdownPool) {
             if (searchScheduler != null) { searchScheduler.shutdownNow(); searchScheduler = null; }
             if (searchExecutor != null) { searchExecutor.shutdownNow(); searchExecutor = null; }
+            for (ThreadPoolExecutor ex : retiredSearchExecutors) ex.shutdownNow();
+            retiredSearchExecutors.clear();
+        } else if (searchExecutor != null && searchExecutor.getActiveCount() > 0) {
+            int retiredActive = 0;
+            java.util.Iterator<ThreadPoolExecutor> it = retiredSearchExecutors.iterator();
+            while (it.hasNext()) {
+                ThreadPoolExecutor ex = it.next();
+                if (ex.getActiveCount() == 0) it.remove();
+                else retiredActive += ex.getActiveCount();
+            }
+            if (retiredActive < searchPoolMax()) {
+                retiredSearchExecutors.add(searchExecutor);
+                searchExecutor.shutdownNow();
+                searchExecutor = null; // ensureSearchRuntime 建新池
+            }
         }
         try { OkGo.getInstance().cancelTag("detail_fallback_search"); } catch (Throwable ignored) {}
         try { JsLoader.stopSearch(); } catch (Throwable ignored) {}
@@ -1429,9 +1495,7 @@ public class SearchActivity extends TvActivity {
 
     private boolean submitTask(final SearchTask task) {
         if (!pendingKeys.contains(task.key) || task.gen != searchGen) return false;
-        int max = android.os.Build.VERSION.SDK_INT >= 35 ? 24
-                : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12;
-        if (runningTasks.size() >= max) return false;
+        if (runningTasks.size() >= searchPoolMax()) return false;
         runningTasks.add(task);
         // 观察者在主线程注册（LiveData 要求），爬虫调用放搜索线程池：
         // core 的 spider 搜索是同步阻塞的，绝不能在主线程跑。
@@ -1457,6 +1521,10 @@ public class SearchActivity extends TvActivity {
         } catch (Throwable e) {
             runningTasks.remove(task);
             detachTask(task);
+            // detach 把 done 置 true，任务却要回等待队列重试：不复位的话
+            // 重试成功后结果被 onTaskResult 当迟到丢弃、硬截止也不判，
+            // 该源永久挂在 pending 里「还在搜」。
+            task.done = false;
             // 池被僵尸占满被拒：1 秒后重试，不让排队源永久没人启动
             if (searchScheduler != null && !searchScheduler.isShutdown()) {
                 try {
@@ -1850,6 +1918,29 @@ public class SearchActivity extends TvActivity {
         else if (!keyBtns.isEmpty()) keyBtns.get(0).get(0).requestFocus();
     }
 
+    /** 焦点丢失恢复：上次焦点还显示着就回它；否则按当前面板落点
+     *  （筛选面板→全选，结果页→原海报，其余→键盘原键）。 */
+    private void restoreLostFocus() {
+        if (lastFocusView != null && lastFocusView.isShown()
+                && lastFocusView.isAttachedToWindow()
+                && lastFocusView.requestFocus()) {
+            return;
+        }
+        if (filterOverlay != null
+                && filterOverlay.getVisibility() == View.VISIBLE
+                && filterAllBtn != null) {
+            filterAllBtn.requestFocus();
+        } else if (resultsView != null
+                && resultsView.getVisibility() == View.VISIBLE
+                && lastPosterPos >= 0 && posterAdapter != null
+                && posterAdapter.getItemCount() > 0) {
+            Ui.focusGridItem(resultGrid,
+                    Math.min(lastPosterPos, posterAdapter.getItemCount() - 1));
+        } else {
+            backToKeyboard();
+        }
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
@@ -1869,7 +1960,22 @@ public class SearchActivity extends TvActivity {
                 return super.dispatchKeyEvent(event);
             }
             View f = getCurrentFocus();
-            if (f == null) return super.dispatchKeyEvent(event);
+            if (f == null) {
+                // 焦点被列表刷新回收丢了：方向/确认键先恢复焦点，
+                // 旧版直接交系统，焦点不回来、遥控器按什么都没反应。
+                if (code == KeyEvent.KEYCODE_DPAD_UP
+                        || code == KeyEvent.KEYCODE_DPAD_DOWN
+                        || code == KeyEvent.KEYCODE_DPAD_LEFT
+                        || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                        || code == KeyEvent.KEYCODE_DPAD_CENTER
+                        || code == KeyEvent.KEYCODE_ENTER
+                        || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                    restoreLostFocus();
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            lastFocusView = f;
 
             if (filterOverlay.getVisibility() == View.VISIBLE) {
                 return handleFilterKeys(event, code, f);
@@ -2544,7 +2650,16 @@ public class SearchActivity extends TvActivity {
     }
 
     private JSONObject httpGetJson(String url, Map<String, String> headers, String ua) {
+        return httpGetJson(url, headers, ua, null, -1);
+    }
+
+    /** callSink 非空时登记在飞 Call 供取消；suggestGenCheck>=0 时
+     *  代次已过期（用户又按键）直接放弃，不发请求。 */
+    private JSONObject httpGetJson(String url, Map<String, String> headers, String ua,
+                                   List<okhttp3.Call> callSink, int suggestGenCheck) {
+        okhttp3.Call call = null;
         try {
+            if (suggestGenCheck >= 0 && suggestGenCheck != suggestGen) return null;
             okhttp3.OkHttpClient client =
                     com.github.tvbox.osc.util.OkGoHelper.getDefaultClient();
             if (client == null) client = com.github.catvod.net.OkHttp.client();
@@ -2561,12 +2676,22 @@ public class SearchActivity extends TvActivity {
                     rb.header(e.getKey(), e.getValue());
                 }
             }
-            try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
+            call = client.newCall(rb.build());
+            if (callSink != null) {
+                callSink.add(call);
+                if (suggestGenCheck >= 0 && suggestGenCheck != suggestGen) {
+                    call.cancel();
+                    return null;
+                }
+            }
+            try (okhttp3.Response resp = call.execute()) {
                 if (resp.code() < 200 || resp.code() > 299 || resp.body() == null) return null;
                 return new JSONObject(resp.body().string());
             }
         } catch (Exception e) {
             return null;
+        } finally {
+            if (callSink != null && call != null) callSink.remove(call);
         }
     }
 

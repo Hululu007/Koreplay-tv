@@ -13,7 +13,7 @@ android {
         applicationId 'com.feiplay.tv.native'
         minSdk 26
         targetSdk 28
-        versionCode 1006000
+        versionCode 1006009
         versionName '1.6.0'
         multiDexEnabled true
         missingDimensionStrategy 'playbackEngine', 'media3'

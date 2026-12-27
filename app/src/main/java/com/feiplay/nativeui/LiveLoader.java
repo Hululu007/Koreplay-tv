@@ -73,14 +73,72 @@ final class LiveLoader {
 
     /** force=true（刷新接口）绕过直播配置缓存与订阅正文缓存真重拉
      *  （照原版 A useCache=!force）；联网失败回旧缓存不刷没。 */
+    // 同钥匙加载单飞：首页预加载与进直播页同源同 force 时后者
+    // 直接等前者结果，不再排队进 LOAD_LOCK 把整份配置+订阅
+    // 再拉一遍（锁内最长等配置回调，排队就是双倍等待）。
+    private static final Object INFLIGHT_LOCK = new Object();
+    private static String inflightKey = null;
+    private static Result inflightResult = null;
+    private static boolean inflightDone = false;
+
+    private static String loadKey(boolean force) {
+        String live = "", api = "", cur = "", rev = "";
+        try {
+            live = Hawk.get(HawkConfig.LIVE_API_URL, "");
+            api = Hawk.get(HawkConfig.API_URL, "");
+            cur = Hawk.get("mobile_live_current", "");
+            Object rv = Hawk.get("mobile_live_revision", "");
+            rev = rv == null ? "" : String.valueOf(rv);
+        } catch (Throwable ignored) {}
+        return (force ? "F|" : "N|") + live + "|" + api + "|" + cur + "|" + rev;
+    }
+
     static Result load(boolean force) {
-        synchronized (LOAD_LOCK) {
-            Result r = new Result();
-            String err = loadConfig(force);
-            if (err != null) { r.error = err; return r; }
-            fillFromCurrent(r, force);
-            return r;
+        String key = loadKey(force);
+        synchronized (INFLIGHT_LOCK) {
+            if (key.equals(inflightKey) && !inflightDone) {
+                long deadline = System.currentTimeMillis() + 45_000;
+                while (!inflightDone && key.equals(inflightKey)) {
+                    long remain = deadline - System.currentTimeMillis();
+                    if (remain <= 0) break;
+                    try { INFLIGHT_LOCK.wait(remain); }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                if (inflightDone && key.equals(inflightKey)
+                        && inflightResult != null) {
+                    return inflightResult;
+                }
+            }
+            inflightKey = key;
+            inflightResult = null;
+            inflightDone = false;
         }
+        Result r;
+        try {
+            synchronized (LOAD_LOCK) {
+                r = new Result();
+                String err = loadConfig(force);
+                if (err != null) {
+                    r.error = err;
+                } else {
+                    fillFromCurrent(r, force);
+                }
+            }
+        } catch (Throwable th) {
+            r = new Result();
+            r.error = "直播加载失败，按「刷新接口」重试，或换个直播源。";
+        }
+        synchronized (INFLIGHT_LOCK) {
+            if (key.equals(inflightKey)) {
+                inflightResult = r;
+                inflightDone = true;
+                INFLIGHT_LOCK.notifyAll();
+            }
+        }
+        return r;
     }
 
     private static volatile String preloadedKey = "";
@@ -154,6 +212,16 @@ final class LiveLoader {
         // 手动直播源条目的 epg/logo（设置-直播配置填的）优先于接口 lives 自带：
         // 之前只存了订阅地址、没这两字段，订阅没带 x-tvg-url 时节目单只剩默认源查不到。
         org.json.JSONObject entry = Prefs.currentLiveEntry();
+        // 手动条目只在它正是当前直播地址时生效：切到接口自带/
+        // 接口 variant 后条目还留着，无条件套用会把手动源的
+        // epg/logo/UA 串到接口源上（与 manualLiveUa 同口径）。
+        if (entry != null) {
+            String live = "";
+            try { live = Hawk.get(HawkConfig.LIVE_API_URL, ""); } catch (Throwable ignored) {}
+            if (live == null || !live.trim().equals(entry.optString("url").trim())) {
+                entry = null;
+            }
+        }
         String liveUa = "";
         if (entry != null) {
             if (!entry.optString("epg").isEmpty()) r.configEpg = entry.optString("epg");
@@ -248,9 +316,10 @@ final class LiveLoader {
         synchronized (lock) {
             // 必须等本次回调：旧版只要已有旧分组就不等，直接拿上个源的
             // 分组当新源结果（切源/换接口后频道还是旧的即此）。
-            // 等待窗与拉取预算对齐：首拉默认客户端 + 多路绕行 30 秒封顶，
-            // 给 65 秒；超时明说失败，绝不拿旧分组冒充。
-            long deadline = System.currentTimeMillis() + 65_000;
+            // 等待窗与拉取预算对齐：订阅多路拉取 30 秒封顶，
+            // 给 40 秒（含解析）；旧版 65 秒持锁等，切换/进页
+            // 全排在锁后。超时明说失败，绝不拿旧分组冒充。
+            long deadline = System.currentTimeMillis() + 40_000;
             while (!done[0]) {
                 long remain = deadline - System.currentTimeMillis();
                 if (remain <= 0) {
@@ -378,8 +447,13 @@ final class LiveLoader {
         }
     }
 
+    private static final Object CACHE_WRITE_LOCK = new Object();
+    private static final java.util.Set<String> REFRESHING =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
     private static String readTextFile(java.io.File f) {
         try {
+            if (f.length() > 32L * 1024 * 1024) return null;
             byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
             return new String(bytes, StandardCharsets.UTF_8);
         } catch (Throwable th) {
@@ -389,18 +463,26 @@ final class LiveLoader {
 
     private static void writeTextFileAtomic(java.io.File f, String body) {
         if (f == null || body == null) return;
-        try {
+        // 后台刷新与强制加载可并发写同一缓存：旧版共用一个 .tmp
+        // 名互相截断、rename 失败还直接覆盖正文件写半截，缓存
+        // 就此写坏。现写锁串行 + 唯一 tmp 名，rename 失败只删
+        // tmp 保留旧缓存，绝不直写正文件。
+        synchronized (CACHE_WRITE_LOCK) {
             java.io.File tmp = new java.io.File(f.getParentFile(),
-                    f.getName() + ".tmp");
-            java.nio.file.Files.write(tmp.toPath(),
-                    body.getBytes(StandardCharsets.UTF_8));
-            if (!tmp.renameTo(f)) {
-                java.nio.file.Files.write(f.toPath(),
+                    f.getName() + "." + Thread.currentThread().getId()
+                            + "." + System.nanoTime() + ".tmp");
+            try {
+                java.nio.file.Files.write(tmp.toPath(),
                         body.getBytes(StandardCharsets.UTF_8));
-                tmp.delete();
+                if (!tmp.renameTo(f)) {
+                    // 目标已存在时部分文件系统 rename 不覆盖：删旧再改名
+                    if (f.exists()) f.delete();
+                    if (!tmp.renameTo(f)) tmp.delete();
+                }
+            } catch (Throwable th) {
+                try { tmp.delete(); } catch (Throwable ignored) {}
+                Log.w(TAG, "write live subscription cache failed", th);
             }
-        } catch (Throwable th) {
-            Log.w(TAG, "write live subscription cache failed", th);
         }
     }
 
@@ -411,12 +493,16 @@ final class LiveLoader {
         if (cache == null) return;
         long age = System.currentTimeMillis() - cache.lastModified();
         if (age >= 0 && age < 10 * 60_000L) return;
+        // 同一缓存只允许一个后台刷新在途，连进直播不叠线程抢写
+        if (!REFRESHING.add(cache.getAbsolutePath())) return;
         new Thread(() -> {
             try {
                 String fresh = liveSourceBody(proxyUrl, ua);
                 if (isSubscriptionBody(fresh)) writeTextFileAtomic(cache, fresh);
             } catch (Throwable th) {
                 Log.w(TAG, "refresh live subscription cache failed", th);
+            } finally {
+                REFRESHING.remove(cache.getAbsolutePath());
             }
         }, "live-sub-refresh").start();
     }
@@ -429,6 +515,15 @@ final class LiveLoader {
      *  等号两侧可有空格；无引号值以空白为界，逗号双地址原样保留
      *  交 LiveEpgNative 按 ",http" 拆。键优先级 x-tvg-url > url-tvg
      *  > tvg-url（tvg-url 是 x-tvg-url 的子串，前置边界防误匹配）。 */
+    private static final java.util.regex.Pattern[] HEADER_EPG_PATTERNS = {
+            java.util.regex.Pattern.compile(
+                    "(?i)(?<![\\w-])x-tvg-url\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"']+))"),
+            java.util.regex.Pattern.compile(
+                    "(?i)(?<![\\w-])url-tvg\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"']+))"),
+            java.util.regex.Pattern.compile(
+                    "(?i)(?<![\\w-])tvg-url\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"']+))"),
+    };
+
     private static String headerEpg(String body) {
         if (TextUtils.isEmpty(body)) return "";
         int scan = Math.min(body.length(), 64 * 1024);
@@ -438,11 +533,8 @@ final class LiveLoader {
             scan = Math.min(firstNl, 512 * 1024);
         }
         String head = body.substring(0, scan);
-        for (String key : new String[]{"x-tvg-url", "url-tvg", "tvg-url"}) {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                    "(?i)(?<![\\w-])" + key + "\\s*=\\s*"
-                            + "(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"']+))")
-                    .matcher(head);
+        for (java.util.regex.Pattern pattern : HEADER_EPG_PATTERNS) {
+            java.util.regex.Matcher m = pattern.matcher(head);
             if (m.find()) {
                 String v = m.group(1) != null ? m.group(1)
                         : m.group(2) != null ? m.group(2) : m.group(3);
@@ -550,7 +642,10 @@ final class LiveLoader {
                 byte[] buf = new byte[8192];
                 int n;
                 try (InputStream in = (InputStream) data) {
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    while ((n = in.read(buf)) > 0) {
+                        if (out.size() + n > 32 * 1024 * 1024) return null;
+                        out.write(buf, 0, n);
+                    }
                 }
                 body = out.toString("UTF-8");
             } else if (data instanceof byte[]) {

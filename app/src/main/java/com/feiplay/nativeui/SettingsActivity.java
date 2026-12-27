@@ -2572,16 +2572,39 @@ public class SettingsActivity extends TvActivity {
         String subEpg = Prefs.str(HawkConfig.EPG_URL, "");
         String epgRowValue = !epg.isEmpty() ? epg + " ›"
                 : subEpg.isEmpty() ? "自动 ›" : "自动（订阅）›";
-        rows.add(new Row("节目单地址（EPG）", epgRowValue, () ->
-                showForm(new String[]{"EPG 地址（留空自动，支持 {name}/{date} 模板或 XMLTV）"},
-                        new String[]{epg}, new String[]{"保存", "取消"}, r -> {
-                            if ("0".equals(r[0])) {
-                                Hawk.put("native_user_epg_url",
-                                        r[1] == null ? "" : r[1].trim());
-                                setStatus("节目单地址已保存，返回直播页生效。");
+        rows.add(new Row("节目单地址（EPG）", epgRowValue, () -> {
+            // 点击时现读自填值：面板缓存复用时构建期捕获的旧值会
+            // 把表单回填成上次保存前的内容，看着像没保存上。
+            String fresh = Prefs.str("native_user_epg_url", "");
+            showForm(new String[]{"EPG 地址（留空自动，支持 {name}/{date} 模板或 XMLTV）"},
+                    new String[]{fresh}, new String[]{"保存", "取消"}, r -> {
+                        if ("0".equals(r[0])) {
+                            String saved = r[1] == null ? "" : r[1].trim();
+                            Hawk.put("native_user_epg_url", saved);
+                            setStatus("节目单地址已保存，返回直播页生效。");
+                            // 就地更新缓存面板里 EPG 行的值并复用面板返回：
+                            // 整栏重建既慢又丢焦（焦点靠序号找回不可靠）。
+                            PaneCache c = paneCache.get("直播配置");
+                            if (c != null) {
+                                for (View v : c.rows) {
+                                    Object t = v.getTag();
+                                    if (t instanceof RowTag
+                                            && "节目单地址（EPG）".equals(((RowTag) t).row.title)
+                                            && ((RowTag) t).valueTv != null) {
+                                        String sub = Prefs.str(HawkConfig.EPG_URL, "");
+                                        ((RowTag) t).valueTv.setText(!saved.isEmpty()
+                                                ? saved + " ›"
+                                                : sub.isEmpty() ? "自动 ›" : "自动（订阅）›");
+                                    }
+                                }
                             }
-                            backToRightList();
-                        })));
+                            stalePanes.remove("直播配置");
+                            reusePaneOnBack = true;
+                            markChangedExternal();
+                        }
+                        backToRightList();
+                    });
+        }));
         return rows;
     }
 
@@ -3594,9 +3617,9 @@ public class SettingsActivity extends TvActivity {
                 "与其他应用互斥", "耳机断开时暂停", "自动播放", "显示播放背景",
                 "自动播放下一集", "下一集预加载", "下一集预缓存", "预缓存网络",
                 "预缓存量", "无缝衔播", "记忆播放进度", "记忆播放倍速", "起播自动全屏",
-                "默认全屏方向", "移动网络提醒", "弹幕提示", "逐帧弹幕引擎", "集号匹配规则",
-                "双击画面", "默认倍速", "快进快退步长", "长按倍速", "左右滑动调节进度",
-                "上下滑动调节亮度和音量", "历史记录条数", "清除观看历史", "清除全部收藏",
+                "移动网络提醒", "弹幕提示", "集号匹配规则",
+                "默认倍速", "快进快退步长", "长按倍速",
+                "历史记录条数", "清除观看历史", "清除全部收藏",
                 "恢复默认播放设置");
     }
 
@@ -3719,46 +3742,6 @@ public class SettingsActivity extends TvActivity {
             DanmuHelper.setBold(!bold);
             rebuildKeepFocus("弹幕外观");
         }));
-        // 壳子弹幕（作者非公开版）+ LogVar 多地址，照 A DanmakuStyleSettingScreen 下半截
-        String shellBase = Prefs.str("danmaku_shell_base", "");
-        rows.add(new Row("壳子弹幕地址（原生版暂未生效）",
-                shellBase.isEmpty() ? "未配置 ›" : "已填写 · " + shellBase + " ›", () ->
-                showForm(new String[]{"壳子弹幕地址 http://…（留空不启用，此处不填 LogVar）"},
-                        new String[]{shellBase}, new String[]{"保存", "取消"}, r -> {
-                            if ("0".equals(r[0])) {
-                                String v = r[1].trim().replaceAll("/+$", "");
-                                if (!v.isEmpty() && !v.startsWith("http://")
-                                        && !v.startsWith("https://")) {
-                                    setStatus("服务地址要以 http:// 或 https:// 开头");
-                                    return;
-                                }
-                                if (v.isEmpty()) Hawk.delete("danmaku_shell_base");
-                                else Hawk.put("danmaku_shell_base", v);
-                                setStatus(v.isEmpty() ? "壳子弹幕地址已清除。" : "壳子弹幕地址已保存（原生版播放器暂未接此服务，当前不生效）。");
-                            }
-                            backToRightList();
-                        })));
-        if (!shellBase.isEmpty()) {
-            rows.add(new Row("测试壳子弹幕连接", "", () -> {
-                setStatus("测试中…");
-                new Thread(() -> {
-                    boolean ok = false;
-                    try {
-                        HttpURLConnection conn = (HttpURLConnection) new URL(
-                                shellBase.replaceAll("/+$", "")
-                                        + "/search?source=爱&key=test").openConnection();
-                        conn.setConnectTimeout(5000);
-                        conn.setReadTimeout(5000);
-                        int code = conn.getResponseCode();
-                        ok = code >= 200 && code <= 499;
-                        conn.disconnect();
-                    } catch (Throwable ignored) {}
-                    boolean result = ok;
-                    main.post(() -> setStatus(result
-                            ? "壳子弹幕服务连接正常" : "壳子弹幕服务连接失败"));
-                }, "danmaku-shell-ping").start();
-            }));
-        }
         JSONArray logvar = logvarSources();
         rows.add(new Row("LogVar 弹幕地址", "添加地址 ›", () -> showLogvarEdit(-1)));
         if (logvar.length() == 0) {
@@ -3959,19 +3942,6 @@ public class SettingsActivity extends TvActivity {
             Hawk.put("recommendStartupTab", !startup);
             rebuildKeepFocus("追剧推荐");
         }));
-        String style = Prefs.str("recommendPortraitStyle", "immersive");
-        rows.add(new Row("布局风格", ("immersive".equals(style) ? "沉浸式" : "简约")
-                + " · 原生版暂未生效 ›", () ->
-                showChoice("推荐布局风格", new String[]{"沉浸式", "简约"},
-                        "immersive".equals(style) ? 0 : 1, pick -> {
-                            Hawk.put("recommendPortraitStyle", pick == 0 ? "immersive" : "simple");
-                            backToRightList();
-                            setStatus("布局风格已保存（原生版推荐页暂未接此项，当前不生效）");
-                        })).choices(new String[]{"沉浸式", "简约"}, "immersive".equals(style) ? 0 : 1, pick -> {
-                            Hawk.put("recommendPortraitStyle", pick == 0 ? "immersive" : "simple");
-                            setStatus("布局风格已保存（原生版推荐页暂未接此项，当前不生效）");
-                            
-                        }));
         return rows;
     }
 
@@ -5253,10 +5223,9 @@ public class SettingsActivity extends TvActivity {
         addRow(new Row("首页秒开", onOff(homeInstant), () -> {
             Hawk.put("kp_cache_home_instant", !homeInstant);
             buildRight("存储与缓存");
-            setStatus("首页秒开已" + (!homeInstant ? "打开" : "关闭")
-                    + "（原生版暂未生效，首页快照由首页自身管理）");
+            setStatus("首页秒开已" + (!homeInstant ? "打开" : "关闭"));
         }).sec("维护设置").icon("秒", 0xFF8B5CF6)
-                .subtitle("原生版暂未生效，仅保存设置"));
+                .subtitle("冷启动/切接口先铺上次首页快照，后台再刷新"));
         int[] dayOptions = {1, 3, 7, 30};
         int tmdbDays = Prefs.integer("kp_cache_tmdb_days", 7);
         int dayIdxTmp = 2;
@@ -5376,18 +5345,15 @@ public class SettingsActivity extends TvActivity {
         currentSection = savedSection;
     }
 
-    /** 三指标卡（照 A MetricTiles：值22粗/标题12/caption11/占比条高4）。 */
+    /** 三指标卡（照 A MetricTiles）：TMDB 命中率/首页出现耗时/已匹配影片，
+     *  数据来自 CacheStats 真计数（TMDB 缓存口 + 冷启动计时）。 */
     private void addCacheMetrics() {
-        JSONObject stats = null;
-        try {
-            stats = new JSONObject(Prefs.str("kp_cache_stats_v1", "{}"));
-        } catch (Throwable ignored) {}
-        long hits = stats == null ? 0 : stats.optLong("hits", 0);
-        long stale = stats == null ? 0 : stats.optLong("stale", 0);
-        long network = stats == null ? 0 : stats.optLong("network", 0);
-        long denom = hits + stale + network;
-        int hitPct = denom > 0 ? Math.round(100f * (hits + stale) / denom) : 0;
-        long instant = stats == null ? 0 : stats.optLong("instant", 0);
+        CacheStats.Totals stats = CacheStats.snapshot();
+        long served = stats.hits + stats.stale;
+        long denom = served + stats.network;
+        int hitPct = denom > 0 ? Math.round(100f * served / denom) : 0;
+        long instant = stats.instantMs;
+        long live = stats.liveMs;
         int matched = 0;
         try {
             matched = new JSONObject(Prefs.str("tmdb_saved_matches", "{}")).length();
@@ -5398,13 +5364,25 @@ public class SettingsActivity extends TvActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rowLp.topMargin = Ui.dp(this, 14);
         paneArea.addView(row, rowLp);
-        addMetricTile(row, "TMDB 命中", denom > 0 ? hitPct + "%" : "暂无统计",
-                denom > 0 ? "少发 " + (hits + stale) + " 次请求" : "用得越多越省",
+        addMetricTile(row, "TMDB 命中", denom > 0 ? hitPct + "%" : "—",
+                served > 0 ? "少发 " + served + " 次请求" : "用得越多越省",
                 0xFF14B8A6, denom > 0 ? hitPct / 100f : 0f, false);
-        addMetricTile(row, "首页出现", instant + " 次", "秒开命中次数",
-                0xFF8B5CF6, Math.min(1f, instant / 100f), true);
+        String homeValue = instant > 0 ? formatMetricDuration(instant)
+                : live > 0 ? formatMetricDuration(live) : "—";
+        String homeCaption = instant > 0 && live > 0
+                ? "最新内容 " + formatMetricDuration(live)
+                : live > 0 ? "上次没有快照" : "冷启动后统计";
+        addMetricTile(row, "首页出现", homeValue, homeCaption,
+                0xFF8B5CF6, instant > 0
+                        ? Math.max(0f, Math.min(1f, 1f - instant / 5000f)) : 0f,
+                true);
         addMetricTile(row, "已匹配影片", matched + " 部", "TMDB 匹配记录",
                 0xFF0EA5E9, Math.min(1f, matched / 500f), true);
+    }
+
+    private static String formatMetricDuration(long ms) {
+        return ms < 1000 ? ms + " ms"
+                : String.format(Locale.US, "%.1f s", ms / 1000.0);
     }
 
     private void addMetricTile(LinearLayout row, String title, String value,
@@ -6932,53 +6910,14 @@ public class SettingsActivity extends TvActivity {
         addPlaySwitch(rows, "显示播放背景", "mobile_player_bg", true);
         addPlaySwitch(rows, "记忆播放倍速", "mobile_remember_speed", true);
         addPlaySwitch(rows, "起播自动全屏", "mobile_auto_fullscreen", false);
-        String[] orientNames = {"自动", "横屏", "竖屏"};
-        String[] orientKeys = {"AUTO", "LANDSCAPE", "PORTRAIT"};
-        String orient = Prefs.str("mobile_fullscreen_orientation", "AUTO");
-        int orientIdx = 0;
-        for (int i = 0; i < orientKeys.length; i++) {
-            if (orientKeys[i].equals(orient)) orientIdx = i;
-        }
-        final int oi = orientIdx;
-        rows.add(new Row("默认全屏方向", orientNames[oi] + " ›", () ->
-                showChoice("默认全屏方向", orientNames, oi, pick -> {
-                    Hawk.put("mobile_fullscreen_orientation", orientKeys[pick]);
-                    backToRightList();
-                    setStatus("默认全屏方向：" + orientNames[pick] + "（原生版暂未生效，仅保存设置）");
-                })).choices(orientNames, oi, pick -> {
-                    Hawk.put("mobile_fullscreen_orientation", orientKeys[pick]);
-                    
-                    setStatus("默认全屏方向：" + orientNames[pick] + "（原生版暂未生效，仅保存设置）");
-                }));
         addPlaySwitch(rows, "移动网络提醒", "mobile_cellular_hint", true);
         addPlaySwitch(rows, "弹幕提示", "mobile_danmaku_toast", true);
-        boolean frameEngine = DanmuHelper.useFrameEngine();
-        rows.add(new Row("逐帧弹幕引擎", onOff(frameEngine), () -> {
-            DanmuHelper.setFrameEngine(!frameEngine);
-            rebuildKeepFocus("播放设置");
-            setStatus("逐帧弹幕引擎已" + (!frameEngine ? "打开" : "关闭")
-                    + "，下次打开播放器生效。");
-        }));
         int ruleCount = 0;
         try {
             ruleCount = new JSONArray(Prefs.str("episode_number_rules", "[]")).length();
         } catch (Throwable ignored) {}
         rows.add(new Row("集号匹配规则",
-                "自定义 " + ruleCount + " 条 · 预制 8 条 · 原生版暂未生效 ›", this::showEpisodeRules));
-        int doubleTap = Prefs.integer("mobile_double_tap", 0);
-        rows.add(new Row("双击画面", (doubleTap == 1 ? "两侧快退快进" : "播放 / 暂停") + " ›", () ->
-                showChoice("双击画面", new String[]{"播放 / 暂停", "两侧快退快进"},
-                        doubleTap == 1 ? 1 : 0, pick -> {
-                            Hawk.put("mobile_double_tap", pick);
-                            backToRightList();
-                            setStatus("双击画面已保存（原生版暂未生效，仅保存设置）");
-                        })).choices(new String[]{"播放 / 暂停", "两侧快退快进"}, doubleTap == 1 ? 1 : 0, pick -> {
-                            Hawk.put("mobile_double_tap", pick);
-                            setStatus("双击画面已保存（原生版暂未生效，仅保存设置）");
-                            
-                        }));
-        addPlaySwitch(rows, "左右滑动调节进度", "mobile_gesture_seek", true);
-        addPlaySwitch(rows, "上下滑动调节亮度和音量", "mobile_gesture_level", true);
+                "自定义 " + ruleCount + " 条 · 预制 8 条 ›", this::showEpisodeRules));
         rows.add(new Row("恢复默认播放设置", "", () ->
                 confirm("渲染方式、内核、画中画、手势等选项都会恢复默认。", "恢复", () -> {
                     String[] keys = {HawkConfig.PLAY_SCALE, HawkConfig.EXO_FFMPEG_AUDIO,
@@ -7021,26 +6960,13 @@ public class SettingsActivity extends TvActivity {
         return rows;
     }
 
-    // 原生版播放器（详情页）尚未消费的开关：只存键与现版同步，必须明示未生效，
-    // 不能让用户以为打开就有效。接上消费方后从此表移除即可。
-    private static final java.util.Set<String> UNWIRED_PLAY_KEYS =
-            new java.util.HashSet<>(java.util.Arrays.asList(
-                    "mobile_pip_actions", "mobile_audio_focus", "mobile_noisy_pause",
-                    "mobile_auto_play", "mobile_remember_speed",
-                    "mobile_auto_fullscreen", "mobile_cellular_hint",
-                    "mobile_danmaku_toast", "mobile_gesture_seek",
-                    "mobile_gesture_level"));
-
     private void addPlaySwitch(List<Row> rows, String title, String key, boolean def) {
         boolean on = Prefs.bool(key, def);
-        boolean unwired = UNWIRED_PLAY_KEYS.contains(key);
         Row row = new Row(title, onOff(on), () -> {
             Hawk.put(key, !on);
             rebuildKeepFocus("播放设置");
-            setStatus(title + "已" + (!on ? "打开" : "关闭")
-                    + (unwired ? "（原生版暂未生效，仅保存设置）" : ""));
+            setStatus(title + "已" + (!on ? "打开" : "关闭"));
         });
-        if (unwired) row.subtitle("原生版暂未生效，仅保存设置（与现版同步）");
         rows.add(row);
     }
 
@@ -7409,6 +7335,21 @@ public class SettingsActivity extends TvActivity {
                     
                     setStatus("首页布局：" + Prefs.HOME_LAYOUT_NAMES[pick] + "，返回首页生效。");
                 }));
+        boolean cinemaDetail = Prefs.bool("detail_layout_cinema", true);
+        rows.add(new Row("详情样式", (cinemaDetail ? "上下影院" : "经典版") + " ›", () ->
+                showChoice("详情样式", new String[]{"上下影院", "经典版"},
+                        cinemaDetail ? 0 : 1, pick -> {
+                            Hawk.put("detail_layout_cinema", pick == 0);
+                            markChangedExternal();
+                            backToRightList();
+                            setStatus("详情样式：" + (pick == 0 ? "上下影院" : "经典版")
+                                    + "，下次进详情生效；详情页操作行也能直接切。");
+                        })).choices(new String[]{"上下影院", "经典版"}, cinemaDetail ? 0 : 1, pick -> {
+                    Hawk.put("detail_layout_cinema", pick == 0);
+                    markChangedExternal();
+                    setStatus("详情样式：" + (pick == 0 ? "上下影院" : "经典版")
+                            + "，下次进详情生效；详情页操作行也能直接切。");
+                }));
         String fontScale = Prefs.themeField("fontScale", "NORMAL");
         int fsIdx = 1;
         for (int i = 0; i < Prefs.FONT_SCALES.length; i++) {
@@ -7467,22 +7408,22 @@ public class SettingsActivity extends TvActivity {
         int detailTitleSize = themeCfg.optInt("detailTitleSizeSp", 16);
         if (detailTitleSize < 12 || detailTitleSize > 36) detailTitleSize = 16;
         final int dts = detailTitleSize;
-        rows.add(new Row("详情页标题字号", dts + " sp · 原生版暂未生效 ›", () ->
+        rows.add(new Row("详情页标题字号", dts + " sp ›", () ->
                 showSliderPanel("详情页标题字号", 12, 36, dts, " sp", pick -> {
                     putThemeValue("detailTitleSizeSp", pick);
                     markChangedExternal();
                     backToRightList();
-                    setStatus("详情页标题字号已保存（与现版同步）；原生版详情页暂未接此项，当前不生效。");
+                    setStatus("详情页标题字号已保存，下次进详情页生效。");
                 }), () -> {
             putThemeValue("detailTitleSizeSp", null);
             markChangedExternal();
             rebuildKeepFocus("主题与外观");
-            setStatus("详情页标题字号已恢复默认（原生版暂未接此项）。");
+            setStatus("详情页标题字号已恢复默认。");
         }).slider(12, 36, dts, " sp", pick -> {
                     putThemeValue("detailTitleSizeSp", pick);
                     markChangedExternal();
                     
-                    setStatus("详情页标题字号已保存（与现版同步）；原生版详情页暂未接此项，当前不生效。");
+                    setStatus("详情页标题字号已保存，下次进详情页生效。");
                 }));
         boolean brandColors = !themeCfg.has("brandColors")
                 || themeCfg.optBoolean("brandColors", true);
@@ -7492,8 +7433,8 @@ public class SettingsActivity extends TvActivity {
             markChanged();
             rebuildKeepFocus("主题与外观");
             setStatus(!brandColors
-                    ? "已开启：设置图标保留各自品牌色。"
-                    : "已关闭：设置图标统一用主题强调色（短剧/直播等模块页暂未接此项）。");
+                    ? "已开启：设置图标与短剧保留各自品牌色。"
+                    : "已关闭：设置图标与短剧统一用主题强调色。");
         }));
         rows.add(new Row("导出主题代码", "复制到剪贴板", () -> {
             copyText("主题代码", Prefs.str("themeConfig", ""));
@@ -7555,9 +7496,6 @@ public class SettingsActivity extends TvActivity {
                     break;
                 case "播放设置":
                     decoratePlayback(row, t);
-                    if (UNWIRED_PLAY_TITLES.contains(t)) {
-                        row.subtitle("原生版暂未生效，仅保存设置（与现版同步）");
-                    }
                     break;
                 case "追剧推荐":
                     if (t.equals("启用剧集推荐")) {
@@ -7566,7 +7504,7 @@ public class SettingsActivity extends TvActivity {
                     } else if (t.equals("绑定站源") || t.equals("选择绑定站源")
                             || t.equals("搜索站源") || t.equals("解除绑定")) {
                         row.sec("绑定站源").icon("绑", 0xFF3B82F6);
-                    } else if (t.equals("启动时显示推荐页") || t.equals("布局风格")) {
+                    } else if (t.equals("启动时显示推荐页")) {
                         row.sec("显示").icon("显", 0xFF8B5CF6);
                     }
                     break;
@@ -7575,13 +7513,6 @@ public class SettingsActivity extends TvActivity {
             }
         }
     }
-
-    private static final java.util.Set<String> UNWIRED_PLAY_TITLES =
-            new java.util.HashSet<>(java.util.Arrays.asList(
-                    "小窗控制按钮", "与其他应用互斥", "耳机断开时暂停", "自动播放",
-                    "记忆播放倍速", "起播自动全屏", "默认全屏方向",
-                    "移动网络提醒", "弹幕提示", "双击画面", "左右滑动调节进度",
-                    "上下滑动调节亮度和音量", "集号匹配规则"));
 
     private void decoratePlayback(Row row, String t) {
         switch (t) {
@@ -7678,44 +7609,26 @@ public class SettingsActivity extends TvActivity {
             case "起播自动全屏":
                 row.sec("播放行为").icon("全", 0xFF8B5CF6);
                 break;
-            case "默认全屏方向":
-                row.sec("播放行为").icon("向", 0xFF8B5CF6);
-                break;
             case "移动网络提醒":
                 row.sec("播放行为").icon("移", 0xFFF97316);
                 break;
             case "弹幕提示":
                 row.sec("播放行为").icon("弹", 0xFFEC4899);
                 break;
-            case "逐帧弹幕引擎":
-                row.sec("播放行为").icon("帧", 0xFFEC4899)
-                        .subtitle("跟随屏幕刷新逐帧绘制，高刷屏更顺滑；关闭改用旧引擎，下次打开播放器生效");
-                break;
             case "集号匹配规则":
                 row.sec("集号匹配").icon("集", 0xFF6366F1)
                         .subtitle("自定义正则 + 预制规则 + 自动兜底");
-                break;
-            case "双击画面":
-                row.sec("手势与操作").icon("击", 0xFFF97316);
                 break;
             case "默认倍速":
                 row.sec("手势与操作").icon("倍", 0xFFF97316);
                 break;
             case "快进快退步长":
                 row.sec("手势与操作").icon("步", 0xFFF97316)
-                        .subtitle("播放按钮两侧和双击两侧共用");
+                        .subtitle("全屏左右键快进快退步长");
                 break;
             case "长按倍速":
                 row.sec("手势与操作").icon("按", 0xFFF97316)
                         .subtitle("按住画面临时加速，松手恢复");
-                break;
-            case "左右滑动调节进度":
-                row.sec("手势与操作").icon("滑", 0xFFF97316)
-                        .subtitle("关闭后只能拖进度条");
-                break;
-            case "上下滑动调节亮度和音量":
-                row.sec("手势与操作").icon("亮", 0xFFF97316)
-                        .subtitle("左侧亮度，右侧音量；中间上下滑切全屏不受影响");
                 break;
             case "历史记录条数":
                 row.sec("历史与收藏").icon("史", 0xFF64748B);
@@ -8005,15 +7918,6 @@ public class SettingsActivity extends TvActivity {
         }
         addDanmakuRow(byTitle, "恢复特效默认", "特效弹幕", "恢", 0xFF64748B, null);
         // 服务
-        Row shell = byTitle.get("壳子弹幕地址（原生版暂未生效）");
-        if (shell != null) {
-            shell.sec("弹幕服务").icon("壳", 0xFFEC4899)
-                    .subtitle("原生版播放器暂未接此服务，仅保存地址");
-            String base = Prefs.str("danmaku_shell_base", "");
-            shell.badgeText(base.isEmpty() ? "未配置" : "已填写");
-            addRow(shell);
-        }
-        addDanmakuRow(byTitle, "测试壳子弹幕连接", "弹幕服务", "测", 0xFF14B8A6, null);
         addDanmakuRow(byTitle, "LogVar 弹幕地址", "弹幕服务", "L", 0xFF3B82F6, null);
         addDanmakuRow(byTitle, "尚未添加 LogVar 地址", "弹幕服务", "L", 0xFF64748B, null);
         for (Row r : rows) {

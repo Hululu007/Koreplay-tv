@@ -34,6 +34,8 @@ import org.json.JSONObject;
 
 import java.net.URLDecoder;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.WeakHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -55,14 +57,22 @@ final class Ui {
             {0xFF140D12, 0xFF21141D, 0xFFBCA6B4, 0xFFF06BA8},
     };
 
-    /** 原版 A ExoMediaPlayer.initPlayer 的缓冲配置，详情与直播共用。 */
+    /** 缓冲策略真消费（exo_buffer_mode，照 A core ExoPlayer.buildLoadControl）：
+     *  1=快速起播（少缓冲先出画），0 标准/2 流畅优先同参（A 本就如此：
+     *  4K 高码率下小缓冲会被字节上限掐速）。详情与直播共用，下次起播生效。 */
     static LoadControl playerLoadControl() {
-        return new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(30_000, 300_000, 1_500, 3_000)
-                .setTargetBufferBytes(384 * 1024 * 1024)
+        int mode = Prefs.integer("exo_buffer_mode", 0);
+        DefaultLoadControl.Builder builder = new DefaultLoadControl.Builder()
                 .setPrioritizeTimeOverSizeThresholds(true)
-                .setBackBuffer(0, false)
-                .build();
+                .setBackBuffer(0, false);
+        if (mode == 1) {
+            builder.setBufferDurationsMs(15_000, 120_000, 1_000, 2_000)
+                    .setTargetBufferBytes(128 * 1024 * 1024);
+        } else {
+            builder.setBufferDurationsMs(30_000, 300_000, 1_500, 3_000)
+                    .setTargetBufferBytes(384 * 1024 * 1024);
+        }
+        return builder.build();
     }
 
     /**
@@ -173,6 +183,25 @@ final class Ui {
     static boolean brandColors() {
         ensureThemeOptions();
         return brandColorsOn;
+    }
+
+    /** 短剧品牌红渐变（照 A DramaGradient）：保留品牌色关时换主题强调色。 */
+    static int[] brandGradient() {
+        return brandColors()
+                ? new int[]{0xFFFF7A45, 0xFFFF3B4E}
+                : new int[]{PINK, PINK};
+    }
+
+    /** 详情页标题字号（themeConfig.detailTitleSizeSp，默认 16）：按比例缩放
+     *  C 版各布局的标题基准字号，默认档与原样一致。 */
+    static float detailTitleScale() {
+        try {
+            int sp = Prefs.themeConfig().optInt("detailTitleSizeSp", 16);
+            if (sp < 12 || sp > 36) sp = 16;
+            return sp / 16f;
+        } catch (Throwable e) {
+            return 1f;
+        }
     }
     static final int CAP_BG = Color.argb(112, 0, 0, 0);
 
@@ -332,6 +361,8 @@ final class Ui {
      */
     private static final java.util.regex.Pattern TAG_PATTERN =
             java.util.regex.Pattern.compile("<[^>]*>");
+    private static final java.util.regex.Pattern FOLDER_NOTE_PATTERN =
+            java.util.regex.Pattern.compile("^(共)?\\d+个(子)?分类([·|/].*)?$");
 
     /** 去 HTML 标签：无 '<' 直接原串返回（绝大多数备注），有才走预编译正则。
      *  旧写法绑卡时 replaceAll 每次现编译正则。 */
@@ -355,7 +386,7 @@ final class Ui {
                     || c == '\u200B' || c == '\uFEFF') continue;
             sb.append(c);
         }
-        return sb.toString().matches("^(共)?\\d+个(子)?分类([·|/].*)?$");
+        return FOLDER_NOTE_PATTERN.matcher(sb.toString()).matches();
     }
 
     /** 海报图片焦点框：黑衬边+白框+内黑线三描边，白底/黑底封面都看得见。只圈图片。 */
@@ -476,7 +507,11 @@ final class Ui {
      */
     static boolean moveGridFocus(RecyclerView rv, int cols, int count, int pos, int code,
                                  Runnable firstRowUp, Runnable firstColLeft, Runnable nearEnd) {
-        if (pos < 0 || count <= 0) return false;
+        if (count <= 0 || cols <= 0) return false;
+        // 列表在后台被换短时焦点格下标可能越界：钳到末格继续移动，
+        // 不返回 false 把方向键丢给系统几何找焦点（会跳导航）。
+        if (pos < 0) pos = 0;
+        if (pos >= count) pos = count - 1;
         int target;
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_LEFT:
@@ -514,36 +549,105 @@ final class Ui {
         return true;
     }
 
+    // 落焦代次/停靠前 descendantFocusability：重试链只认最新一次意图，
+    // 停靠嵌套时恢复的是最初值，不把 FOCUS_BLOCK_DESCENDANTS 留成常态
+    // （旧版落焦失败后焦点停在 RecyclerView 本身、子孙又被封死，
+    // 方向键全被吞，海报墙彻底死掉只能杀进程）。
+    private static final Map<RecyclerView, Integer> GRID_FOCUS_GEN =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<RecyclerView, Integer> GRID_PARK_OLD_DESC =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
     /** 焦点落到指定格：已挂载直接落（RecyclerView 最小滚动跟随，不整页翻）；
-     *  未挂载先滚到该格再落，落不上延一帧重试，绝不把焦点丢给系统乱找。 */
+     *  未挂载先滚到该格再落，多轮重试并验真；实在落不上目标格就落
+     *  第一个可见格，绝不把焦点留在列表本身让方向键死掉。 */
     static void focusGridItem(RecyclerView rv, int pos) {
-        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(pos);
-        if (vh != null) { vh.itemView.requestFocus(); return; }
-        // 目标格未挂载：先把焦点交给 RecyclerView 本身再滚。直接 scrollToPosition
-        // 会回收当前焦点格，焦点丢失后系统找第一个可聚焦控件（首页导航），
-        // post 落焦前导航闪一下（真机封面上下切换闪导航即此）。
-        // RecyclerView 默认 FOCUS_AFTER_DESCENDANTS：直接 rv.requestFocus()
-        // 会先找子控件，滚回收焦点格后系统把焦点给页面第一个控件
-        // （首页导航一闪一闪即此）。停靠期间封死子孙焦点，焦点真停在
-        // 列表本身（无视觉），落到目标格后再恢复。
-        final int oldDesc = rv.getDescendantFocusability();
+        if (rv == null || rv.getAdapter() == null) return;
+        int count = rv.getAdapter().getItemCount();
+        if (count <= 0) return;
+        final int target = Math.max(0, Math.min(pos, count - 1));
+        final int gen;
+        synchronized (GRID_FOCUS_GEN) {
+            Integer g = GRID_FOCUS_GEN.get(rv);
+            gen = (g == null ? 0 : g) + 1;
+            GRID_FOCUS_GEN.put(rv, gen);
+        }
+        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(target);
+        if (vh != null && vh.itemView.requestFocus()) {
+            restoreGridDescendants(rv);
+            return;
+        }
+        // 目标格未挂载：先把焦点交给 RecyclerView 本身再滚。直接
+        // scrollToPosition 会回收当前焦点格，焦点丢失后系统找第一个
+        // 可聚焦控件（首页导航闪一下）。停靠期间封死子孙焦点，焦点
+        // 真停在列表本身（无视觉），落到目标格后再恢复。
+        synchronized (GRID_PARK_OLD_DESC) {
+            if (!GRID_PARK_OLD_DESC.containsKey(rv))
+                GRID_PARK_OLD_DESC.put(rv, rv.getDescendantFocusability());
+        }
         rv.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         rv.setFocusable(true);
         rv.setFocusableInTouchMode(false);
         rv.requestFocus();
-        rv.scrollToPosition(pos);
-        rv.post(() -> {
-            RecyclerView.ViewHolder v2 = rv.findViewHolderForAdapterPosition(pos);
-            if (v2 != null) {
-                rv.setDescendantFocusability(oldDesc);
-                v2.itemView.requestFocus();
-            } else rv.postDelayed(() -> {
-                RecyclerView.ViewHolder v3 = rv.findViewHolderForAdapterPosition(pos);
-                rv.setDescendantFocusability(oldDesc);
-                if (v3 != null) v3.itemView.requestFocus();
-                else rv.requestFocus();
-            }, 60);
-        });
+        rv.scrollToPosition(target);
+        attemptGridFocus(rv, target, gen, 0);
+    }
+
+    private static void restoreGridDescendants(RecyclerView rv) {
+        Integer old;
+        synchronized (GRID_PARK_OLD_DESC) { old = GRID_PARK_OLD_DESC.remove(rv); }
+        if (old != null) rv.setDescendantFocusability(old);
+    }
+
+    private static void attemptGridFocus(RecyclerView rv, int target, int gen,
+                                         int attempt) {
+        Runnable step = () -> {
+            synchronized (GRID_FOCUS_GEN) {
+                Integer g = GRID_FOCUS_GEN.get(rv);
+                if (g == null || g != gen) return; // 已有更新的落焦意图
+            }
+            // 期间用户已把焦点带到列表外（返回/切导航）：不抢回。
+            View focused = rv.getRootView() == null ? null
+                    : rv.getRootView().findFocus();
+            if (attempt > 0 && focused != null && focused != rv
+                    && !isDescendantOf(rv, focused)) {
+                restoreGridDescendants(rv);
+                return;
+            }
+            RecyclerView.ViewHolder vh =
+                    rv.findViewHolderForAdapterPosition(target);
+            if (vh != null) {
+                restoreGridDescendants(rv);
+                if (vh.itemView.requestFocus()) return;
+            }
+            if (attempt < 4) {
+                // 布局/滚动还没跟上：再滚一次对齐目标后重试，间隔递增。
+                rv.scrollToPosition(target);
+                attemptGridFocus(rv, target, gen, attempt + 1);
+                return;
+            }
+            // 目标格始终挂不上（数据又变/行高异常）：落第一个可见格，
+            // 方向键从那里继续能走，不死在列表本身。
+            restoreGridDescendants(rv);
+            for (int i = 0; i < rv.getChildCount(); i++) {
+                View child = rv.getChildAt(i);
+                if (child.getVisibility() == View.VISIBLE
+                        && child.isFocusable() && child.requestFocus()) return;
+            }
+            rv.requestFocus();
+        };
+        if (attempt == 0) rv.post(step);
+        else rv.postDelayed(step, 50L * attempt);
+    }
+
+    private static boolean isDescendantOf(View parent, View child) {
+        View v = child;
+        while (v != null) {
+            if (v == parent) return true;
+            android.view.ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return false;
     }
 
     /**
@@ -579,6 +683,37 @@ final class Ui {
      * 会把可见海报整批重绑，旧写法每张都 Glide.clear+load 闪占位、查缓存解码）。
      * 加载失败清标记，下次重绑还能重试；空图清图清标记。
      */
+    // 坏图负缓存：Glide+直连+Glide 三路都失败的地址 3 分钟内不再发请求。
+    // 旧版失败清标记，每次滚动重绑都重打三路网络，坏封面整排拖慢滚动；
+    // 3 分钟后自动重试（签名过期/网络抖动能自愈），容量有界。
+    private static final long BAD_IMG_TTL_MS = 180_000L;
+    private static final Map<String, Long> BAD_IMG =
+            new LinkedHashMap<String, Long>(128, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, Long> e) { return size() > 256; }
+            };
+
+    private static boolean isBadImg(String raw) {
+        if (raw == null) return false;
+        synchronized (BAD_IMG) {
+            Long at = BAD_IMG.get(raw);
+            if (at == null) return false;
+            if (System.currentTimeMillis() - at < BAD_IMG_TTL_MS) return true;
+            BAD_IMG.remove(raw);
+            return false;
+        }
+    }
+
+    private static void markBadImg(String raw) {
+        if (raw == null) return;
+        synchronized (BAD_IMG) { BAD_IMG.put(raw, System.currentTimeMillis()); }
+    }
+
+    private static void clearBadImg(String raw) {
+        if (raw == null) return;
+        synchronized (BAD_IMG) { BAD_IMG.remove(raw); }
+    }
+
     static void loadPoster(Activity act, android.widget.ImageView img, String raw,
                            int wPx, int hPx) {
         loadPoster(act, img, raw, wPx, hPx, PANEL);
@@ -587,6 +722,19 @@ final class Ui {
     /** placeholderColor=0 表示不设占位/错误图（保持各页原有加载长相）。 */
     static void loadPoster(Activity act, android.widget.ImageView img, String raw,
                            int wPx, int hPx, int placeholderColor) {
+        loadPosterInternal(act, img, raw, wPx, hPx, placeholderColor, false);
+    }
+
+    /** 横幅竖海报/logo 的 Fit 版：同去重/负缓存，不裁切。旧版这些图
+     *  每次 fillBanner 都裸发 Glide.into，onResume/轮播整横幅重刷。 */
+    static void loadImageFit(Activity act, android.widget.ImageView img,
+                             String raw, int wPx, int hPx) {
+        loadPosterInternal(act, img, raw, wPx, hPx, PANEL, true);
+    }
+
+    private static void loadPosterInternal(Activity act,
+            android.widget.ImageView img, String raw,
+            int wPx, int hPx, int placeholderColor, boolean fit) {
         if (act == null || img == null) return;
         Object model = picModel(raw);
         if (model == null) {
@@ -597,14 +745,52 @@ final class Ui {
             }
             return;
         }
-        String key = raw + "|" + wPx + "x" + hPx;
-        if (key.equals(img.getTag()) && img.getDrawable() != null) return;
-        img.setTag(key);
+        String key = raw + "|" + wPx + "x" + hPx + (fit ? "|fit" : "");
+        if (isBadImg(raw)) {
+            if (!(key + "|bad").equals(img.getTag())) {
+                img.setTag(key + "|bad");
+                com.bumptech.glide.Glide.with(act).clear(img);
+                img.setImageDrawable(placeholderColor != 0
+                        ? new android.graphics.drawable.ColorDrawable(placeholderColor)
+                        : null);
+            }
+            return;
+        }
+        // tag 带状态：ok=已出图，loading:<时刻>=在途。旧写法只记 key，
+        // 占位图也算 drawable，重绑时直接跳过——请求若已被 Glide 因
+        // 视图脱离/回收取消，占位蓝块就永远留着（历史海报墙全蓝即此，
+        // 货架先绑先出图、海报墙后绑被取消后无人重试）。
+        Object tag = img.getTag();
+        if (tag instanceof String) {
+            String t = (String) tag;
+            if (t.equals(key + "|ok") && img.getDrawable() != null) return;
+            if (t.startsWith(key + "|loading:")) {
+                long since = 0;
+                try { since = Long.parseLong(t.substring(key.length() + 9)); }
+                catch (Throwable ignored) {}
+                if (System.currentTimeMillis() - since < 4000) return;
+                // 在途超 4 秒还没出图：请求多半已死，往下重新发
+            }
+        }
+        img.setTag(key + "|loading:" + System.currentTimeMillis());
+        // 兜底重试：在途请求死了又没人重绑时，4 秒后自查一次重发，
+        // 不让占位块永久挂着。tag 变了（已出图/已换图）就不动。
+        img.postDelayed(() -> {
+            Object now = img.getTag();
+            if (now instanceof String
+                    && ((String) now).startsWith(key + "|loading:")
+                    && img.isShown() && !act.isFinishing() && !act.isDestroyed()) {
+                img.setTag(null);
+                loadPosterInternal(act, img, raw, wPx, hPx, placeholderColor, fit);
+            }
+        }, 4200);
         com.bumptech.glide.RequestBuilder<android.graphics.drawable.Drawable> req =
                 com.bumptech.glide.Glide.with(act).load(model)
                 .override(wPx, hPx)
                 .dontAnimate()
-                .centerCrop();
+                .diskCacheStrategy(
+                        com.bumptech.glide.load.engine.DiskCacheStrategy.ALL);
+        req = fit ? req.fitCenter() : req.centerCrop();
         if (placeholderColor != 0) {
             req = req.placeholder(
                             new android.graphics.drawable.ColorDrawable(placeholderColor))
@@ -618,7 +804,36 @@ final class Ui {
                             com.bumptech.glide.request.target.Target<
                                     android.graphics.drawable.Drawable> t,
                             boolean first) {
-                        if (key.equals(img.getTag())) img.setTag(null);
+                        Object curTag = img.getTag();
+                        if (curTag instanceof String
+                                && ((String) curTag).startsWith(key + "|")) {
+                            img.setTag(null);
+                            // Glide(catvod 客户端)失败不留蓝块等重绑：
+                            // 立刻换直连再试（搜索/历史封面蓝块同此链）。
+                            // 直连也失败才停，tag 已清、下次重绑还能重试。
+                            if (!act.isFinishing() && !act.isDestroyed()
+                                    && img.isShown())
+                                loadDirectImage(act, img, raw, wPx, hPx,
+                                    () -> {
+                                        // 三路全灭才记坏图；期间已换图不误伤新图
+                                        Object t2 = img.getTag();
+                                        if (t2 == null || (t2 instanceof String
+                                                && ((String) t2).startsWith(key + "|"))) {
+                                            markBadImg(raw);
+                                            img.setTag(key + "|bad");
+                                        }
+                                    },
+                                    () -> {
+                                        // 直连出图回写 ok：旧版不回写，
+                                        // 每次重绑又先打一轮注定失败的 Glide
+                                        Object t2 = img.getTag();
+                                        if (t2 == null || (t2 instanceof String
+                                                && ((String) t2).startsWith(key + "|"))) {
+                                            clearBadImg(raw);
+                                            img.setTag(key + "|ok");
+                                        }
+                                    });
+                        }
                         return false;
                     }
                     @Override public boolean onResourceReady(
@@ -626,10 +841,215 @@ final class Ui {
                             com.bumptech.glide.request.target.Target<
                                     android.graphics.drawable.Drawable> t,
                             com.bumptech.glide.load.DataSource src, boolean first) {
+                        Object curTag = img.getTag();
+                        if (curTag instanceof String
+                                && ((String) curTag).startsWith(key + "|")) {
+                            clearBadImg(raw);
+                            img.setTag(key + "|ok");
+                        }
                         return false;
                     }
                 })
                 .into(img);
+    }
+
+    // ---- TMDB 图片直连加载 ----
+    // 真机实证：TMDB 资料（HttpURLConnection 直连）能到，图片走 Glide→
+    // catvod OkHttp（自定义 DNS/代理规则/SSL 兼容）全灭——头图蓝空、
+    // logo 不见、分集卡蓝空，资料却都在。原版 A 图片走 Coil+Ktor 直连、
+    // TMDB API 也是自有直连客户端，不吃站源代理/DNS。这里照 A 口径：
+    // 直连优先（与 API 同一条路），失败换图片代理再试，最后才落 Glide
+    // （站源代理真需要时还有路）。失败清标记可重试，绝不永久占位。
+    private static final android.util.LruCache<String, android.graphics.Bitmap>
+            DIRECT_IMG_CACHE = new android.util.LruCache<String,
+                    android.graphics.Bitmap>(32 * 1024 * 1024) {
+                @Override protected int sizeOf(String k,
+                        android.graphics.Bitmap v) {
+                    return v.getByteCount();
+                }
+            };
+    private static final java.util.concurrent.ExecutorService DIRECT_IMG_IO =
+            java.util.concurrent.Executors.newFixedThreadPool(4);
+    // 直连加载的在途标记不能占 View 的普通 tag：样式二大字 logo 的
+    // tag 是焦点身份 int[]，updateHero2 每次刷新都会重写它。旧写法
+    // 把加载 key 写进 tag，刷新一覆盖，图回来时校验不过被直接丢弃，
+    // 文字标题又因 hasLogo 被藏——左上大字整块消失（顶栏小 logo
+    // 没焦点 tag 所以还在）。标记改存弱引用表，与焦点 tag 互不干扰。
+    private static final Map<android.widget.ImageView, String> DIRECT_IMG_KEYS =
+            java.util.Collections.synchronizedMap(
+                    new java.util.WeakHashMap<>());
+
+    /** 直连加载图片到 ImageView；onFail 在主线程回调（可为 null）。 */
+    static void loadDirectImage(Activity act, android.widget.ImageView img,
+                                String raw, int wPx, int hPx, Runnable onFail) {
+        loadDirectImage(act, img, raw, wPx, hPx, onFail, null);
+    }
+
+    static void loadDirectImage(Activity act, android.widget.ImageView img,
+                                String raw, int wPx, int hPx, Runnable onFail,
+                                Runnable onSuccess) {
+        if (act == null || img == null || TextUtils.isEmpty(raw)) {
+            if (onFail != null) onFail.run();
+            return;
+        }
+        String url = raw.trim().split("@", 2)[0];
+        String key = "direct|" + url + "|" + wPx + "x" + hPx;
+        if (key.equals(DIRECT_IMG_KEYS.get(img))
+                && img.getDrawable() != null) {
+            if (onSuccess != null) onSuccess.run();
+            return;
+        }
+        DIRECT_IMG_KEYS.put(img, key);
+        android.graphics.Bitmap hit = DIRECT_IMG_CACHE.get(key);
+        if (hit != null && !hit.isRecycled()) {
+            img.setImageBitmap(hit);
+            if (onSuccess != null) onSuccess.run();
+            return;
+        }
+        // 站源封面防盗链头照 picModel 同口径带上（@Referer/@Cookie 等），
+        // 没带就按域名自动补 Referer，直连不裸奔。
+        Map<String, String> headers = new LinkedHashMap<>();
+        String encoded = headerValue(raw.trim(), "@Headers=");
+        if (!TextUtils.isEmpty(encoded)) {
+            try {
+                JSONObject json = new JSONObject(
+                        URLDecoder.decode(encoded, "UTF-8"));
+                Iterator<String> keys = json.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    headers.put(k, json.optString(k));
+                }
+            } catch (Throwable ignored) {}
+        }
+        putHeader(headers, "Cookie", headerValue(raw.trim(), "@Cookie="));
+        putHeader(headers, "User-Agent",
+                headerValue(raw.trim(), "@User-Agent="));
+        putHeader(headers, "Referer", headerValue(raw.trim(), "@Referer="));
+        boolean hasReferer = false;
+        for (String k : headers.keySet())
+            if (k.equalsIgnoreCase("Referer")) hasReferer = true;
+        if (!hasReferer) putHeader(headers, "Referer", autoReferer(url));
+        DIRECT_IMG_IO.execute(() -> {
+            android.graphics.Bitmap bmp =
+                    fetchDirectBitmap(url, wPx, hPx, headers);
+            if (bmp == null) {
+                // TMDB 图：填的图片代理死了就回官方图床，再不行换图片
+                // 代理兜底（只作兜底，成功图与原图一致）。API 代理与
+                // 图片代理是两套，接口通不代表图片代理通。
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("/t/p/((?:w\\d+|h\\d+|original)/[^?#]+)")
+                        .matcher(url);
+                if (m.find()) {
+                    String canonical = "https://image.tmdb.org/t/p/"
+                            + m.group(1);
+                    if (!canonical.equals(url))
+                        bmp = fetchDirectBitmap(canonical, wPx, hPx, null);
+                    if (bmp == null) {
+                        String proxied = "https://wsrv.nl/?url="
+                                + Uri.encode(canonical
+                                        .replaceFirst("^https?://", ""));
+                        bmp = fetchDirectBitmap(proxied, wPx, hPx, null);
+                    }
+                }
+            }
+            final android.graphics.Bitmap result = bmp;
+            img.post(() -> {
+                if (!key.equals(DIRECT_IMG_KEYS.get(img))) return; // 已换图，旧结果作废
+                if (act.isFinishing() || act.isDestroyed()) return;
+                if (result != null) {
+                    DIRECT_IMG_CACHE.put(key, result);
+                    img.setImageBitmap(result);
+                    if (onSuccess != null) onSuccess.run();
+                } else {
+                    // 直连+代理都失败：最后落 Glide（catvod 客户端）再试一次，
+                    // 仍失败清标记，下次重绑/重进还能重试，不永久蓝块。
+                    DIRECT_IMG_KEYS.remove(img);
+                    Object model = picModel(raw);
+                    if (model != null) {
+                        com.bumptech.glide.Glide.with(act).load(model)
+                                .override(Math.max(1, wPx), Math.max(1, hPx))
+                                .dontAnimate()
+                                .diskCacheStrategy(com.bumptech.glide.load.engine
+                                        .DiskCacheStrategy.ALL)
+                                .listener(new com.bumptech.glide.request
+                                        .RequestListener<Drawable>() {
+                                    @Override public boolean onLoadFailed(
+                                            com.bumptech.glide.load.engine
+                                                    .GlideException e, Object m,
+                                            com.bumptech.glide.request.target
+                                                    .Target<Drawable> t,
+                                            boolean first) {
+                                        String cur = DIRECT_IMG_KEYS.get(img);
+                                        if ((cur == null || cur.equals(key))
+                                                && onFail != null) onFail.run();
+                                        return false;
+                                    }
+                                    @Override public boolean onResourceReady(
+                                            Drawable r, Object m,
+                                            com.bumptech.glide.request.target
+                                                    .Target<Drawable> t,
+                                            com.bumptech.glide.load.DataSource s,
+                                            boolean first) {
+                                        String cur = DIRECT_IMG_KEYS.get(img);
+                                        if ((cur == null || cur.equals(key))
+                                                && onSuccess != null)
+                                            onSuccess.run();
+                                        return false;
+                                    }
+                                })
+                                .into(img);
+                    } else if (onFail != null) onFail.run();
+                }
+            });
+        });
+    }
+
+    private static android.graphics.Bitmap fetchDirectBitmap(String url,
+            int wPx, int hPx, Map<String, String> headers) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection)
+                    new java.net.URL(url).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(12000);
+            conn.setRequestProperty("User-Agent", "FeiPlay/1.0");
+            conn.setRequestProperty("Accept", "image/*");
+            if (headers != null)
+                for (Map.Entry<String, String> e : headers.entrySet())
+                    conn.setRequestProperty(e.getKey(), e.getValue());
+            if (conn.getResponseCode() != 200) return null;
+            byte[] bytes;
+            try (java.io.InputStream in = conn.getInputStream();
+                 java.io.ByteArrayOutputStream out =
+                         new java.io.ByteArrayOutputStream()) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 12 * 1024 * 1024) return null;
+                }
+                bytes = out.toByteArray();
+            }
+            android.graphics.BitmapFactory.Options bounds =
+                    new android.graphics.BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.length, bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+            int sample = 1;
+            int tw = Math.max(1, wPx), th = Math.max(1, hPx);
+            while (bounds.outWidth / (sample * 2) >= tw
+                    && bounds.outHeight / (sample * 2) >= th) sample *= 2;
+            android.graphics.BitmapFactory.Options opts =
+                    new android.graphics.BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            return android.graphics.BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.length, opts);
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /** U6 书法挑尾字标（Koh 选定，照现版 A CustomNavigation 参数描）：
@@ -779,7 +1199,10 @@ final class Ui {
                                      String sourceKey, Runnable onRefresh, View returnFocus,
                                      String fallbackDetailId) {
         if (TextUtils.isEmpty(action)) return;
-        new Thread(() -> {
+        // 进按源分队与同源详情/播放串行，不再裸线程直调爬虫
+        com.github.tvbox.osc.bean.SourceBean actionBean =
+                com.github.tvbox.osc.api.ApiConfig.get().getSource(sourceKey);
+        com.github.tvbox.osc.viewmodel.SourceViewModel.submitSpiderTask(actionBean, () -> {
             String result;
             try {
                 result = callAction(sourceKey, action, value);
@@ -800,7 +1223,7 @@ final class Ui {
                 return;
             }
             act.runOnUiThread(() -> handleActionResult(act, result, sourceKey, onRefresh, returnFocus));
-        }, "vod-action").start();
+        });
     }
 
     private static boolean isActionSource(String sourceKey) {

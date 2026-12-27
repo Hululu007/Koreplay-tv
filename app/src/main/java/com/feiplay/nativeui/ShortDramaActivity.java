@@ -115,6 +115,12 @@ public class ShortDramaActivity extends TvActivity {
     private int pageCount = 1;
     private boolean loadingList = false;
     private int listGeneration = 0;
+    // 上一页/分类请求的 VM 必须留句柄：每请求新建 VM 又不取消旧的，
+    // 旧请求占着 core 单线程爬虫池排队，新分类只能等它跑完（旧请求堵）。
+    private SourceViewModel listVm;
+    private String listVmSourceKey = "";
+    private Runnable pendingListLoad;
+    private boolean listSubmitForce = false;
     private int lastCardPos = -1;
     private boolean openedDetail = false;
     private boolean sortHandled = false;
@@ -196,6 +202,8 @@ public class ShortDramaActivity extends TvActivity {
     private boolean commentHasMore = false;
     private boolean commentLoading = false;
     private String commentError = "";
+    // 评论独立代次：换剧/关 feed 作废旧评论线程，旧回包不许清新加载的标志
+    private int commentGen = 0;
     private final Runnable hideFeedBar = () -> {
         View f = getCurrentFocus();
         if (f != null && feedBtns.contains(f)) return;
@@ -268,6 +276,10 @@ public class ShortDramaActivity extends TvActivity {
         main.removeCallbacks(bannerTick);
         main.removeCallbacks(feedProgressTick);
         main.removeCallbacks(hideFeedBar);
+        if (pendingListLoad != null) main.removeCallbacks(pendingListLoad);
+        if (listVm != null) {
+            try { listVm.cancelList(listVmSourceKey); } catch (Throwable ignored) {}
+        }
         if (feedPlayer != null) { feedPlayer.release(); feedPlayer = null; }
         // observeForever 不摘的话，退页后数据回来还会绑海报/Glide 载图，销毁后载图直接崩
         for (Runnable r : observerCleanups) {
@@ -424,11 +436,11 @@ public class ShortDramaActivity extends TvActivity {
                 b.setTextColor(Color.WHITE);
                 StateListDrawable s = new StateListDrawable();
                 GradientDrawable gf = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                        new int[]{Color.parseColor("#FF7A45"), Color.parseColor("#FF3B4E")});
+                        Ui.brandGradient());
                 gf.setCornerRadius(Ui.dp(this, 999));
                 gf.setStroke(Ui.dp(this, 2), Color.WHITE);
                 GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                        new int[]{Color.parseColor("#FF7A45"), Color.parseColor("#FF3B4E")});
+                        Ui.brandGradient());
                 g.setCornerRadius(Ui.dp(this, 999));
                 s.addState(new int[]{android.R.attr.state_focused}, gf);
                 s.addState(new int[]{}, g);
@@ -770,7 +782,7 @@ public class ShortDramaActivity extends TvActivity {
         MovieSort.SortFilter filter = sort.filters.get(0);
         if (filter.values == null || filter.values.isEmpty()) return;
         String current = sort.filterSelect == null ? null : sort.filterSelect.get(filter.key);
-        for (LinkedHashMap.Entry<String, String> e : filter.values.entrySet()) {
+        for (java.util.Map.Entry<String, String> e : filter.values.entrySet()) {
             Button chip = dramaChip(e.getKey(), e.getValue() != null && e.getValue().equals(current), true);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -800,13 +812,45 @@ public class ShortDramaActivity extends TvActivity {
     }
 
     private void loadPage(int targetPage, boolean replace) {
-        if (categoryIndex < 0 || categoryIndex >= categories.size()) return;
+        if (categoryIndex < 0 || categoryIndex >= categories.size()) {
+            listSubmitForce = false;
+            return;
+        }
         if (!replace && loadingList) return;
+        final MovieSort.SortData sort = categories.get(categoryIndex);
+        if (replace && loadingList && !listSubmitForce) {
+            // 忙时连切分类/筛选：旧请求已占 core 单线程池且取消不掉排队中的
+            // 爬虫任务（getList 该重载没登记 Future），再逐个提交只会排长队。
+            // 先取消旧 VM（HTTP 型真取消）并作废其回包，250ms 内连切只合并
+            // 提交最后一次；空闲时不走这里，首载/单切不加延迟。
+            ++listGeneration;
+            if (listVm != null) {
+                try { listVm.cancelList(listVmSourceKey); } catch (Throwable ignored) {}
+            }
+            status.setText("正在加载「" + sort.name + "」…");
+            if (pendingListLoad != null) main.removeCallbacks(pendingListLoad);
+            pendingListLoad = () -> {
+                pendingListLoad = null;
+                listSubmitForce = true;
+                loadPage(1, true);
+            };
+            main.postDelayed(pendingListLoad, 250);
+            return;
+        }
+        listSubmitForce = false;
+        if (pendingListLoad != null) {
+            main.removeCallbacks(pendingListLoad);
+            pendingListLoad = null;
+        }
         loadingList = true;
         final int gen = ++listGeneration;
-        final MovieSort.SortData sort = categories.get(categoryIndex);
         if (replace) status.setText("正在加载「" + sort.name + "」…");
-        SourceViewModel listVm = new SourceViewModel();
+        if (listVm != null) {
+            try { listVm.cancelList(listVmSourceKey); } catch (Throwable ignored) {}
+        }
+        final SourceViewModel vm = new SourceViewModel();
+        listVm = vm;
+        listVmSourceKey = sourceKey;
         Observer<AbsXml> observer = data -> {
           try {
             if (isFinishing() || isDestroyed()) return;
@@ -832,10 +876,10 @@ public class ShortDramaActivity extends TvActivity {
             if (replace && !isFinishing() && !isDestroyed()) status.setText("加载失败，换个分类试试");
           }
         };
-        listVm.listResult.observeForever(observer);
-        observerCleanups.add(() -> listVm.listResult.removeObserver(observer));
+        vm.listResult.observeForever(observer);
+        observerCleanups.add(() -> vm.listResult.removeObserver(observer));
         try {
-            listVm.getList(sourceKey, sort.id, targetPage, sort.filterSelect);
+            vm.getList(sourceKey, sort.id, targetPage, sort.filterSelect);
         } catch (Throwable e) {
             loadingList = false;
             if (replace) status.setText("加载失败，换个分类试试");
@@ -1327,6 +1371,13 @@ public class ShortDramaActivity extends TvActivity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
       try {
+        // 音量/静音一律交系统：feed/源内搜索/历史各分支 default return true
+        // 会把音量键吞掉，播放中按音量没反应。DOWN/UP/长按重复都放行。
+        int kc = event.getKeyCode();
+        if (kc == KeyEvent.KEYCODE_VOLUME_UP || kc == KeyEvent.KEYCODE_VOLUME_DOWN
+                || kc == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            return super.dispatchKeyEvent(event);
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
@@ -1943,12 +1994,12 @@ public class ShortDramaActivity extends TvActivity {
         StateListDrawable watchBg = new StateListDrawable();
         GradientDrawable watchFocus = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{Color.parseColor("#FF7A45"), Color.parseColor("#FF3B4E")});
+                Ui.brandGradient());
         watchFocus.setCornerRadius(Ui.dp(this, 999));
         watchFocus.setStroke(Ui.dp(this, 2), Color.WHITE);
         GradientDrawable watchNormal = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{Color.parseColor("#FF7A45"), Color.parseColor("#FF3B4E")});
+                Ui.brandGradient());
         watchNormal.setCornerRadius(Ui.dp(this, 999));
         watchBg.addState(new int[]{android.R.attr.state_focused}, watchFocus);
         watchBg.addState(new int[]{}, watchNormal);
@@ -2284,6 +2335,8 @@ public class ShortDramaActivity extends TvActivity {
         saveFeedProgress(true);
         feedOpen = false;
         feedGen++;
+        commentGen++;
+        commentLoading = false;
         main.removeCallbacks(feedProgressTick);
         main.removeCallbacks(hideFeedBar);
         if (feedPlayer != null) feedPlayer.pause();
@@ -2340,6 +2393,9 @@ public class ShortDramaActivity extends TvActivity {
                 || feedDetail.urlBean.infoList == null) return new ArrayList<>();
         List<Movie.Video.UrlBean.UrlInfo> out = new ArrayList<>();
         for (Movie.Video.UrlBean.UrlInfo line : feedDetail.urlBean.infoList) {
+            // 站源工具伪线路「摸鱼弹幕搜索」全局删（Koh 2026-12-27），短剧同样不进
+            if (line != null && Movie.Video.UrlBean.UrlInfo.isToolFlag(line.flag))
+                continue;
             if (line != null && line.beanList != null && !line.beanList.isEmpty()) {
                 out.add(line);
             }
@@ -2373,6 +2429,10 @@ public class ShortDramaActivity extends TvActivity {
         commentPage = 0;
         commentHasMore = false;
         commentError = "";
+        // 换剧必须清 commentLoading 并作废旧线程：旧评论卡住时标志不清，
+        // 新剧评论面板永远停在「加载中」且不再发起请求。
+        commentGen++;
+        commentLoading = false;
         String src = dramaItemSource(v);
         feedEp = 0;
         syncFeedSidePanel(true);
@@ -2499,7 +2559,7 @@ public class ShortDramaActivity extends TvActivity {
                         startFeedQuality(0, feedResumePos);
                         feedResumePos = 0;
                     } else if (isWebPageFeed(rawUrl)) {
-                        setFeedStatus("该线路需网页嗅探解析，本版未接，换一条线路");
+                        sniffFeed(rawUrl, result, src, gen);
                     } else {
                         parseFeedQualities(result);
                         if (feedQualities.isEmpty()) {
@@ -2515,9 +2575,11 @@ public class ShortDramaActivity extends TvActivity {
             }
             parseFeedQualities(result);
             if (feedQualities.isEmpty()) {
-                setFeedStatus(needsParse
-                        ? "该线路需网页嗅探解析，本版未接，换一条线路"
-                        : "没拿到播放地址，换线路试试");
+                if (needsParse && isPlayableUrl(rawUrl)) {
+                    sniffFeed(rawUrl, result, src, gen);
+                } else {
+                    setFeedStatus("没拿到播放地址，换线路试试");
+                }
                 return;
             }
             feedQuality = 0;
@@ -2608,6 +2670,50 @@ public class ShortDramaActivity extends TvActivity {
 
     private interface FeedJsonParseCallback {
         void onResult(String url, Map<String, String> headers);
+    }
+
+    /** type0 网页嗅探（WebSniffer）：源 playUrl 前缀 → 默认解析 → 其余
+     *  type0 解析器 → 裸页面，依次试，成功起播。 */
+    private void sniffFeed(String pageUrl, JSONObject result, String src, int gen) {
+        setFeedStatus("正在网页嗅探「" + feedEpisodeName() + "」…");
+        Map<String, String> headers = headersFromJson(result);
+        java.util.List<WebSniffer.Candidate> candidates = new java.util.ArrayList<>();
+        String playUrl = result.optString("playUrl", "").trim();
+        if (!playUrl.isEmpty() && playUrl.startsWith("http"))
+            candidates.add(new WebSniffer.Candidate(playUrl + pageUrl, headers, ""));
+        try {
+            ParseBean def = ApiConfig.get().getDefaultParse();
+            java.util.List<ParseBean> beans = ApiConfig.get().getParseBeanList();
+            if (def != null && def.getType() == 0 && def.getUrl() != null
+                    && def.getUrl().startsWith("http"))
+                candidates.add(new WebSniffer.Candidate(def.mixUrl() + pageUrl,
+                        headers, def.getClick()));
+            if (beans != null) for (ParseBean bean : beans) {
+                if (bean == null || bean.getType() != 0) continue;
+                if (def != null && bean.getName() != null
+                        && bean.getName().equals(def.getName())) continue;
+                String u = bean.getUrl();
+                if (TextUtils.isEmpty(u) || !u.startsWith("http")) continue;
+                try { u = bean.mixUrl(); } catch (Throwable ignored) {}
+                candidates.add(new WebSniffer.Candidate(u + pageUrl,
+                        headers, bean.getClick()));
+            }
+        } catch (Throwable ignored) {}
+        candidates.add(new WebSniffer.Candidate(pageUrl, headers, ""));
+        WebSniffer.sniffCandidates(this, candidates, src, true,
+                (url, sniffHeaders, error) -> {
+            if (destroyed || gen != feedGen || !feedOpen) return;
+            if (!TextUtils.isEmpty(url)) {
+                feedQualities.clear();
+                feedQualityHeaders.clear();
+                addFeedQuality("默认", url, sniffHeaders);
+                feedQuality = 0;
+                startFeedQuality(0, feedResumePos);
+                feedResumePos = 0;
+            } else {
+                setFeedStatus("网页嗅探没拿到地址，换一条线路");
+            }
+        });
     }
 
     /** JSON 解析（core JsonParallel）：源 playUrl 前缀 + 接口 type1/2 解析并发取直链。 */
@@ -2762,8 +2868,9 @@ public class ShortDramaActivity extends TvActivity {
         feedPanel.bringToFront();
         String[] titles = {"", "选集", "选择线路", "清晰度", "评论"};
         feedPanelTitle.setText(titles[kind]);
-        if (kind == 4 && feedComments.isEmpty() && !commentLoading
-                && commentError.isEmpty()) {
+        // 评论为空就拉（含上次失败/暂无评论后重开重试）：旧条件要求
+        // commentError 为空，失败一次后重开面板永远只显示旧错误不再重试。
+        if (kind == 4 && feedComments.isEmpty() && !commentLoading) {
             loadFeedComments(true);
         }
         refreshFeedPanel();
@@ -2950,7 +3057,7 @@ public class ShortDramaActivity extends TvActivity {
             commentPage = 0;
         }
         refreshFeedPanel();
-        final int gen = feedGen;
+        final int gen = ++commentGen;
         final int page = first ? 1 : commentPage + 1;
         final String src = dramaItemSource(feedItem);
         final List<String> ids = new ArrayList<>();
@@ -3012,8 +3119,11 @@ public class ShortDramaActivity extends TvActivity {
             final JSONObject finalResult = result;
             final String finalError = error;
             main.post(() -> {
+                // 旧线程回包不许清新一轮的 commentLoading（会放行重复请求/
+                // 误判加载结束）；代次对不上直接丢弃，标志归新请求管。
+                if (gen != commentGen) return;
                 commentLoading = false;
-                if (gen != feedGen || !feedOpen) return;
+                if (!feedOpen) return;
                 if (finalResult == null) {
                     commentError = finalError.isEmpty()
                             ? "评论加载失败" : finalError;
@@ -3174,6 +3284,9 @@ public class ShortDramaActivity extends TvActivity {
     }
 
     private void closeSourceSearch() {
+        // 关面板作废在飞搜索：不作废的话结果迟到还会把焦点抢到已隐藏的
+        // 结果列表（或重开后正编辑输入框时被抢走）。
+        searchGen++;
         searchOverlay.setVisibility(View.GONE);
         searchBtn.requestFocus();
     }
@@ -3187,9 +3300,12 @@ public class ShortDramaActivity extends TvActivity {
         }
         searchStatus.setText("正在「" + sourceName + "」里搜「" + wd + "」…");
         final int gen = ++searchGen;
+        final int navGen = focusNavGen;
         SourceViewModel vm = new SourceViewModel();
         Observer<AbsXml> observer = data -> {
-            if (gen != searchGen) return;
+            if (gen != searchGen || destroyed || isFinishing() || isDestroyed()) return;
+            if (searchOverlay == null
+                    || searchOverlay.getVisibility() != View.VISIBLE) return;
             searchResults.clear();
             if (data != null && data.movie != null && data.movie.videoList != null) {
                 for (Movie.Video v : data.movie.videoList) {
@@ -3202,17 +3318,30 @@ public class ShortDramaActivity extends TvActivity {
             searchStatus.setText(searchResults.isEmpty()
                     ? "「" + sourceName + "」里没搜到「" + wd + "」"
                     : "搜到 " + searchResults.size() + " 部，确认键播放");
-            if (!searchResults.isEmpty()) {
-                searchList.post(() -> focusSimpleRow(searchList, 0));
+            // 等待期间用户已按方向键挪走焦点（如回输入框改词）就不抢焦，
+            // 结果照常摆好，用户下键自己进；没挪过才照旧落第一条。
+            if (!searchResults.isEmpty() && navGen == focusNavGen) {
+                searchList.post(() -> {
+                    if (gen == searchGen && navGen == focusNavGen
+                            && searchOverlay.getVisibility() == View.VISIBLE) {
+                        focusSimpleRow(searchList, 0);
+                    }
+                });
             }
         };
         vm.searchResult.observeForever(observer);
         observerCleanups.add(() -> vm.searchResult.removeObserver(observer));
-        try {
-            vm.getSearch(sourceKey, wd);
-        } catch (Throwable e) {
-            searchStatus.setText("搜索失败，换个词试试");
-        }
+        // 爬虫型源 getSearch 是同步阻塞调用，在主线程跑会冻住界面连返回键
+        // 都按不动；放后台线程，结果经 LiveData 回主线程。
+        new Thread(() -> {
+            try {
+                vm.getSearch(sourceKey, wd);
+            } catch (Throwable e) {
+                main.post(() -> {
+                    if (gen == searchGen) searchStatus.setText("搜索失败，换个词试试");
+                });
+            }
+        }, "drama-source-search").start();
     }
 
     // ------------------------------------------------------------ 短剧历史（A 键）
@@ -3442,10 +3571,14 @@ public class ShortDramaActivity extends TvActivity {
         Movie.Video bannerItem(int i) {
             return i >= 0 && i < items.size() ? items.get(i) : null;
         }
+        // 行架结构确定（横幅+标题+卡，满 COLUMNS 张插「全部短剧」标题），
+        // 卡数/卡位置公式直算：旧版每次方向键都线性扫全部 rows，
+        // 分页越多按键越慢。
+        private int skipCount() {
+            return items.size() > bannerCount() + 4 ? bannerCount() : 0;
+        }
         int cardCount() {
-            int n = 0;
-            for (Object[] r : rows) if ((int) r[0] == TYPE_CARD) n++;
-            return n;
+            return Math.max(0, items.size() - skipCount());
         }
         boolean isFullSpan(int pos) {
             return pos >= 0 && pos < rows.size() && (int) rows.get(pos)[0] != TYPE_CARD;
@@ -3457,10 +3590,8 @@ public class ShortDramaActivity extends TvActivity {
             return pos >= 0 && pos < rows.size() ? (int) rows.get(pos)[1] : -1;
         }
         int adapterPosOfCard(int cardPos) {
-            for (int i = 0; i < rows.size(); i++) {
-                if ((int) rows.get(i)[0] == TYPE_CARD && (int) rows.get(i)[1] == cardPos) return i;
-            }
-            return -1;
+            if (cardPos < 0 || cardPos >= cardCount()) return -1;
+            return 2 + cardPos + (cardPos >= COLUMNS ? 1 : 0);
         }
 
         void setItems(List<Movie.Video> list) {
@@ -3472,12 +3603,32 @@ public class ShortDramaActivity extends TvActivity {
         }
         void appendItems(List<Movie.Video> list) {
             int oldRows = rows.size();
-            int oldSkip = items.size() > Math.min(5, items.size()) + 4
-                    ? Math.min(5, items.size()) : 0;
+            int oldCount = items.size();
+            int oldSkip = skipCount();
             if (list != null) {
                 for (Movie.Video v : list) if (v != null) items.add(v);
             }
-            rebuild(true, oldRows, oldSkip);
+            if (oldRows == 0 || skipCount() != oldSkip) {
+                // 首批或跨过横幅跳过阈值（卡映射整体平移）才全量重建
+                rebuild(true, oldRows, oldSkip);
+                return;
+            }
+            // 常规分页只增量补新行：旧版每翻一页 clear 后重造全部
+            // Object[] 行（O(总条数)），且整表刷新还要恢复焦点。
+            int startRow = rows.size();
+            for (int i = oldCount; i < items.size(); i++) {
+                int card = i - oldSkip;
+                if (card == COLUMNS) rows.add(new Object[]{TYPE_TITLE, -1, "全部短剧"});
+                rows.add(new Object[]{TYPE_CARD, card, items.get(i)});
+            }
+            if (rows.size() == startRow) return;
+            Runnable notify = () ->
+                    notifyItemRangeInserted(startRow, rows.size() - startRow);
+            if (contentList != null && contentList.isComputingLayout()) {
+                contentList.post(notify);
+            } else {
+                notify.run();
+            }
         }
         private void rebuild() { rebuild(false, 0, 0); }
         private void rebuild(boolean append, int oldRows, int oldSkip) {

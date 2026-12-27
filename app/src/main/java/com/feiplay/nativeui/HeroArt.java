@@ -326,7 +326,7 @@ final class HeroArt {
             String lang = o.optString("iso_639_1", "");
             if (!lang.isEmpty() && !"null".equals(lang)) continue; // 无字横图优先
             String path = o.optString("file_path", "");
-            if (path.isEmpty()) continue;
+            if (path.isEmpty() || path.toLowerCase(java.util.Locale.ROOT).endsWith(".svg")) continue;
             double score = o.optDouble("vote_average", 0) * 100 + o.optInt("width", 0) / 1000.0;
             if (score > bestScore) { bestScore = score; best = path; }
         }
@@ -356,7 +356,7 @@ final class HeroArt {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
             String path = o.optString("file_path", "");
-            if (path.isEmpty()) continue;
+            if (path.isEmpty() || path.toLowerCase(java.util.Locale.ROOT).endsWith(".svg")) continue;
             double score = o.optDouble("vote_average", 0) * 10 + o.optInt("width", 0) / 1000.0;
             if (score > bestScore) { bestScore = score; best = path; }
             if ("zh".equalsIgnoreCase(o.optString("iso_639_1", "").trim())
@@ -606,7 +606,9 @@ final class HeroArt {
         if (running != null) return running.get();
         try {
             mine.run();
-            return mine.get();
+            String body = mine.get();
+            CacheStats.tmdbNetwork();
+            return body;
         } finally {
             RESP_INFLIGHT.remove(key, mine);
         }
@@ -620,7 +622,7 @@ final class HeroArt {
         Object[] cached = respRead(key);
         if (cached != null) {
             long age = System.currentTimeMillis() - (Long) cached[0];
-            if (age >= 0 && age < respFreshMs(path)) return (String) cached[1];
+            if (age >= 0 && age < respFreshMs(path)) { CacheStats.tmdbHit(); return (String) cached[1]; }
             if (age >= 0 && age < RESP_USABLE_MS) {
                 // 先给旧的，后台换新只写缓存：本次界面一次到位不分批刷
                 synchronized (RESP_REVALIDATING) {
@@ -633,13 +635,46 @@ final class HeroArt {
                         });
                     }
                 }
+                CacheStats.tmdbStale();
                 return (String) cached[1];
             }
         }
         try {
             return respFetch(key, url);
         } catch (Exception e) {
-            if (cached != null) return (String) cached[1]; // 没网用旧的
+            if (cached != null) { CacheStats.tmdbStale(); return (String) cached[1]; } // 没网用旧的
+            throw e;
+        }
+    }
+
+    /** 带缓存的 TMDB GET（path 自带全部参数，如 /tv/123?language=zh-TW，
+     *  不再追加 language）。普通详情页用：二次进页直接给缓存，
+     *  不再现刮一遍、界面分批跳变。 */
+    static String tmdbGetCachedFull(String path) throws Exception {
+        String url = apiBase() + path;
+        Object[] cached = respRead(path);
+        if (cached != null) {
+            long age = System.currentTimeMillis() - (Long) cached[0];
+            if (age >= 0 && age < respFreshMs(path)) { CacheStats.tmdbHit(); return (String) cached[1]; }
+            if (age >= 0 && age < RESP_USABLE_MS) {
+                synchronized (RESP_REVALIDATING) {
+                    if (RESP_REVALIDATING.add(path)) {
+                        IO.execute(() -> {
+                            try { respFetch(path, url); } catch (Throwable ignored) {}
+                            synchronized (RESP_REVALIDATING) {
+                                RESP_REVALIDATING.remove(path);
+                            }
+                        });
+                    }
+                }
+                CacheStats.tmdbStale();
+                return (String) cached[1];
+            }
+        }
+        try {
+            return respFetch(path, url);
+        } catch (Exception e) {
+            if (cached != null) { CacheStats.tmdbStale(); return (String) cached[1]; }
             throw e;
         }
     }

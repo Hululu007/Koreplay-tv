@@ -21,8 +21,9 @@ import java.util.Collections;
 import java.util.List;
 
 /** 轻量弹幕层：按播放位置滚动绘制，大小屏切换时冻结一帧不重排。
- *  外观真消费设置：字号/不透明度/速度/行数/描边宽度(int,照A)/字体/粗体/
- *  配色模式(原色·随机色池·渐变池+方向)/特效皮肤(每step条挑1条)。
+ *  外观真消费设置：字号/不透明度/速度/行数/描边宽度+样式/边距(轨道间距)/
+ *  字体/粗体/配色模式(原色取源色·随机色池·渐变池+方向，保留彩色按
+ *  DanmuStyle.recolors)/顶底固定弹幕(mode 5/4 居中停留)/特效皮肤。
  *
  *  流畅度：旧版只靠详情页 500ms 定时器 setPosition，弹幕 2fps 跳着走，
  *  且 onDraw 全量遍历全部弹幕、每条每帧 new ArrayList 算特效、new 渐变。
@@ -43,7 +44,12 @@ public class DanmakuView extends View {
         float timeSec; String text; String displayText; int lane; float width; int index;
         int effectKind = -1; int color = Color.WHITE; int[] gradientStops;
         Shader shader; float shaderW = -1f; float shaderH = -1f;
+        int mode = 1;                 // 1 滚动 4 底部固定 5 顶部固定（源 param 第2段）
+        int origColor = Color.WHITE;  // 源给的颜色（param 第4段），原色模式用它
     }
+
+    /** 顶/底固定弹幕停留秒数（滚动用 duration，固定不滚、停一会儿走）。 */
+    private static final float FIXED_DURATION = 4.5f;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final List<Item> items = new ArrayList<>();
     private final Matrix shaderMatrix = new Matrix();
@@ -58,6 +64,8 @@ public class DanmakuView extends View {
     private long baseTimeMs = 0;
     private DanmuStyle style;
     private int strokeWidth = 3;
+    private int strokeStyle = DanmuStyle.STROKE_OUTLINE;
+    private int marginPx = 8;
     private int dp30;
     private int dp4;
     private boolean frameRunning = false;
@@ -95,6 +103,9 @@ public class DanmakuView extends View {
         int maxLine = Prefs.integer(HawkConfig.DANMU_MAX_LINE, 3);
         strokeWidth = Math.max(0, Math.min(8,
                 Prefs.integer(HawkConfig.DANMU_STROKE, 3)));
+        strokeStyle = DanmuHelper.getStrokeStyle();
+        // 边距=轨道间距（照 A FrameLanes stride=行高+margin，原始 px）
+        marginPx = Math.max(0, Math.min(32, DanmuHelper.getMargin()));
         lanes = Math.max(2, Math.min(16, maxLine <= 0 ? 8 : maxLine));
         duration = 9f / Math.max(0.2f, speed);
         alpha = Math.max(0.1f, Math.min(1f, a));
@@ -134,7 +145,19 @@ public class DanmakuView extends View {
                 if (d == null || d.getText() == null) continue;
                 Item it = new Item();
                 try {
-                    it.timeSec = Float.parseFloat(d.getParam().split(",")[0]);
+                    // param: 时间,模式,字号,颜色,…（Bilibili 口径，照 A 解析）
+                    String[] parts = d.getParam().split(",");
+                    it.timeSec = Float.parseFloat(parts[0]);
+                    if (parts.length > 1) {
+                        try { it.mode = Integer.parseInt(parts[1].trim()); }
+                        catch (Exception ignored) { it.mode = 1; }
+                    }
+                    if (parts.length > 3) {
+                        try {
+                            int rgb = Integer.parseInt(parts[3].trim());
+                            it.origColor = 0xFF000000 | (rgb & 0xFFFFFF);
+                        } catch (Exception ignored) {}
+                    }
                 } catch (Exception e) {
                     continue;
                 }
@@ -154,9 +177,6 @@ public class DanmakuView extends View {
         readParams();
         applyPaintParams();
         java.util.Arrays.fill(laneFreeAt, 0f);
-        for (int i = 0; i < items.size(); i++) {
-            items.get(i).lane = items.get(i).index % lanes;
-        }
         prepareItems();
         invalidate();
         updateFrameLoop();
@@ -164,6 +184,7 @@ public class DanmakuView extends View {
 
     /** 预计算每条的测宽、特效种类、颜色/渐变，并按时间排序供可见窗口二分。 */
     private void prepareItems() {
+        assignLanes();
         List<Integer> kinds = effectKinds();
         int step = style == null ? 0 : Math.max(2, Math.min(12, style.effectStep));
         for (Item it : items) {
@@ -174,7 +195,7 @@ public class DanmakuView extends View {
                 it.effectKind = kinds.get((it.index / step) % kinds.size());
             }
             it.displayText = it.text;
-            it.color = Color.WHITE;
+            it.color = it.origColor;
             it.gradientStops = null;
             it.shader = null;
             it.shaderW = -1f;
@@ -191,19 +212,44 @@ public class DanmakuView extends View {
                     }
                     break;
                 default:
-                    if (style != null && style.colorMode == DanmuStyle.COLOR_GRADIENT) {
-                        it.gradientStops = style.pickGradient(
-                                DanmuStyle.seedOf(it.index, it.text));
-                    } else if (style != null
-                            && style.colorMode == DanmuStyle.COLOR_RANDOM) {
-                        Integer boxed = style.boxedColor(
-                                DanmuStyle.seedOf(it.index, it.text));
-                        it.color = boxed != null ? boxed : Color.WHITE;
+                    // 原色模式保留源色；随机/渐变只换 recolors 判定要换的
+                    // （保留彩色开时彩色弹幕不换，照 A DanmuStyle.pick）
+                    if (style != null && style.recolors(it.origColor)) {
+                        if (style.colorMode == DanmuStyle.COLOR_GRADIENT) {
+                            it.gradientStops = style.pickGradient(
+                                    DanmuStyle.seedOf(it.index, it.text));
+                        } else if (style.colorMode == DanmuStyle.COLOR_RANDOM) {
+                            Integer boxed = style.boxedColor(
+                                    DanmuStyle.seedOf(it.index, it.text));
+                            it.color = boxed != null ? boxed : it.origColor;
+                        }
                     }
                     break;
             }
         }
         Collections.sort(items, (a, b) -> Float.compare(a.timeSec, b.timeSec));
+    }
+
+    /** 轨道分配：滚动按序号轮转；顶/底固定按占用时间找空行（同刻多条向下叠），
+     *  全占满落最后一行不丢。按时间序处理，refreshParams 重排结果一致。 */
+    private void assignLanes() {
+        List<Item> sorted = new ArrayList<>(items);
+        Collections.sort(sorted, (a, b) -> Float.compare(a.timeSec, b.timeSec));
+        float[] topFreeAt = new float[lanes];
+        float[] bottomFreeAt = new float[lanes];
+        for (Item it : sorted) {
+            if (it.mode == 5 || it.mode == 4) {
+                float[] freeAt = it.mode == 5 ? topFreeAt : bottomFreeAt;
+                int lane = lanes - 1;
+                for (int i = 0; i < lanes; i++) {
+                    if (freeAt[i] <= it.timeSec) { lane = i; break; }
+                }
+                it.lane = lane;
+                freeAt[lane] = it.timeSec + FIXED_DURATION;
+            } else {
+                it.lane = it.index % lanes;
+            }
+        }
     }
 
     private List<Integer> effectKinds() {
@@ -262,8 +308,20 @@ public class DanmakuView extends View {
         it.displayText = it.text;
         it.index = liveSeq++;
         it.lane = lane;
+        it.mode = mode;
         it.width = paint.measureText(it.text);
-        it.color = 0xFF000000 | (colorRgb & 0xFFFFFF);
+        it.origColor = 0xFF000000 | (colorRgb & 0xFFFFFF);
+        it.color = it.origColor;
+        if (style != null && style.recolors(it.origColor)) {
+            if (style.colorMode == DanmuStyle.COLOR_GRADIENT) {
+                it.gradientStops = style.pickGradient(
+                        DanmuStyle.seedOf(it.index, it.text));
+            } else if (style.colorMode == DanmuStyle.COLOR_RANDOM) {
+                Integer boxed = style.boxedColor(
+                        DanmuStyle.seedOf(it.index, it.text));
+                it.color = boxed != null ? boxed : it.origColor;
+            }
+        }
         // 保持时间序（二分可见窗口靠它）：正常追加末尾，回退时插入
         int pos = items.size();
         while (pos > itemsHead && items.get(pos - 1).timeSec > it.timeSec) pos--;
@@ -396,6 +454,8 @@ public class DanmakuView extends View {
         int w = getWidth(), h = getHeight();
         if (w == 0 || h == 0) return;
         float laneH = Math.min(dp30, h / (float) (lanes + 2));
+        // 边距真消费：轨道步距=行高+边距，封顶保证最后一行不溢出画面
+        float stride = Math.min(laneH + marginPx, h / (float) (lanes + 1));
         float baseSize = paint.getTextSize();
         float curSize = baseSize;
         int alphaByte = Math.round(255 * alpha);
@@ -412,9 +472,14 @@ public class DanmakuView extends View {
             Item it = items.get(i);
             float age = now - it.timeSec;
             if (age < 0) break;
-            if (age > duration) continue;
-            float x = w - (w + it.width) * (age / duration);
-            float y = laneH * (it.lane + 1);
+            boolean fixed = it.mode == 4 || it.mode == 5;
+            if (age > (fixed ? FIXED_DURATION : duration)) continue;
+            // 顶/底固定：水平居中停留；滚动：右进左出
+            float x = fixed ? (w - it.width) / 2f
+                    : w - (w + it.width) * (age / duration);
+            float y = it.mode == 4
+                    ? h - stride * (lanes - it.lane) + laneH * 0.2f
+                    : laneH + stride * it.lane;
             float wantSize = baseSize;
             if (it.effectKind == 0) {          // 爱心跳动
                 float pulse = 1f + 0.12f * (float) Math.sin(age * 6.28f);
@@ -430,8 +495,17 @@ public class DanmakuView extends View {
                 paint.setShader(null);
                 paint.setColor(Color.BLACK);
                 paint.setAlpha(alphaByte);
-                canvas.drawText(it.displayText, x + outlineOff, y + outlineOff, paint);
-                canvas.drawText(it.displayText, x - outlineOff, y - outlineOff, paint);
+                if (strokeStyle == DanmuStyle.STROKE_SHADOW) {
+                    // 阴影样式：单向偏移底字
+                    canvas.drawText(it.displayText, x + outlineOff,
+                            y + outlineOff, paint);
+                } else {
+                    // 描边样式：四向偏移底字围一圈（不用模糊阴影，防掉帧）
+                    canvas.drawText(it.displayText, x + outlineOff, y, paint);
+                    canvas.drawText(it.displayText, x - outlineOff, y, paint);
+                    canvas.drawText(it.displayText, x, y + outlineOff, paint);
+                    canvas.drawText(it.displayText, x, y - outlineOff, paint);
+                }
             }
             if (it.gradientStops != null && it.gradientStops.length >= 2
                     && style != null) {

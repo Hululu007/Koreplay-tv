@@ -93,6 +93,14 @@ public class ApiConfig {
     private String currentLivePyKey = "";
     private String currentPlaySourceKey = "";
     private String loadedLiveConfigUrl = "";
+    // 刷新真拉新：调用方（首页/直播长按刷新、设置回来）都传 useCache=true，
+    // 旧版同接口永远命中本地缓存，刷新等于没刷。本进程已成功加载过同一
+    // 接口后再次 loadConfig 即视为刷新：绕过配置缓存真联网拉（失败回旧
+    // 缓存），紧随其后的 loadJar 同 spider 也绕过 jar 缓存真下载。首次
+    // 加载/切到没加载过的接口仍走缓存保速度。
+    private volatile String loadedConfigUrl = "";
+    private volatile boolean configRefreshedFromNetwork = false;
+    private volatile String loadedJarSpider = "";
     public String wallpaper = "";
     public String logo = "";
     private String danmaku = "";
@@ -242,7 +250,9 @@ public class ApiConfig {
         final boolean allowCachedConfig = !LocalConfigSources.SCRIPT_CATALOG_URL.equals(apiUrl)
                 && !LocalConfigSources.isManaged(App.getInstance(), apiUrl);
         File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/" + MD5.encode(apiUrl));
-        if (useCache && allowCachedConfig && cache.exists()) {
+        final boolean refreshLoaded = useCache && allowCachedConfig
+                && apiUrl.equals(loadedConfigUrl);
+        if (useCache && allowCachedConfig && !refreshLoaded && cache.exists()) {
             try {
                 String json = readConfigFile(cache);
                 synchronized (configParseLock) {
@@ -257,6 +267,8 @@ public class ApiConfig {
                     clearApiLinesIfUnmatched(apiUrl);
                     parseJson(apiUrl, json);
                 }
+                loadedConfigUrl = apiUrl;
+                configRefreshedFromNetwork = false;
                 callback.success();
                 return;
             } catch (Throwable th) {
@@ -290,6 +302,8 @@ public class ApiConfig {
                         parseJson(apiUrl, json);
                     }
                     FileUtils.saveCache(cache,json);
+                    loadedConfigUrl = apiUrl;
+                    configRefreshedFromNetwork = true;
                     callback.success();
                 } catch (Throwable th) {
                     th.printStackTrace();
@@ -319,6 +333,8 @@ public class ApiConfig {
                             clearApiLinesIfUnmatched(apiUrl);
                             parseJson(apiUrl, json);
                         }
+                        loadedConfigUrl = apiUrl;
+                        configRefreshedFromNetwork = false;
                         callback.success();
                         return;
                     } catch (Throwable th) {
@@ -546,7 +562,22 @@ public class ApiConfig {
     public void loadJar(boolean useCache, String spider, LoadConfigCallback callback) {
         int gen = jarGeneration.incrementAndGet();
         cancelCall(jarCall);
-        loadJar(useCache, spider, callback, 0, gen);
+        // 配置刚真联网刷新、spider 又与已加载的相同：jar 也真下载新包，
+        // 不许拿 md5 相同/本地缓存糊弄刷新（服务端换包没改 md5 时旧版
+        // 永远吃旧 jar）。下载失败仍回本地缓存，见下方 complete 回退。
+        final boolean forceRefresh = configRefreshedFromNetwork
+                && spider != null && spider.equals(loadedJarSpider);
+        configRefreshedFromNetwork = false;
+        final String spiderKey = spider == null ? "" : spider;
+        LoadConfigCallback tracking = new LoadConfigCallback() {
+            @Override public void success() {
+                loadedJarSpider = spiderKey;
+                callback.success();
+            }
+            @Override public void error(String msg) { callback.error(msg); }
+            @Override public void notice(String msg) { callback.notice(msg); }
+        };
+        loadJar(useCache && !forceRefresh, spider, tracking, 0, gen, forceRefresh);
     }
 
     private interface JarLoadCallback {
@@ -589,7 +620,9 @@ public class ApiConfig {
                 okhttp3.Call call = null;
                 try {
                     okhttp3.Request.Builder requestBuilder = new okhttp3.Request.Builder()
-                            .url(requestUrl);
+                            .url(requestUrl)
+                            .header("Cache-Control", "no-cache")
+                            .header("Pragma", "no-cache");
                     // 手动直播源 UA：顶层正式拉取与探测保存同口径带上，
                     // 不带时按 UA 拦的源站探测能过、正式加载 403。
                     if (ua != null && !ua.trim().isEmpty()) {
@@ -683,6 +716,8 @@ public class ApiConfig {
                     okhttp3.Request request = new okhttp3.Request.Builder()
                             .url(url)
                             .header("User-Agent", userAgent)
+                            .header("Cache-Control", "no-cache")
+                            .header("Pragma", "no-cache")
                             .build();
                     okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
                     if (client == null) client = com.github.catvod.net.OkHttp.client();
@@ -762,14 +797,15 @@ public class ApiConfig {
         }
     }
 
-    private void loadJar(boolean useCache, String spider, LoadConfigCallback callback, int retryCount, final int gen) {
+    private void loadJar(boolean useCache, String spider, LoadConfigCallback callback, int retryCount, final int gen,
+                         boolean forceRefresh) {
         String[] urls = spider.split(";md5;");
         String jarUrl = urls[0];
         final boolean managedLocal = com.github.tvbox.osc.util.LocalConfigSources.isManaged(App.getInstance(), jarUrl);
         String md5 = urls.length > 1 ? urls[1].trim() : "";
         File cache = new File(App.getInstance().getFilesDir().getAbsolutePath() + "/csp/"+MD5.string2MD5(jarUrl)+".jar");
 
-        if (!managedLocal && (!md5.isEmpty() || useCache)) {
+        if (!forceRefresh && !managedLocal && (!md5.isEmpty() || useCache)) {
             if (cache.exists() && (useCache || MD5.getFileMd5(cache).equalsIgnoreCase(md5))) {
                 if (cache.exists()) {
                     loadJarAsync(cache, new JarLoadCallback() {
@@ -808,7 +844,7 @@ public class ApiConfig {
                     LOG.i("echo---delete bad jar cache failed:" + cache.getAbsolutePath());
                 }
                 LOG.i("echo---retry load jar reason:" + reason + " url:" + requestUrl + " retry:" + (retryCount + 1));
-                loadJar(false, spider, callback, retryCount+1, gen);
+                loadJar(false, spider, callback, retryCount+1, gen, forceRefresh);
                 return true;
             }
 

@@ -169,6 +169,9 @@ public class AbsJson implements Serializable {
                 for (int i = 0; i < playFlags.length && i < playUrls.length; i++) {
                     if (playFlags[i].trim().isEmpty() || playUrls[i].trim().isEmpty())
                         continue;
+                    // 工具伪线路源头摘掉，不进任何详情消费方（Koh 全局删）
+                    if (Movie.Video.UrlBean.UrlInfo.isToolFlag(playFlags[i]))
+                        continue;
                     Movie.Video.UrlBean.UrlInfo urlInfo = new Movie.Video.UrlBean.UrlInfo();
                     urlInfo.flag = playFlags[i].trim();
                     urlInfo.urls = playUrls[i];
@@ -245,6 +248,10 @@ public class AbsJson implements Serializable {
                     }
                     JsonObject source = sourceElement.getAsJsonObject();
                     String flag = firstString(source, "flag", "show", "name");
+                    if (Movie.Video.UrlBean.UrlInfo.isToolFlag(flag)) {
+                        sourceIndex++;
+                        continue;
+                    }
                     if (flag.isEmpty() && sourceIndex < video.urlBean.infoList.size()) {
                         flag = video.urlBean.infoList.get(sourceIndex).flag;
                     }

@@ -69,6 +69,23 @@ public class RoomDataManger {
             record = new VodRecord();
             record.apiUrl = apiUrl;
         }
+        // 空名/空封面不覆盖旧记录：历史页按 name 过滤，空名写进去
+        // 等于这条记录消失（闪退/详情没回来时最容易写出空名）。
+        if (record.dataJson != null && !record.dataJson.isEmpty()
+                && (vodInfo.name == null || vodInfo.name.trim().isEmpty()
+                || vodInfo.pic == null || vodInfo.pic.trim().isEmpty())) {
+            try {
+                VodInfo old = getVodInfoGson().fromJson(record.dataJson,
+                        new TypeToken<VodInfo>() {}.getType());
+                if (old != null) {
+                    if ((vodInfo.name == null || vodInfo.name.trim().isEmpty())
+                            && old.name != null) vodInfo.name = old.name;
+                    if ((vodInfo.pic == null || vodInfo.pic.trim().isEmpty())
+                            && old.pic != null) vodInfo.pic = old.pic;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (vodInfo.name == null || vodInfo.name.trim().isEmpty()) return;
         record.sourceKey = sourceKey;
         record.vodId = vodInfo.id;
         record.updateTime = System.currentTimeMillis();
