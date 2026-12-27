@@ -237,6 +237,31 @@ public class TmdbDetailActivity extends TvActivity {
         vote = seedRating;
         if (!seedGenre.isEmpty())
             for (String g : seedGenre.split("\\s*/\\s*")) if (!g.isEmpty()) genres.add(g);
+        // 首帧种子补齐：预取/首页刮削已查到的素材直接上首屏，
+        // 横图/logo/简介/评分不用等详情分批回来（进页即加载完的样子）。
+        HeroArt.init(this);
+        HeroArt art = HeroArt.cachedByKey(this, vodSourceKey, vodId);
+        if (art != null && art.tmdbId > 0) {
+            // 已刮到的 TMDB id 直接用：历史入口不再靠现搜匹配，
+            // 搜索一抖就整页加载失败（九重紫蓝屏即此链）。
+            if (tmdbId <= 0) {
+                tmdbId = art.tmdbId;
+                isMovie = art.isMovie;
+            }
+            if (backdrop.isEmpty()) backdrop = art.backdrop;
+            if (logo.isEmpty()) logo = art.logo;
+            if (overview.isEmpty()) overview = art.overview;
+            if (tagline.isEmpty()) tagline = art.tagline;
+            if (year.isEmpty()) year = art.year;
+            if (vote <= 0 && !art.rating.isEmpty()) {
+                try { vote = Double.parseDouble(art.rating); }
+                catch (Throwable ignored) {}
+            }
+            if (genres.isEmpty() && !art.genres.isEmpty())
+                for (String g : art.genres.split("\\s*/\\s*"))
+                    if (!g.isEmpty()) genres.add(g);
+            if (poster.isEmpty()) poster = art.poster;
+        }
         buildUi();
         rebuildRows();
         load();
@@ -245,6 +270,15 @@ public class TmdbDetailActivity extends TvActivity {
     private static String str(Intent in, String key) {
         String v = in.getStringExtra(key);
         return v == null ? "" : v;
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // 窗口获焦时框架可能先给 Logo/返回钮；用户没动过方向键就
+        // 立刻收回搜索播放。动过之后绝不抢（照 A 只入口落焦）。
+        if (hasFocus && style2 && initialFocusDone && !userNavigated
+                && overlay.getVisibility() != View.VISIBLE) ensurePlayFocus();
     }
 
     @Override
@@ -264,6 +298,11 @@ public class TmdbDetailActivity extends TvActivity {
         FrameLayout root = new FrameLayout(this);
         rootView = root;
         root.setBackgroundColor(pageColor);
+        // 样式二进页定焦照 A：只有「搜索播放」一个落焦权威。hero 绑好前
+        // 先封子孙焦点，窗口初始焦点不许抢先落 Logo/返回钮再跳播放；
+        // bindHero2 解封并同步落焦（首帧前完成，不闪）。
+        if (style2) root.setDescendantFocusability(
+                ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         backdropIv = new ImageView(this);
         backdropIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         root.addView(backdropIv, new FrameLayout.LayoutParams(
@@ -535,15 +574,32 @@ public class TmdbDetailActivity extends TvActivity {
             try {
                 if (tmdbId <= 0 && HeroArt.active()) matchTmdbByTitle();
                 if (tmdbId > 0 && HeroArt.active()) {
-                    JSONObject d = new JSONObject(tmdbGet("/"
-                            + (isMovie ? "movie" : "tv") + "/" + tmdbId
-                            + "?append_to_response=credits,aggregate_credits,videos,images,"
-                            + "external_ids,recommendations,similar,keywords,"
-                            + (isMovie ? "release_dates" : "content_ratings")
-                            + "&include_image_language=zh,zh-CN,zh-HK,zh-TW,en,ja,ko,null"));
+                    JSONObject d;
+                    try {
+                        d = new JSONObject(
+                                tmdbGet(HeroArt.detailPath(isMovie, tmdbId)));
+                    } catch (Throwable fetchErr) {
+                        // 详情拉不到多半是匹配记忆毒化（id/电影剧集类型对不上 404）：
+                        // 丢掉旧 id 按片名重匹配一次，换到新 id 再拉，别整页蓝屏。
+                        if (!hasVodRef() || seedTitle.isEmpty()) throw fetchErr;
+                        int oldId = tmdbId;
+                        boolean oldMovie = isMovie;
+                        tmdbId = 0;
+                        matchTmdbByTitle(true);
+                        if (tmdbId <= 0 || (tmdbId == oldId && isMovie == oldMovie)) {
+                            tmdbId = oldId;
+                            isMovie = oldMovie;
+                            throw fetchErr;
+                        }
+                        HeroArt.saveMatch(matchSaveKey(), tmdbId, isMovie,
+                                seedTitle, "");
+                        d = new JSONObject(
+                                tmdbGet(HeroArt.detailPath(isMovie, tmdbId)));
+                    }
+                    final JSONObject detailJson = d;
                     main.post(() -> {
                         if (gen != generation || isFinishing()) return;
-                        parseDetail(d);
+                        parseDetail(detailJson);
                         detailLoaded = true;
                         if (!isMovie) selectedSeason = pickFeaturedSeason();
                         notice = "";
@@ -562,6 +618,8 @@ public class TmdbDetailActivity extends TvActivity {
                     if (!HeroArt.active())
                         why = "未填 TMDB Token：去「设置 → TMDB 配置」填入后显示完整资料；"
                                 + "现在可直接搜索播放。";
+                    else if (hasVodRef())
+                        why = "未匹配到 TMDB 资料，可直接搜索播放。";
                     else
                         why = "豆瓣条目未匹配到 TMDB，以下为豆瓣资料；可直接搜索播放。";
                     main.post(() -> {
@@ -586,42 +644,60 @@ public class TmdbDetailActivity extends TvActivity {
     }
 
     private String tmdbGet(String path) throws Exception {
-        String sep = path.contains("?") ? "&" : "?";
-        return HeroArt.httpGet(HeroArt.apiBase() + path + sep + "language=zh-CN",
-                HeroArt.token());
+        // 走响应缓存（照 A TmdbResponseCache）：预取/上次进页拉过的
+        // 匹配、详情、季信息直接给缓存，进页不再现拉分批刷。
+        return HeroArt.tmdbGetCached(path);
     }
 
     /** 豆瓣条目先精确匹配 TMDB（照 RecommendData.enrichOne：同名+年份差≤1）。 */
-    private void matchTmdbByTitle() {
-        if (applySavedMatch()) return;
-        // 带站源进页不知电影/剧集：两种都搜，同名优先（照 A 匹配防串片）
+    private void matchTmdbByTitle() { matchTmdbByTitle(false); }
+
+    private void matchTmdbByTitle(boolean ignoreSaved) {
+        if (!ignoreSaved && applySavedMatch()) return;
+        // 带站源进页不知电影/剧集：两种都搜，同名优先（照 A 匹配防串片）。
+        // 两类并行拉、仍按 tv 优先选，结果与串行一致，首次进页少等一轮。
         boolean[] kinds = hasVodRef() ? new boolean[]{false, true}
                 : new boolean[]{isMovie};
-        for (boolean kind : kinds) {
-            try {
-                String path = (kind ? "/search/movie" : "/search/tv")
-                        + "?query=" + URLEncoder.encode(seedTitle, "UTF-8");
-                JSONArray rows = new JSONObject(tmdbGet(path)).optJSONArray("results");
-                if (rows == null) continue;
-                JSONObject best = null;
-                for (int i = 0; i < rows.length(); i++) {
-                    JSONObject o = rows.optJSONObject(i);
-                    if (o == null) continue;
-                    String name = o.optString("title", o.optString("name", ""));
-                    String d = o.optString("release_date", o.optString("first_air_date", ""));
-                    String y = d.length() >= 4 ? d.substring(0, 4) : "";
-                    if (name.equals(seedTitle) && (seedYear.isEmpty() || y.isEmpty()
-                            || Math.abs(parseInt(y) - parseInt(seedYear)) <= 1)) {
-                        best = o; break;
+        final JSONObject[] found = new JSONObject[kinds.length];
+        Thread[] threads = new Thread[kinds.length];
+        for (int k = 0; k < kinds.length; k++) {
+            final int idx = k;
+            final boolean kind = kinds[k];
+            threads[k] = new Thread(() -> {
+                try {
+                    String path = (kind ? "/search/movie" : "/search/tv")
+                            + "?query=" + URLEncoder.encode(seedTitle, "UTF-8");
+                    JSONArray rows = new JSONObject(tmdbGet(path)).optJSONArray("results");
+                    if (rows == null) return;
+                    JSONObject best = null;
+                    for (int i = 0; i < rows.length(); i++) {
+                        JSONObject o = rows.optJSONObject(i);
+                        if (o == null) continue;
+                        String name = o.optString("title", o.optString("name", ""));
+                        String d = o.optString("release_date",
+                                o.optString("first_air_date", ""));
+                        String y = d.length() >= 4 ? d.substring(0, 4) : "";
+                        if (name.equals(seedTitle) && (seedYear.isEmpty() || y.isEmpty()
+                                || Math.abs(parseInt(y) - parseInt(seedYear)) <= 1)) {
+                            best = o; break;
+                        }
+                        if (best == null && name.equals(seedTitle)) best = o;
                     }
-                    if (best == null && name.equals(seedTitle)) best = o;
-                }
-                if (best != null && best.optInt("id", 0) > 0) {
-                    tmdbId = best.optInt("id", 0);
-                    isMovie = kind;
-                    return;
-                }
-            } catch (Throwable ignored) {}
+                    found[idx] = best;
+                } catch (Throwable ignored) {}
+            });
+            threads[k].start();
+        }
+        for (Thread t : threads) {
+            try { t.join(15000); } catch (Throwable ignored) {}
+        }
+        for (int k = 0; k < kinds.length; k++) {
+            JSONObject best = found[k];
+            if (best != null && best.optInt("id", 0) > 0) {
+                tmdbId = best.optInt("id", 0);
+                isMovie = kinds[k];
+                return;
+            }
         }
     }
 
@@ -1374,10 +1450,14 @@ public class TmdbDetailActivity extends TvActivity {
     // ---------------------------------------------------------------- 行构建
     private String rowSig(Row r) {
         StringBuilder sb = new StringBuilder();
-        sb.append(r.type).append(':').append(r.count);
         if (r.type == ROW_HERO && style2) {
-            // 样式二 hero 常驻原地更新，签名定住：数据回来不重绑、不毁焦点
-            sb.append("|hero2");
+            // 样式二 hero 常驻原地更新，签名真定住（连 count 都不带）：
+            // logo/简介/剧照点数据回来 count 变也不 notifyItemChanged(0)
+            // 重绑毁焦点，rebuildRows 已 updateHero2(0) 原地刷。
+            return "hero2";
+        }
+        sb.append(r.type).append(':').append(r.count);
+        if (false) {
         } else if (r.type == ROW_HERO) {
             sb.append('|').append(displayTitle()).append('|').append(logo)
                     .append('|').append(overview).append('|').append(year)
@@ -1483,13 +1563,12 @@ public class TmdbDetailActivity extends TvActivity {
         }
         lastRowSigs = newSigs;
         if (style2 && hero2Root != null) updateHero2(0);
-        if (!userNavigated && initialFocusDone
-                && getCurrentFocus() != hero2PlayBtn) {
-            // 进页定焦搜索播放；已在播放钮上绝不重复抢焦跳一下
-            final int[] target = new int[]{0, heroPlayPosition(), KIND_HERO, HERO_PLAY};
-            list.post(() -> {
-                if (getCurrentFocus() != hero2PlayBtn) focusTag(target, false);
-            });
+        if (style2 && !userNavigated && initialFocusDone) {
+            // 进页定焦搜索播放：同步落焦，不 list.post 两级异步——旧版
+            // 每批数据（详情/评分/家长指导/季）都 post 一次 focusTag，
+            // 与 refreshHeroPreserveFocus 的旧 tag 恢复互相追赶，
+            // 焦点在 Logo↔播放间跳闪。已在播放钮上不动。
+            ensurePlayFocus();
         } else if (focusTag != null && initialFocusDone) {
             // 行增减（提示行消失等）后按分区类型找回原焦点，不按旧行号乱落
             int[] restore = focusTag;
@@ -1509,11 +1588,31 @@ public class TmdbDetailActivity extends TvActivity {
                 }
             }
             final int[] target = restore;
-            list.post(() -> focusTag(target, false));
+            list.post(() -> {
+                // 排队期间用户没动过方向键：旧 tag（可能是框架抢落的
+                // Logo）一律作废，只定搜索播放，不许恢复回去跳闪。
+                if (style2 && !userNavigated) { ensurePlayFocus(); return; }
+                focusTag(target, false);
+            });
         }
     }
 
+    /** 样式二唯一落焦权威：同步把焦点定在「搜索播放」，已在则不动。 */
+    private void ensurePlayFocus() {
+        if (hero2PlayBtn == null || getCurrentFocus() == hero2PlayBtn) return;
+        if (rootView != null) rootView.setDescendantFocusability(
+                ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        hero2PlayBtn.requestFocus();
+    }
+
     private void refreshHeroPreserveFocus() {
+        if (style2 && hero2Root != null) {
+            // 原地更新不重绑：焦点视图身份不变，无需旧 tag 异步恢复
+            // （评分/收藏/换图多批回来正是它与定焦追赶跳闪）。
+            updateHero2(0);
+            if (!userNavigated && initialFocusDone) ensurePlayFocus();
+            return;
+        }
         int[] tag = currentTag();
         adapter.notifyItemChanged(0);
         if (tag != null && tag[0] == 0) {
@@ -1822,6 +1921,10 @@ public class TmdbDetailActivity extends TvActivity {
                         ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, S2_HERO_H)));
             }
             updateHero2(rowIdx);
+            if (!initialFocusDone) {
+                initialFocusDone = true;
+                ensurePlayFocus();
+            } else if (!userNavigated) ensurePlayFocus();
             return;
         }
         int infoWidth = 512;
@@ -1993,7 +2096,14 @@ public class TmdbDetailActivity extends TvActivity {
         updateHero2(rowIdx);
         if (!initialFocusDone) {
             initialFocusDone = true;
-            hero2PlayBtn.post(hero2PlayBtn::requestFocus);
+            // 同步落焦（绑定期在首帧绘制前）：旧版 post 排队，窗口
+            // 初始焦点先落 Logo 露一帧再跳播放。同步失败才 post 重试，
+            // 且重试时用户已动方向键就放弃，不抢。
+            ensurePlayFocus();
+            if (getCurrentFocus() != hero2PlayBtn)
+                hero2PlayBtn.post(() -> {
+                    if (!userNavigated) ensurePlayFocus();
+                });
         }
     }
 
@@ -2002,6 +2112,14 @@ public class TmdbDetailActivity extends TvActivity {
         syncTopTitle();
         int focusPos = 0;
         boolean hasLogo = !logo.isEmpty();
+        // 当前焦点视图将被关 focusable/隐藏时，先把焦点交给搜索播放，
+        // 不许框架清焦后自行挑第一个可聚焦（Logo）造成跳闪。
+        View curFocus = getCurrentFocus();
+        if (curFocus != null && curFocus != hero2PlayBtn
+                && ((curFocus == hero2LogoIv && !hasLogo)
+                || (curFocus == hero2OverviewTv && overview.isEmpty())
+                || (curFocus == hero2Dots && heroSlides.size() <= 1)))
+            ensurePlayFocus();
         hero2LogoIv.setVisibility(hasLogo ? View.VISIBLE : View.GONE);
         hero2LogoIv.setFocusable(hasLogo);
         hero2TitleTv.setVisibility(hasLogo ? View.GONE : View.VISIBLE);

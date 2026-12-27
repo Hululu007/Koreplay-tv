@@ -19,6 +19,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.LoadControl;
 import androidx.recyclerview.widget.RecyclerView;
 import android.view.Gravity;
 import android.widget.Button;
@@ -53,18 +55,52 @@ final class Ui {
             {0xFF140D12, 0xFF21141D, 0xFFBCA6B4, 0xFFF06BA8},
     };
 
+    /** 原版 A ExoMediaPlayer.initPlayer 的缓冲配置，详情与直播共用。 */
+    static LoadControl playerLoadControl() {
+        return new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(30_000, 300_000, 1_500, 3_000)
+                .setTargetBufferBytes(384 * 1024 * 1024)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .setBackBuffer(0, false)
+                .build();
+    }
+
     /**
      * 详情入口路由（照 A）：TMDB 集成开且（内联播放开或样式二开）时先进
      * TMDB 详情页（样式二在此生效），带站源引用，播放钮直达普通详情播；
      * 否则普通详情。样式二开但没填 Token 也进（种子资料+明说），不假装没开。
      */
+    /** 站源匹配开关（照 A TmdbStore.isSourceMatchEnabled，默认启用）。 */
+    static boolean tmdbSourceMatchEnabled(String sourceKey) {
+        return tmdbSourceConfigEnabled("t4_tmdb_match_config", sourceKey);
+    }
+
+    /** 逐站源匹配失败提示开关（照 A isSourceMatchPromptEnabled，默认启用）。 */
+    static boolean tmdbSourceMatchPromptEnabled(String sourceKey) {
+        return tmdbSourceConfigEnabled("t4_tmdb_match_prompt_config", sourceKey);
+    }
+
+    private static boolean tmdbSourceConfigEnabled(String configKey, String sourceKey) {
+        if (sourceKey == null || sourceKey.isEmpty()) return true;
+        try {
+            String raw = Prefs.str(configKey, "");
+            if (raw.isEmpty()) return true;
+            JSONObject map = new JSONObject(raw);
+            return !map.has(sourceKey) || map.optBoolean(sourceKey, true);
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
     static Intent detailIntent(Activity act, String sourceKey, String vodId,
                                String name, String pic) {
         boolean integration = Prefs.bool("tmdbIntegrationEnabled", true);
         boolean style2 = integration && Prefs.bool("tmdbInlinePlaybackStyle2Enabled", false);
         boolean inline = integration && Prefs.bool("tmdbDisableDetailJump", false)
                 && !Prefs.str("tmdbAccessToken", "").isEmpty();
-        if ((style2 || inline) && name != null && !name.isEmpty()
+        // 站源匹配管理里关了的站源：点击跳过 TMDB 匹配直进普通详情（照 A TmdbNavigator）
+        if ((style2 || inline) && tmdbSourceMatchEnabled(sourceKey)
+                && name != null && !name.isEmpty()
                 && vodId != null && !vodId.isEmpty()) {
             Intent it = new Intent(act, TmdbDetailActivity.class);
             it.putExtra("title", name);

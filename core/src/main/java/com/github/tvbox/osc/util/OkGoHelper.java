@@ -74,9 +74,41 @@ public class OkGoHelper {
         return proxyAuthenticator;
     }
 
+    // 代理规则分两份存：点播配置一份、直播配置一份，生效表 = 点播在前
+    // + 直播在后合并（选择器先命中者胜，点播已有规则不被直播覆盖）。
+    // 旧版只有一份整表替换：直播 JSON 自带的 proxy 从没被加载（真机
+    // 0 条），若直接在直播解析里调 setProxyList 又会把点播规则整表冲掉。
+    private static List<ProxyRule> vodProxyRules = null;
+    private static List<ProxyRule> liveProxyRules = null;
+
+    /** 点播配置的 proxy（parseJson 调用，语义不变：整份替换点播那份）。 */
     public static synchronized void setProxyList(List<ProxyRule> proxyRules) {
+        vodProxyRules = proxyRules;
+        applyProxyRules();
+    }
+
+    /** 直播配置的 proxy（parseLiveJson 调用，只替换直播那份，不动点播）。 */
+    public static synchronized void setLiveProxyList(List<ProxyRule> proxyRules) {
+        liveProxyRules = proxyRules;
+        applyProxyRules();
+    }
+
+    private static void applyProxyRules() {
         proxySelector().clear();
-        if (proxyRules != null && !proxyRules.isEmpty()) proxySelector().addAll(proxyRules);
+        List<ProxyRule> merged = new ArrayList<>();
+        java.util.Set<String> seen = new HashSet<>();
+        // 同一配置既当点播又当直播时两份规则相同，去重免得生效表翻倍；
+        // 点播那份先入表，去重时保留点播的。
+        for (List<ProxyRule> part : new List[]{vodProxyRules, liveProxyRules}) {
+            if (part == null) continue;
+            for (ProxyRule rule : part) {
+                if (rule == null) continue;
+                String sig = rule.getName() + "|" + rule.getHosts()
+                        + "|" + rule.getUrls();
+                if (seen.add(sig)) merged.add(rule);
+            }
+        }
+        if (!merged.isEmpty()) proxySelector().addAll(merged);
         com.github.catvod.net.OkHttp.reset();
     }
 
@@ -383,37 +415,159 @@ public class OkGoHelper {
                 "1.12.12.12", "120.53.53.53"));
         clients.add(dohClient(base, "https://dns.alidns.com/dns-query",
                 "223.5.5.5", "223.6.6.6"));
+        // 路由竞速（对冲）：旧版五路串行，电视上默认路由（接口代理/
+        // 自定义 DNS）是死路时先烧满 8 秒才轮到能通的系统 DNS/DoH，
+        // 首次进直播慢主要慢在这里。现首路立即发，后续路每 1.2 秒
+        // 还没结果才补发一路，先成功者胜并取消其余在途请求；
+        // 首路正常快回时不产生额外请求。
+        java.util.concurrent.atomic.AtomicReference<String> finalRef =
+                new java.util.concurrent.atomic.AtomicReference<>(url);
+        // 先回来的不像订阅的正文（200 的 HTML 错误页等）先记下不胜出，
+        // 继续等其他路；全部路都耗尽还没像订阅的，才把这份交回调用方
+        // （探测靠它报「返回的是网页」，配置/订阅解析靠它走失败回缓存）。
+        java.util.concurrent.atomic.AtomicReference<String> invalidRef =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        java.util.Set<okhttp3.Call> active =
+                java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
         java.io.IOException last = null;
-        String[] finalUrl = new String[]{url};
-        for (OkHttpClient client : clients) {
-            long remain = deadline - System.currentTimeMillis();
-            if (remain <= 800) break;
-            // 已知落点是 raw 且本路又是直连类路由时，给镜像留出时间
-            long cap = Math.min(8_000, remain);
-            if (isRawGithub(finalUrl[0]) && remain > 10_000) cap = Math.min(cap, remain - 8_000);
-            try {
-                return fetchTextOnce(client, url, ua, System.currentTimeMillis() + cap, finalUrl);
-            } catch (java.io.IOException e) {
-                last = e; // HTTP 错误码也只废这一路，继续下一路/镜像
-            }
+        try {
+            return raceRoutes(clients, url, ua, deadline, finalRef, active, invalidRef);
+        } catch (java.io.IOException e) {
+            last = e;
         }
-        String mirrorTarget = isRawGithub(finalUrl[0]) ? finalUrl[0]
+        String mirrorTarget = isRawGithub(finalRef.get()) ? finalRef.get()
                 : isRawGithub(url) ? url : null;
-        if (mirrorTarget != null) {
+        if (mirrorTarget != null && deadline - System.currentTimeMillis() > 800) {
+            java.util.List<OkHttpClient> mirrorClients = new ArrayList<>();
+            java.util.List<String> mirrorUrls = new ArrayList<>();
             for (String mirror : new String[]{
                     "https://gh-proxy.com/", "https://mirror.ghproxy.com/"}) {
-                long remain = deadline - System.currentTimeMillis();
-                if (remain <= 800) break;
+                mirrorClients.add(clients.get(2));
+                mirrorUrls.add(mirror + mirrorTarget);
+            }
+            try {
+                return raceRoutes(mirrorClients, mirrorUrls, ua, deadline,
+                        finalRef, active, invalidRef);
+            } catch (java.io.IOException e) {
+                last = e;
+            }
+        }
+        if (invalidRef.get() != null) return invalidRef.get();
+        throw last != null ? last : new java.io.IOException("直播订阅拉取失败");
+    }
+
+    /**
+     * 正文像不像直播订阅/直播配置：m3u（#EXTM3U/#EXTINF）、txt
+     * （#genre# 分组行或「名,协议://」频道行）、JSON（带 lives 的
+     * 配置对象或带 channels/urls 的分组数组）。200 的 HTML/XML
+     * 错误页、JSON 错误对象不算——竞速里这种正文不许先到先胜，
+     * 否则错误页跑得快就把真订阅顶掉。加密配置正文（2423…/base64）
+     * 这里认不出也按不像处理：竞速耗尽后仍会交回调用方，不丢。
+     */
+    public static boolean isLiveSubscriptionBody(String body) {
+        if (body == null) return false;
+        String t = body.trim();
+        while (t.startsWith("\ufeff")) t = t.substring(1).trim();
+        if (t.isEmpty()) return false;
+        // 网页/XML 错误页：哪怕里面带 ,http 链接也不算订阅
+        if (t.startsWith("<")) return false;
+        if (t.contains("#EXTM3U") || t.contains("#EXTINF")
+                || t.contains("#genre#")) return true;
+        if (t.startsWith("{")) return t.contains("\"lives\"");
+        if (t.startsWith("[")) {
+            return t.contains("\"channels\"") || t.contains("\"urls\"")
+                    || t.contains("\"group\"");
+        }
+        return t.contains(",http://") || t.contains(",https://")
+                || t.contains(",rtsp://") || t.contains(",rtmp://")
+                || t.contains(",rtp://") || t.contains(",udp://");
+    }
+
+    private static String raceRoutes(java.util.List<OkHttpClient> clients, String url,
+                                     String ua, long deadline,
+                                     java.util.concurrent.atomic.AtomicReference<String> finalRef,
+                                     java.util.Set<okhttp3.Call> active,
+                                     java.util.concurrent.atomic.AtomicReference<String> invalidRef)
+            throws java.io.IOException {
+        java.util.List<String> urls = new ArrayList<>();
+        for (int i = 0; i < clients.size(); i++) urls.add(url);
+        return raceRoutes(clients, urls, ua, deadline, finalRef, active, invalidRef);
+    }
+
+    private static String raceRoutes(java.util.List<OkHttpClient> clients,
+                                     java.util.List<String> urls, String ua, long deadline,
+                                     java.util.concurrent.atomic.AtomicReference<String> finalRef,
+                                     java.util.Set<okhttp3.Call> active,
+                                     java.util.concurrent.atomic.AtomicReference<String> invalidRef)
+            throws java.io.IOException {
+        java.util.concurrent.ExecutorService exec =
+                java.util.concurrent.Executors.newCachedThreadPool(r -> {
+                    Thread t = new Thread(r, "live-fetch-race");
+                    t.setDaemon(true);
+                    return t;
+                });
+        java.util.concurrent.ExecutorCompletionService<String> done =
+                new java.util.concurrent.ExecutorCompletionService<>(exec);
+        java.util.List<java.util.concurrent.Future<String>> futures = new ArrayList<>();
+        java.io.IOException last = null;
+        int submitted = 0;
+        int finished = 0;
+        try {
+            while (finished < clients.size()) {
+                long now = System.currentTimeMillis();
+                if (now >= deadline) break;
+                // 首路立即发；之后每 1.2 秒无结果补发一路
+                if (submitted < clients.size()) {
+                    final int idx = submitted++;
+                    final long cap = Math.min(8_000,
+                            Math.max(800, deadline - System.currentTimeMillis()));
+                    futures.add(done.submit(() -> fetchTextOnce(clients.get(idx),
+                            urls.get(idx), ua,
+                            System.currentTimeMillis() + cap, finalRef, active)));
+                }
+                long waitMs = submitted < clients.size() ? 1_200 : Math.max(1,
+                        deadline - System.currentTimeMillis());
+                java.util.concurrent.Future<String> f =
+                        done.poll(waitMs, TimeUnit.MILLISECONDS);
+                if (f == null) continue;
+                finished++;
                 try {
-                    return fetchTextOnce(clients.get(2), mirror + mirrorTarget, ua,
-                            System.currentTimeMillis() + Math.min(8_000, remain), finalUrl);
-                } catch (java.io.IOException e) {
-                    last = e;
+                    String body = f.get();
+                    // 胜出先验正文：不像订阅（200 的 HTML 错误页等）
+                    // 不取消其他路，记下这份继续等真订阅；下一轮循环
+                    // 立刻补发下一路，不白等 1.2 秒对冲间隔。
+                    if (!isLiveSubscriptionBody(body)) {
+                        if (invalidRef != null && invalidRef.get() == null) {
+                            invalidRef.set(body);
+                        }
+                        if (last == null) {
+                            last = new java.io.IOException("返回的不是直播订阅正文");
+                        }
+                        continue;
+                    }
+                    for (java.util.concurrent.Future<String> other : futures) {
+                        other.cancel(true);
+                    }
+                    for (okhttp3.Call call : active) {
+                        try { call.cancel(); } catch (Throwable ignored) {}
+                    }
+                    return body;
+                } catch (java.util.concurrent.ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    last = cause instanceof java.io.IOException
+                            ? (java.io.IOException) cause
+                            : new java.io.IOException(String.valueOf(cause));
                 }
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            last = new java.io.IOException("拉取被中断");
+        } finally {
+            exec.shutdownNow();
         }
         throw last != null ? last : new java.io.IOException("直播订阅拉取失败");
     }
+
 
     private static boolean isRawGithub(String url) {
         return url != null && url.contains("raw.githubusercontent.com");
@@ -449,19 +603,23 @@ public class OkGoHelper {
      * 手动解压，OkHttp 只自动解 Content-Encoding。
      */
     private static String fetchTextOnce(OkHttpClient client, String url, String ua,
-                                        long deadlineMs, String[] finalUrl)
+                                        long deadlineMs,
+                                        java.util.concurrent.atomic.AtomicReference<String> finalUrl,
+                                        java.util.Set<okhttp3.Call> active)
             throws java.io.IOException {
         String current = url;
         for (int hop = 0; hop <= 8; hop++) {
             long remain = deadlineMs - System.currentTimeMillis();
             if (remain <= 300) throw new java.io.IOException("拉取超时");
-            finalUrl[0] = current;
+            finalUrl.set(current);
             OkHttpClient hopClient = client.newBuilder()
                     .followRedirects(false).followSslRedirects(false)
                     .callTimeout(remain, TimeUnit.MILLISECONDS).build();
             okhttp3.Request.Builder req = new okhttp3.Request.Builder().url(current);
             if (ua != null && !ua.isEmpty()) req.header("User-Agent", ua);
-            try (okhttp3.Response resp = hopClient.newCall(req.build()).execute()) {
+            okhttp3.Call call = hopClient.newCall(req.build());
+            if (active != null) active.add(call);
+            try (okhttp3.Response resp = call.execute()) {
                 int code = resp.code();
                 if (code == 301 || code == 302 || code == 303
                         || code == 307 || code == 308) {
@@ -472,7 +630,7 @@ public class OkGoHelper {
                     HttpUrl next = resp.request().url().resolve(loc.trim());
                     if (next == null) throw new java.io.IOException("HTTP " + code);
                     current = next.toString();
-                    finalUrl[0] = current;
+                    finalUrl.set(current);
                     continue;
                 }
                 if (!resp.isSuccessful()) {
@@ -497,6 +655,8 @@ public class OkGoHelper {
                     throw new java.io.IOException("empty body");
                 }
                 return text;
+            } finally {
+                if (active != null) active.remove(call);
             }
         }
         throw new java.io.IOException("重定向次数过多");

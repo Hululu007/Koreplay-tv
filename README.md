@@ -12,6 +12,14 @@ View/RecyclerView 重写，不用 Compose、不用毛玻璃/阴影、不开 R8�
 - 未接通：猫源 Node、网页嗅探解析（type0）、下载、IJK 内核、
   Trakt 双向同步。设置中未生效项已标注。
 
+## 下载
+
+最新版 APK（v1.6.2）：
+
+https://github.com/wentuo121/Koreplay/releases/latest/download/FeiPlay-TV-v1.6.2.apk
+
+全部版本见 [Releases](https://github.com/wentuo121/Koreplay/releases)。
+
 ## 构建
 
 需要 JDK 21、Android SDK 与 Python 3.10。签名钥匙与密码不入库，

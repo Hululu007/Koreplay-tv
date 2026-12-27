@@ -1682,6 +1682,10 @@ public class MainActivity extends TvActivity {
             configLoading = false;
             setStatus("还没填接口。按遥控器右键到「设置」，填接口地址后回来。");
             sourceBtn.setText("未加载");
+            // 只填了直播源、没填点播接口也要预加载直播：旧版预加载只挂
+            // 点播接口就绪后（onConfigReady），这种填法永不预热，
+            // 首次进直播现拉配置+订阅。preload 自带去重/失败重试。
+            main.postDelayed(LiveLoader::preload, 800);
             return;
         }
         configLoading = true;
@@ -1794,6 +1798,8 @@ public class MainActivity extends TvActivity {
                 }
             }
         } catch (Throwable ignored) {}
+        // 首页就绪后空闲预加载直播，首次进直播不用现拉配置+订阅
+        main.postDelayed(LiveLoader::preload, 2500);
     }
 
     // ViewModel 与观察者只建一次：旧版每次切换新建 VM 加 observeForever，
@@ -3095,7 +3101,10 @@ public class MainActivity extends TvActivity {
                     if (filterVisible()) focusFirstFilter();
                     else if (bannerVisible()) focusBanner();
                     else if (posterAdapter.getItemCount() > 0) {
-                        focusPoster(Math.min(Math.max(pos, 0), posterAdapter.getItemCount() - 1));
+                        // 分类序号不能直接当海报位置：抖音是第 7 个分类（序号 6），
+                        // 6 列海报墙里位置 6 已是第二行，按↓会跳过第一行。
+                        // 按胶囊实际横坐标落第一行同列（抖音胶囊在舞蹈列上方）。
+                        focusPoster(firstRowColumnFor(v != null ? v : cur, pos));
                     }
                     return true;
                 }
@@ -3179,6 +3188,38 @@ public class MainActivity extends TvActivity {
             v = p instanceof View ? (View) p : null;
         }
         return v;
+    }
+
+    /**
+     * 分类胶囊按↓落海报第一行同列：以胶囊中心横坐标对第一行各卡中心取最近列。
+     * 第一行未挂载（海报墙已滚下去）时按网格宽度等分估列；坐标拿不到才退回序号取模。
+     * 返回值恒在第一行内（0..min(columns,count)-1），绝不落到第二行。
+     */
+    private int firstRowColumnFor(View from, int fallbackPos) {
+        int count = posterAdapter.getItemCount();
+        int firstRow = Math.min(Math.max(columns, 1), count);
+        if (firstRow <= 0) return 0;
+        if (from == null || from.getWidth() <= 0 || posterGrid.getWidth() <= 0) {
+            return Math.min(Math.max(fallbackPos, 0) % Math.max(columns, 1), firstRow - 1);
+        }
+        int[] fromLoc = new int[2];
+        from.getLocationOnScreen(fromLoc);
+        int centerX = fromLoc[0] + from.getWidth() / 2;
+        int best = -1;
+        int bestDist = Integer.MAX_VALUE;
+        for (int i = 0; i < firstRow; i++) {
+            RecyclerView.ViewHolder vh = posterGrid.findViewHolderForAdapterPosition(i);
+            if (vh == null || vh.itemView.getWidth() <= 0) continue;
+            int[] loc = new int[2];
+            vh.itemView.getLocationOnScreen(loc);
+            int dist = Math.abs(loc[0] + vh.itemView.getWidth() / 2 - centerX);
+            if (dist < bestDist) { bestDist = dist; best = i; }
+        }
+        if (best >= 0) return best;
+        int[] gridLoc = new int[2];
+        posterGrid.getLocationOnScreen(gridLoc);
+        int col = (centerX - gridLoc[0]) * Math.max(columns, 1) / posterGrid.getWidth();
+        return Math.min(Math.max(col, 0), firstRow - 1);
     }
 
     /** 海报第一行上键：回分类行同列那颗，没有分类回站源。 */

@@ -400,6 +400,16 @@ public class ApiConfig {
     }
 
     public void loadLiveConfig(boolean useCache, LoadConfigCallback callback) {
+        loadLiveConfig(useCache, null, callback);
+    }
+
+    /**
+     * ua：手动直播源条目填的 UA。顶层地址本身就是手动源时正式加载
+     * 必须带上（探测保存带 UA 能过、正式加载不带被源站 403 即此）；
+     * 首拉与绕行拉取都带。useCache=false（刷新接口）真联网拉，
+     * 拉取/解析失败回旧缓存，不把已有频道刷没。
+     */
+    public void loadLiveConfig(boolean useCache, String ua, LoadConfigCallback callback) {
         String apiUrl = Hawk.get(HawkConfig.LIVE_API_URL, "");
         if (apiUrl.isEmpty()) {
             apiUrl = Hawk.get(HawkConfig.API_URL, "");
@@ -427,22 +437,27 @@ public class ApiConfig {
             }
         }
         cancelCall(liveConfigCall);
-        fetchConfigAsync(liveApiUrl, liveApiConfigUrl, liveConfigKey, liveConfigCall, new ConfigFetchCallback() {
+        fetchConfigAsync(liveApiUrl, liveApiConfigUrl, liveConfigKey, liveConfigCall, 8_000, ua, new ConfigFetchCallback() {
             @Override
             public void success(String json) {
                 try {
                     parseLiveConfigContent(liveApiUrl, json);
-                    if (!hasLiveConfigResult()) {
-                        callback.error("直播配置解析失败");
+                    if (hasLiveConfigResult()) {
+                        loadedLiveConfigUrl = liveApiUrl;
+                        FileUtils.saveCache(live_cache, json);
+                        callback.success();
                         return;
                     }
-                    loadedLiveConfigUrl = liveApiUrl;
-                    FileUtils.saveCache(live_cache, json);
-                    callback.success();
                 } catch (Throwable th) {
                     th.printStackTrace();
-                    callback.error("直播配置解析失败");
                 }
+                // 联网拉到了但解析不出频道（错误页/坏配置）：回旧缓存，
+                // 刷新失败不许把已有频道刷没，缓存文件也不覆盖。
+                if (fallbackLiveCache(liveApiUrl, live_cache, managedLocal)) {
+                    callback.success();
+                    return;
+                }
+                callback.error("直播配置解析失败");
             }
 
             @Override
@@ -451,7 +466,7 @@ public class ApiConfig {
                 // bit.ly 短链跳 raw.githubusercontent 这类地址会被路由到死路
                 // （SocketException），原版没加载同一接口时不走这条路。
                 // 探测保存时已绕开重试能存，加载这里必须同一招，否则存了也加载失败。
-                String body = fetchLiveBypass(liveApiConfigUrl);
+                String body = fetchLiveBypass(liveApiConfigUrl, ua);
                 if (body != null) {
                     try {
                         parseLiveConfigContent(liveApiUrl, body);
@@ -465,28 +480,36 @@ public class ApiConfig {
                         th.printStackTrace();
                     }
                 }
-                if (!managedLocal && live_cache.exists()) {
-                    try {
-                        parseLiveConfigContent(liveApiUrl, live_cache);
-                        if (hasLiveConfigResult()) {
-                            loadedLiveConfigUrl = liveApiUrl;
-                            callback.success();
-                            return;
-                        }
-                    } catch (Throwable th) {
-                        th.printStackTrace();
-                    }
+                if (fallbackLiveCache(liveApiUrl, live_cache, managedLocal)) {
+                    callback.success();
+                    return;
                 }
                 callback.error("直播配置拉取失败\n" + error);
             }
         });
     }
 
+    /** 联网失败/解析失败回旧直播配置缓存：解析出分组才算回退成功。 */
+    private boolean fallbackLiveCache(String liveApiUrl, File liveCache,
+                                      boolean managedLocal) {
+        if (managedLocal || !liveCache.exists()) return false;
+        try {
+            parseLiveConfigContent(liveApiUrl, liveCache);
+            if (hasLiveConfigResult()) {
+                loadedLiveConfigUrl = liveApiUrl;
+                return true;
+            }
+        } catch (Throwable th) {
+            th.printStackTrace();
+        }
+        return false;
+    }
+
     /** 直播订阅多路拉取（默认/系统 DNS/DoH/镜像），见 OkGoHelper.fetchLiveText。 */
-    private String fetchLiveBypass(String url) {
+    private String fetchLiveBypass(String url, String ua) {
         if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return null;
         try {
-            return OkGoHelper.fetchLiveText(url, null);
+            return OkGoHelper.fetchLiveText(url, ua);
         } catch (Throwable th) {
             return null;
         }
@@ -543,6 +566,20 @@ public class ApiConfig {
     private void fetchConfigAsync(final String apiUrl, final String requestUrl, final String configKey,
                                   final AtomicReference<okhttp3.Call> callRef,
                                   final ConfigFetchCallback callback) {
+        fetchConfigAsync(apiUrl, requestUrl, configKey, callRef, 0, callback);
+    }
+
+    private void fetchConfigAsync(final String apiUrl, final String requestUrl, final String configKey,
+                                  final AtomicReference<okhttp3.Call> callRef,
+                                  final long callTimeoutMs,
+                                  final ConfigFetchCallback callback) {
+        fetchConfigAsync(apiUrl, requestUrl, configKey, callRef, callTimeoutMs, null, callback);
+    }
+
+    private void fetchConfigAsync(final String apiUrl, final String requestUrl, final String configKey,
+                                  final AtomicReference<okhttp3.Call> callRef,
+                                  final long callTimeoutMs, final String ua,
+                                  final ConfigFetchCallback callback) {
         configLoadExecutor.execute(new Runnable() {
             @Override
             public void run() {
@@ -551,11 +588,23 @@ public class ApiConfig {
                 okhttp3.Response response = null;
                 okhttp3.Call call = null;
                 try {
-                    okhttp3.Request request = new okhttp3.Request.Builder()
-                            .url(requestUrl)
-                            .build();
+                    okhttp3.Request.Builder requestBuilder = new okhttp3.Request.Builder()
+                            .url(requestUrl);
+                    // 手动直播源 UA：顶层正式拉取与探测保存同口径带上，
+                    // 不带时按 UA 拦的源站探测能过、正式加载 403。
+                    if (ua != null && !ua.trim().isEmpty()) {
+                        requestBuilder.header("User-Agent", ua.trim());
+                    }
+                    okhttp3.Request request = requestBuilder.build();
                     okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
                     if (client == null) client = com.github.catvod.net.OkHttp.client();
+                    // 直播配置首拉封顶 8 秒：默认客户端 20 秒超时且无总上限，
+                    // 死路由时首次进直播先干等几十秒才轮到绕行拉取。
+                    if (callTimeoutMs > 0) {
+                        client = client.newBuilder()
+                                .callTimeout(callTimeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                                .build();
+                    }
                     call = client.newCall(request);
                     okhttp3.Call old = callRef.getAndSet(call);
                     if (old != null && old != call) {
@@ -1253,6 +1302,9 @@ public class ApiConfig {
     private void parseLiveText(String apiUrl, String content) {
         liveChannelGroupList.clear();
         liveSiteMap.clear();
+        // txt/m3u 直播源没有 proxy 字段：清掉上一份直播 JSON 的规则，
+        // 不残留路由；点播那份不动。
+        OkGoHelper.setLiveProxyList(null);
         liveSpider = "";
         currentLiveSpider = "";
         currentLivePyKey = "";
@@ -1344,6 +1396,8 @@ public class ApiConfig {
                 }
             }
         }
+        // 直播 JSON 自带 proxy 规则也要生效（只换直播那份，不冲点播）
+        loadLiveProxyRules(infoJson);
         LOG.i("echo-api-live-config-----------load");
     }
 
@@ -2377,6 +2431,25 @@ public class ApiConfig {
         } catch (Throwable th) {
             th.printStackTrace();
             OkGoHelper.setProxyList(null);
+        }
+    }
+
+    /**
+     * 直播 JSON 自带的 proxy：旧版只在点播 parseJson 加载，直播配置
+     * 里的规则永远不生效（真机代理规则 0 条）。这里只替换直播那份，
+     * 与点播规则合并生效（点播在前不被覆盖，见 OkGoHelper 双表）；
+     * 直播配置没带 proxy 就只清直播那份，点播规则保留。
+     */
+    private void loadLiveProxyRules(JsonObject infoJson) {
+        if (infoJson == null || !infoJson.has("proxy")) {
+            OkGoHelper.setLiveProxyList(null);
+            return;
+        }
+        try {
+            OkGoHelper.setLiveProxyList(ProxyRule.arrayFrom(infoJson.get("proxy")));
+        } catch (Throwable th) {
+            th.printStackTrace();
+            OkGoHelper.setLiveProxyList(null);
         }
     }
 

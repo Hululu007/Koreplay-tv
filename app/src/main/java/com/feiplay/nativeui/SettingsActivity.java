@@ -2564,15 +2564,20 @@ public class SettingsActivity extends TvActivity {
         rows.add(new Row("＋ 添加直播源", "", () -> showLiveEdit(-1, null)).kind(ROW_ADD));
         rows.add(new Row("＋ 添加本地直播文件", "", () -> pickFiles(REQ_PICK_LIVE, false)).kind(ROW_ADD));
         // 用户自填 EPG 存独立键：Hawk EPG_URL 每次加载直播配置都会被
-        // 接口 lives 的 epg 覆盖/清空，自填 aptv 地址存那里必丢（节目单空即此）
-        String epg0 = Prefs.str("native_user_epg_url", "");
-        final String epg = epg0.isEmpty() ? Prefs.str(HawkConfig.EPG_URL, "") : epg0;
-        rows.add(new Row("节目单地址（EPG）", epg.isEmpty() ? "自动 ›" : epg + " ›", () ->
+        // 接口 lives 的 epg 覆盖/清空，自填 aptv 地址存那里必丢（节目单空即此）。
+        // 审计批 4：表单只回填自填值；没自填时订阅 x-tvg-url 只在行上
+        // 提示「自动（订阅）」，不回填进表单，保存也不会把订阅地址
+        // 固化成自填、更不回写订阅键（旧版一保存就钉死遮蔽订阅）。
+        final String epg = Prefs.str("native_user_epg_url", "");
+        String subEpg = Prefs.str(HawkConfig.EPG_URL, "");
+        String epgRowValue = !epg.isEmpty() ? epg + " ›"
+                : subEpg.isEmpty() ? "自动 ›" : "自动（订阅）›";
+        rows.add(new Row("节目单地址（EPG）", epgRowValue, () ->
                 showForm(new String[]{"EPG 地址（留空自动，支持 {name}/{date} 模板或 XMLTV）"},
                         new String[]{epg}, new String[]{"保存", "取消"}, r -> {
                             if ("0".equals(r[0])) {
-                                Hawk.put("native_user_epg_url", r[1]);
-                                Hawk.put(HawkConfig.EPG_URL, r[1]);
+                                Hawk.put("native_user_epg_url",
+                                        r[1] == null ? "" : r[1].trim());
                                 setStatus("节目单地址已保存，返回直播页生效。");
                             }
                             backToRightList();
@@ -6730,9 +6735,9 @@ public class SettingsActivity extends TvActivity {
                     tmdbSourceBatch(list, false, true, "已全部启用 TMDB 匹配")));
             addRow(new Row("全部启用匹配 · 禁用全部", "", () ->
                     tmdbSourceBatch(list, false, false, "已全部禁用 TMDB 匹配")));
-            addRow(new Row("匹配失败提示 · 启用全部（原生版暂未生效）", "", () ->
+            addRow(new Row("匹配失败提示 · 启用全部", "", () ->
                     tmdbSourceBatch(list, true, true, "已全部启用匹配失败提示")));
-            addRow(new Row("匹配失败提示 · 禁用全部（原生版暂未生效）", "", () ->
+            addRow(new Row("匹配失败提示 · 禁用全部", "", () ->
                     tmdbSourceBatch(list, true, false, "已全部禁用匹配失败提示")));
             addRow(new Row("重置所有配置", "", () -> {
                 int keep = rightRows.indexOf(getCurrentFocus());
@@ -6766,8 +6771,8 @@ public class SettingsActivity extends TvActivity {
                         });
                 if (on) {
                     boolean prompt = promptMap.optBoolean(source.getKey(), true);
-                    tmdbSwitch("匹配失败提示（原生版暂未生效）",
-                            "仅保存设置，与现版同步；原生版匹配失败不弹窗",
+                    tmdbSwitch("匹配失败提示",
+                            "该站源 TMDB 匹配失败时弹窗提示",
                             prompt, true, 16, () -> {
                                 int keep = rightRows.indexOf(getCurrentFocus());
                                 tmdbSourcePut("t4_tmdb_match_prompt_config",
@@ -7021,7 +7026,7 @@ public class SettingsActivity extends TvActivity {
     private static final java.util.Set<String> UNWIRED_PLAY_KEYS =
             new java.util.HashSet<>(java.util.Arrays.asList(
                     "mobile_pip_actions", "mobile_audio_focus", "mobile_noisy_pause",
-                    "mobile_auto_play", "mobile_player_bg", "mobile_remember_speed",
+                    "mobile_auto_play", "mobile_remember_speed",
                     "mobile_auto_fullscreen", "mobile_cellular_hint",
                     "mobile_danmaku_toast", "mobile_gesture_seek",
                     "mobile_gesture_level"));
@@ -7574,7 +7579,7 @@ public class SettingsActivity extends TvActivity {
     private static final java.util.Set<String> UNWIRED_PLAY_TITLES =
             new java.util.HashSet<>(java.util.Arrays.asList(
                     "小窗控制按钮", "与其他应用互斥", "耳机断开时暂停", "自动播放",
-                    "显示播放背景", "记忆播放倍速", "起播自动全屏", "默认全屏方向",
+                    "记忆播放倍速", "起播自动全屏", "默认全屏方向",
                     "移动网络提醒", "弹幕提示", "双击画面", "左右滑动调节进度",
                     "上下滑动调节亮度和音量", "集号匹配规则"));
 

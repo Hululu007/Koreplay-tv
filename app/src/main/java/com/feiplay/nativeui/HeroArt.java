@@ -27,8 +27,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 
 /**
  * 首页大横幅 TMDB 刮削素材，照原版 A RfwTmdbArtStore：
@@ -62,7 +64,7 @@ final class HeroArt {
     private static boolean saveRunning = false, saveDirty = false;
     private static Context appCtx;
 
-    private HeroArt() {}
+    HeroArt() {}
 
     static String token() {
         String t = Prefs.str("tmdbAccessToken", "").trim();
@@ -83,6 +85,52 @@ final class HeroArt {
     static HeroArt cached(Context c, String sourceKey, Movie.Video v) {
         ensureLoaded(c);
         synchronized (CACHE) { return CACHE.get(keyOf(sourceKey, v)); }
+    }
+
+    /** 只给缓存目录定位用（详情页/预取进门先调，响应缓存才能落盘）。 */
+    static void init(Context c) {
+        if (c != null && appCtx == null) appCtx = c.getApplicationContext();
+    }
+
+    /** 按站源条目键取已刮素材（详情页首帧种子：横图/logo/简介不用等详情回来）。 */
+    static HeroArt cachedByKey(Context c, String sourceKey, String vodId) {
+        if (sourceKey == null || vodId == null || vodId.isEmpty()) return null;
+        ensureLoaded(c);
+        synchronized (CACHE) { return CACHE.get(sourceKey + ":" + vodId); }
+    }
+
+    /** 预取查到的素材写回同一缓存，详情页首帧直接用。 */
+    static void putArt(Context c, String sourceKey, String vodId, HeroArt art) {
+        if (art == null || sourceKey == null || vodId == null || vodId.isEmpty()) return;
+        ensureLoaded(c);
+        String key = sourceKey + ":" + vodId;
+        synchronized (CACHE) {
+            CACHE.put(key, art);
+            STAMPS.put(key, new long[]{System.currentTimeMillis()});
+            while (CACHE.size() > MAX_ENTRIES) {
+                String first = CACHE.keySet().iterator().next();
+                CACHE.remove(first);
+                STAMPS.remove(first);
+            }
+        }
+        save();
+    }
+
+    /** 匹配记忆统一写入口（与刮削同一把锁，整表读-改-写不互相覆盖）。 */
+    static void saveMatch(String key, int tmdbId, boolean isMovie,
+                          String title, String posterPath) {
+        if (key == null || key.isEmpty() || tmdbId <= 0) return;
+        try {
+            synchronized (SAVED_LOCK) {
+                String raw = Prefs.str("tmdb_saved_matches", "");
+                JSONObject map = raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+                map.put(key, new JSONObject().put("tmdbId", tmdbId)
+                        .put("isMovie", isMovie)
+                        .put("title", title == null ? "" : title)
+                        .put("posterPath", posterPath == null ? "" : posterPath));
+                Hawk.put("tmdb_saved_matches", map.toString());
+            }
+        } catch (Throwable ignored) {}
     }
 
     /** 批量补齐横幅+右侧素材；已新鲜的跳过，每查到一部回调一次。 */
@@ -436,6 +484,164 @@ final class HeroArt {
             if (i >= 2) return clean.substring(0, i).trim();
         }
         return clean;
+    }
+
+    // ---- TMDB 响应缓存（照 A TmdbResponseCache） ----
+    // 旧版详情页每次进页都现搜现拉：搜索匹配→详情→图片三段串行，
+    // 首帧只有种子片名，资料分批回来就是「加载过程」。
+    // 现在：保鲜期内直接给缓存不发请求；过保鲜期但可用期内先给旧的、
+    // 后台悄悄换新（只写缓存不刷界面，下次进页就是新的，不闪）；
+    // 同一请求并发只发一次（预取和进页撞上共用同一次）。
+    // key 只看路径+参数，不含 Token/代理，换代理缓存不作废。
+    private static final long RESP_USABLE_MS = 90 * DAY;
+    private static final int RESP_MEM_MAX = 64;
+    private static final Map<String, Object[]> RESP_MEM =
+            new LinkedHashMap<>(64, 0.75f, true); // key -> {savedAt, body}
+    private static final Map<String, FutureTask<String>> RESP_INFLIGHT =
+            new ConcurrentHashMap<>();
+    private static final Set<String> RESP_REVALIDATING = new HashSet<>();
+
+    /** 详情页与预取共用同一详情路径，保证缓存 key 逐字一致。 */
+    static String detailPath(boolean isMovie, int tmdbId) {
+        return "/" + (isMovie ? "movie" : "tv") + "/" + tmdbId
+                + "?append_to_response=credits,aggregate_credits,videos,images,"
+                + "external_ids,recommendations,similar,keywords,"
+                + (isMovie ? "release_dates" : "content_ratings")
+                + "&include_image_language=zh,zh-CN,zh-HK,zh-TW,en,ja,ko,null";
+    }
+
+    private static long respFreshMs(String path) {
+        long user = Math.max(1, Prefs.integer("kp_cache_tmdb_days", 7)) * DAY;
+        // 照 A：剧集详情有新集数保鲜期封顶 1 天，季信息封顶 12 小时
+        if (path.matches("^/tv/\\d+(\\?.*)?$")) return Math.min(user, DAY);
+        if (path.contains("/season/")) return Math.min(user, 12L * 60 * 60 * 1000);
+        return user;
+    }
+
+    private static File respFile(String key) {
+        if (appCtx == null) return null;
+        try {
+            java.security.MessageDigest md =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(key.getBytes("UTF-8"));
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest) hex.append(String.format("%02x", b));
+            return new File(new File(new File(appCtx.getCacheDir(), "tmdb"), "resp"),
+                    hex + ".json");
+        } catch (Throwable e) { return null; }
+    }
+
+    private static Object[] respRead(String key) {
+        synchronized (RESP_MEM) {
+            Object[] hit = RESP_MEM.get(key);
+            if (hit != null) return hit;
+        }
+        File f = respFile(key);
+        if (f == null || !f.isFile()) return null;
+        try {
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(f), "UTF-8"))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            JSONObject wrap = new JSONObject(sb.toString());
+            long at = wrap.optLong("at", 0);
+            String body = wrap.optString("body", "");
+            if (at <= 0 || body.isEmpty()) return null;
+            Object[] entry = new Object[]{at, body};
+            respMemPut(key, entry);
+            return entry;
+        } catch (Throwable e) { return null; }
+    }
+
+    private static void respMemPut(String key, Object[] entry) {
+        synchronized (RESP_MEM) {
+            RESP_MEM.put(key, entry);
+            while (RESP_MEM.size() > RESP_MEM_MAX)
+                RESP_MEM.remove(RESP_MEM.keySet().iterator().next());
+        }
+    }
+
+    private static void respWrite(String key, String body) {
+        long now = System.currentTimeMillis();
+        respMemPut(key, new Object[]{now, body});
+        File f = respFile(key);
+        if (f == null) return;
+        try {
+            if (f.getParentFile() != null) f.getParentFile().mkdirs();
+            File tmp = new File(f.getPath() + "." + System.nanoTime() + ".tmp");
+            try {
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(new JSONObject().put("at", now).put("body", body)
+                            .toString().getBytes("UTF-8"));
+                }
+                if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f); }
+            } finally {
+                if (tmp.exists()) tmp.delete();
+            }
+            respTrim(f.getParentFile());
+        } catch (Throwable ignored) {}
+    }
+
+    /** 缓存目录封顶：超 400 个文件删最旧的，防无限长。 */
+    private static void respTrim(File dir) {
+        try {
+            File[] files = dir == null ? null : dir.listFiles();
+            if (files == null || files.length <= 400) return;
+            java.util.Arrays.sort(files,
+                    (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            for (int i = 0; i < files.length - 400; i++) files[i].delete();
+        } catch (Throwable ignored) {}
+    }
+
+    private static String respFetch(String key, String url) throws Exception {
+        FutureTask<String> mine = new FutureTask<>(() -> {
+            String body = httpGet(url, token());
+            new JSONObject(body); // 只有合法 JSON 才进缓存，失败响应不缓存
+            respWrite(key, body);
+            return body;
+        });
+        FutureTask<String> running = RESP_INFLIGHT.putIfAbsent(key, mine);
+        if (running != null) return running.get();
+        try {
+            mine.run();
+            return mine.get();
+        } finally {
+            RESP_INFLIGHT.remove(key, mine);
+        }
+    }
+
+    /** 带缓存的 TMDB GET（path 形如 /tv/123?append_to_response=...）。 */
+    static String tmdbGetCached(String path) throws Exception {
+        String sep = path.contains("?") ? "&" : "?";
+        String key = path + sep + "language=zh-CN";
+        String url = apiBase() + key;
+        Object[] cached = respRead(key);
+        if (cached != null) {
+            long age = System.currentTimeMillis() - (Long) cached[0];
+            if (age >= 0 && age < respFreshMs(path)) return (String) cached[1];
+            if (age >= 0 && age < RESP_USABLE_MS) {
+                // 先给旧的，后台换新只写缓存：本次界面一次到位不分批刷
+                synchronized (RESP_REVALIDATING) {
+                    if (RESP_REVALIDATING.add(key)) {
+                        IO.execute(() -> {
+                            try { respFetch(key, url); } catch (Throwable ignored) {}
+                            synchronized (RESP_REVALIDATING) {
+                                RESP_REVALIDATING.remove(key);
+                            }
+                        });
+                    }
+                }
+                return (String) cached[1];
+            }
+        }
+        try {
+            return respFetch(key, url);
+        } catch (Exception e) {
+            if (cached != null) return (String) cached[1]; // 没网用旧的
+            throw e;
+        }
     }
 
     static String httpGet(String url, String token) throws Exception {

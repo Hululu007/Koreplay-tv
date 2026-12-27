@@ -193,6 +193,8 @@ public class SearchActivity extends TvActivity {
     private ScheduledExecutorService searchScheduler;
     private int lastPosterPos = -1;
     private String lastPosterKey = "";
+    // 样式二预取：焦点停留 350ms 才后台拉整套详情，快速滑过不触发
+    private Runnable prefetchRunnable;
     private boolean resumedOnce = false;
     // 限定单源（追剧推荐绑定站源 / action __self_search__ 的 skey，照原版 A
     // restrictSourceKey）：Intent extra sourceKey 非空时只搜该源，无视屏蔽/只搜默认。
@@ -1667,9 +1669,15 @@ public class SearchActivity extends TvActivity {
         }
         lastPosterPos = pos;
         lastPosterKey = item.sourceKey + "|" + v.id;
+        // 没停留够就点：预取与进页加载共用同一请求单飞，不重复拉
+        TmdbPrefetch.warm(this, item.sourceKey, v);
         android.content.Intent detail =
                 Ui.detailIntent(this, item.sourceKey, v.id, v.name, v.pic);
         detail.putExtra("keyword", keyword == null ? "" : keyword);
+        // 种子带年份/简介：首帧就有资料，不等详情回来才补
+        detail.putExtra("year", v.year > 0 ? String.valueOf(v.year)
+                : v.yearText == null ? "" : v.yearText);
+        detail.putExtra("desc", v.des == null ? "" : Ui.stripTags(v.des));
         startActivity(detail);
     }
 
@@ -2352,6 +2360,14 @@ public class SearchActivity extends TvActivity {
                 if (p >= 0 && p < items.size()) {
                     lastPosterPos = p;
                     lastPosterKey = items.get(p).sourceKey + "|" + items.get(p).video.id;
+                    // 焦点停留预取样式二整套资料，点进去直接加载完
+                    ResultItem focusedItem = items.get(p);
+                    if (prefetchRunnable != null)
+                        main.removeCallbacks(prefetchRunnable);
+                    prefetchRunnable = () ->
+                            TmdbPrefetch.warm(SearchActivity.this,
+                                    focusedItem.sourceKey, focusedItem.video);
+                    main.postDelayed(prefetchRunnable, 350);
                 }
             });
         }

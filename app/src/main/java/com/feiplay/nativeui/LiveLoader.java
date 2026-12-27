@@ -60,19 +60,58 @@ final class LiveLoader {
         List<String> variantNames = new ArrayList<>();
         int variantIndex = 0;
         String logoTemplate = "";
+        // 配置节目单地址照原版 A：接口 lives 自带 epg，手动直播源条目
+        // epg 优先覆盖它，作为 configEpg 进 LiveEpgNative.address()；
+        // configEpg 空时才读订阅 x-tvg-url（Hawk EPG_URL 整串不拆），
+        // 再空落默认 diyp。
         String configEpg = "";
         String error = "";
     }
 
     /** 首次加载：拉直播配置 → 占位分组则拉订阅正文解析。 */
-    static Result load() {
+    static Result load() { return load(false); }
+
+    /** force=true（刷新接口）绕过直播配置缓存与订阅正文缓存真重拉
+     *  （照原版 A useCache=!force）；联网失败回旧缓存不刷没。 */
+    static Result load(boolean force) {
         synchronized (LOAD_LOCK) {
             Result r = new Result();
-            String err = loadConfig();
+            String err = loadConfig(force);
             if (err != null) { r.error = err; return r; }
-            fillFromCurrent(r);
+            fillFromCurrent(r, force);
             return r;
         }
+    }
+
+    private static volatile String preloadedKey = "";
+
+    /** 首页就绪后空闲预加载：首次进直播直接命中内存/磁盘缓存，
+     *  不再进页才开始拉配置+订阅。每个直播地址只预加载一次，
+     *  与进页加载共用 LOAD_LOCK 串行，不会互相踩分组。 */
+    static void preload() {
+        String live = "";
+        String api = "";
+        try {
+            live = Hawk.get(HawkConfig.LIVE_API_URL, "");
+            api = Hawk.get(HawkConfig.API_URL, "");
+        } catch (Throwable ignored) {}
+        final String key = (live == null ? "" : live) + "|" + (api == null ? "" : api);
+        if (key.equals("|") || key.equals(preloadedKey)) return;
+        preloadedKey = key;
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                Result r = load();
+                ok = r != null && TextUtils.isEmpty(r.error)
+                        && r.groups != null && !r.groups.isEmpty();
+            } catch (Throwable th) {
+                Log.w(TAG, "live preload failed", th);
+            }
+            // 预加载失败（报错/无频道/异常）清掉标记，下次 preload 可重试；
+            // 旧版失败也算已预加载，网络抖一下整个进程都不再预热。
+            // 只清自己这把钥匙：期间换了直播地址标记已是新钥匙，不误清。
+            if (!ok && key.equals(preloadedKey)) preloadedKey = "";
+        }, "live-preload").start();
     }
 
     /** 多直播源切换：选 lives[] 的另一项重新走 loadLiveApi + 拉正文。 */
@@ -94,12 +133,12 @@ final class LiveLoader {
             r.error = "直播源切换失败，换一个看看。（" + brief(th) + "）";
             return r;
         }
-        fillFromCurrent(r);
+        fillFromCurrent(r, true);
         if (r.groups.isEmpty() && TextUtils.isEmpty(r.error)) r.error = "这个直播源没有解析出频道，换一个看看。";
         return r;
     }
 
-    private static void fillFromCurrent(Result r) {
+    private static void fillFromCurrent(Result r, boolean force) {
         JsonObject obj = currentLivesObject();
         initLiveJar(obj);
         r.variantNames = variantNames();
@@ -135,12 +174,11 @@ final class LiveLoader {
                 Log.w(TAG, "read lives ua failed", th);
             }
         }
-        // 用户在直播配置自填的节目单地址最高优先（独立键，不被接口加载覆盖）
-        String userEpg = Prefs.str("native_user_epg_url", "");
-        if (!userEpg.trim().isEmpty()) r.configEpg = userEpg.trim();
+        // 设置自填节目单地址（native_user_epg_url，对应原版手动条目 epg）
+        // 由 LiveEpgNative.session 作为 configEpg 传入，不回填这里。
         List<LiveChannelGroup> groups = new ArrayList<>(ApiConfig.get().getChannelGroupList());
         if (isPlaceholder(groups)) {
-            groups = loadProxyLives(groups.get(0).getGroupName(), liveUa);
+            groups = loadProxyLives(groups.get(0).getGroupName(), liveUa, force);
             if (groups == null) {
                 r.error = "直播源没有返回频道，检查接口或稍后重试。"
                         + (lastFetchError.isEmpty() ? "" : "（" + lastFetchError + "）");
@@ -169,24 +207,44 @@ final class LiveLoader {
         return name != null && (name.startsWith("http://") || name.startsWith("https://"));
     }
 
-    private static String loadConfig() {
+    /** 当前手动直播源条目的 UA（顶层拉取用）：条目地址须与当前直播
+     *  地址一致才带，接口自带直播时不把手动 UA 漏给点播配置地址。 */
+    private static String manualLiveUa() {
+        try {
+            org.json.JSONObject entry = Prefs.currentLiveEntry();
+            if (entry == null) return "";
+            String live = Hawk.get(HawkConfig.LIVE_API_URL, "");
+            if (live == null || !live.trim().equals(entry.optString("url").trim())) {
+                return "";
+            }
+            return entry.optString("ua").trim();
+        } catch (Throwable th) {
+            return "";
+        }
+    }
+
+    private static String loadConfig(boolean force) {
         final String[] error = new String[1];
         final boolean[] done = new boolean[1];
         final Object lock = new Object();
-        ApiConfig.get().loadLiveConfig(true, new ApiConfig.LoadConfigCallback() {
-            @Override public void success() {
-                synchronized (lock) { done[0] = true; lock.notifyAll(); }
-            }
-            @Override public void error(String msg) {
-                synchronized (lock) {
-                    done[0] = true;
-                    error[0] = "-1".equals(msg) ? "还没填接口。回首页到「设置」填接口地址后再来。"
-                            : "直播加载失败，回首页检查接口地址后重试。（" + msg + "）";
-                    lock.notifyAll();
-                }
-            }
-            @Override public void notice(String msg) {}
-        });
+        // 刷新接口 force 真绕直播配置缓存联网拉（旧版恒 useCache=true，
+        // 配置缓存无过期、永不联网，刷新是假刷新）；失败 core 回旧缓存。
+        // 顶层手动源带条目 UA，与探测保存同口径。
+        ApiConfig.get().loadLiveConfig(!force, manualLiveUa(),
+                new ApiConfig.LoadConfigCallback() {
+                    @Override public void success() {
+                        synchronized (lock) { done[0] = true; lock.notifyAll(); }
+                    }
+                    @Override public void error(String msg) {
+                        synchronized (lock) {
+                            done[0] = true;
+                            error[0] = "-1".equals(msg) ? "还没填接口。回首页到「设置」填接口地址后再来。"
+                                    : "直播加载失败，回首页检查接口地址后重试。（" + msg + "）";
+                            lock.notifyAll();
+                        }
+                    }
+                    @Override public void notice(String msg) {}
+                });
         synchronized (lock) {
             // 必须等本次回调：旧版只要已有旧分组就不等，直接拿上个源的
             // 分组当新源结果（切源/换接口后频道还是旧的即此）。
@@ -265,29 +323,132 @@ final class LiveLoader {
     }
 
     /** 占位地址解出订阅正文，TxtSubscribe 解析成分组/频道。 */
-    private static List<LiveChannelGroup> loadProxyLives(String proxyUrl, String ua) {
+    private static List<LiveChannelGroup> loadProxyLives(String proxyUrl, String ua,
+                                                         boolean force) {
         lastFetchError = "";
-        String body = liveSourceBody(proxyUrl, ua);
+        // 订阅正文磁盘缓存优先：接口 lives 占位分组每次进直播都要
+        // 现拉 m3u（bit.ly 跳 raw 本地实测 3 秒起，电视死路由更久），
+        // 这是首次进直播慢的大头。缓存命中立即出频道，后台刷新
+        // 只写缓存文件供下次用，不动当前分组；刷新接口/切源 force 真拉。
+        // 本地代理/py 爬虫正文含本机端口链接，不缓存，照旧现拉
+        boolean cacheable = proxyUrl != null
+                && (proxyUrl.startsWith("http://") || proxyUrl.startsWith("https://"))
+                && !proxyUrl.contains("127.0.0.1") && !proxyUrl.contains("localhost");
+        java.io.File cache = cacheable ? subscriptionCacheFile(proxyUrl, ua) : null;
+        String body = null;
+        if (!force && cache != null && cache.exists()) {
+            body = readTextFile(cache);
+            if (!isSubscriptionBody(body)) body = null;
+            else refreshSubscriptionCacheAsync(proxyUrl, ua, cache);
+        }
+        if (body == null) {
+            body = liveSourceBody(proxyUrl, ua);
+            if (isSubscriptionBody(body)) {
+                writeTextFileAtomic(cache, body);
+            } else if (cache != null && cache.exists()) {
+                // 刷新/切源真拉失败或拉回错误页：回订阅旧缓存，
+                // 不把已有频道刷没（缓存文件也不被坏正文覆盖）。
+                String cached = readTextFile(cache);
+                if (isSubscriptionBody(cached)) body = cached;
+            }
+        }
         if (TextUtils.isEmpty(body)) return null;
         String headerEpg = headerEpg(body);
-        if (!TextUtils.isEmpty(headerEpg)) {
-            try { Hawk.put(HawkConfig.EPG_URL, headerEpg); } catch (Throwable ignored) {}
-        }
+        // 无条件写（空也写）：旧版订阅没带 x-tvg-url 时不写，
+        // 上一个源的 EPG 地址残留在 Hawk 里被当成本源的先试一轮。
+        try { Hawk.put(HawkConfig.EPG_URL, headerEpg); } catch (Throwable ignored) {}
         ApiConfig.get().loadLives(TxtSubscribe.parseToJsonArray(localLinkFix(body)));
         List<LiveChannelGroup> groups = new ArrayList<>(ApiConfig.get().getChannelGroupList());
         return groups.isEmpty() ? null : groups;
     }
 
-    /** m3u 头上的节目单地址：x-tvg-url / url-tvg / tvg-url，整份列表共用。 */
+    private static java.io.File subscriptionCacheFile(String proxyUrl, String ua) {
+        try {
+            String key = proxyUrl + "|" + (ua == null ? "" : ua);
+            java.security.MessageDigest md =
+                    java.security.MessageDigest.getInstance("MD5");
+            byte[] digest = md.digest(key.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder();
+            for (byte b : digest) hex.append(String.format("%02x", b));
+            return new java.io.File(
+                    com.github.tvbox.osc.base.App.getInstance().getFilesDir(),
+                    "live_sub_" + hex);
+        } catch (Throwable th) {
+            return null;
+        }
+    }
+
+    private static String readTextFile(java.io.File f) {
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
+            return new String(bytes, StandardCharsets.UTF_8);
+        } catch (Throwable th) {
+            return null;
+        }
+    }
+
+    private static void writeTextFileAtomic(java.io.File f, String body) {
+        if (f == null || body == null) return;
+        try {
+            java.io.File tmp = new java.io.File(f.getParentFile(),
+                    f.getName() + ".tmp");
+            java.nio.file.Files.write(tmp.toPath(),
+                    body.getBytes(StandardCharsets.UTF_8));
+            if (!tmp.renameTo(f)) {
+                java.nio.file.Files.write(f.toPath(),
+                        body.getBytes(StandardCharsets.UTF_8));
+                tmp.delete();
+            }
+        } catch (Throwable th) {
+            Log.w(TAG, "write live subscription cache failed", th);
+        }
+    }
+
+    /** 缓存命中后的后台刷新：10 分钟内刷过就跳过；只写文件，
+     *  不碰 ApiConfig 分组，绝不与当前界面/换台抢状态。 */
+    private static void refreshSubscriptionCacheAsync(String proxyUrl, String ua,
+                                                      java.io.File cache) {
+        if (cache == null) return;
+        long age = System.currentTimeMillis() - cache.lastModified();
+        if (age >= 0 && age < 10 * 60_000L) return;
+        new Thread(() -> {
+            try {
+                String fresh = liveSourceBody(proxyUrl, ua);
+                if (isSubscriptionBody(fresh)) writeTextFileAtomic(cache, fresh);
+            } catch (Throwable th) {
+                Log.w(TAG, "refresh live subscription cache failed", th);
+            }
+        }, "live-sub-refresh").start();
+    }
+
+    /** m3u 头上的节目单地址：x-tvg-url / url-tvg / tvg-url，整份列表共用。
+     *  旧版只扫前 4096 字符且只认双引号：#EXTM3U 行带一长串属性时
+     *  x-tvg-url 被挤出 4K 窗口、单引号/无引号写法直接漏掉，订阅
+     *  节目单地址整路丢失。现扫前 64K（首行 #EXTM3U 超长则扫完整行，
+     *  上限 512K），大小写不敏感，双引号/单引号/无引号都认，
+     *  等号两侧可有空格；无引号值以空白为界，逗号双地址原样保留
+     *  交 LiveEpgNative 按 ",http" 拆。键优先级 x-tvg-url > url-tvg
+     *  > tvg-url（tvg-url 是 x-tvg-url 的子串，前置边界防误匹配）。 */
     private static String headerEpg(String body) {
         if (TextUtils.isEmpty(body)) return "";
-        String head = body.length() > 4096 ? body.substring(0, 4096) : body;
-        for (String key : new String[]{"x-tvg-url=\"", "url-tvg=\"", "tvg-url=\""}) {
-            int i = head.indexOf(key);
-            if (i >= 0) {
-                int start = i + key.length();
-                int end = head.indexOf('"', start);
-                if (end > start) return head.substring(start, end).trim();
+        int scan = Math.min(body.length(), 64 * 1024);
+        int firstNl = body.indexOf('\n');
+        if (firstNl > scan && body.substring(0, Math.min(firstNl, 512 * 1024))
+                .toUpperCase(java.util.Locale.ROOT).contains("#EXTM3U")) {
+            scan = Math.min(firstNl, 512 * 1024);
+        }
+        String head = body.substring(0, scan);
+        for (String key : new String[]{"x-tvg-url", "url-tvg", "tvg-url"}) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "(?i)(?<![\\w-])" + key + "\\s*=\\s*"
+                            + "(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"']+))")
+                    .matcher(head);
+            if (m.find()) {
+                String v = m.group(1) != null ? m.group(1)
+                        : m.group(2) != null ? m.group(2) : m.group(3);
+                v = v == null ? "" : v.trim();
+                while (v.endsWith(",")) v = v.substring(0, v.length() - 1).trim();
+                if (!v.isEmpty()) return v;
             }
         }
         return "";
@@ -315,10 +476,10 @@ final class LiveLoader {
         return extSourceBody(uri, ua);
     }
 
-    /** 正文像不像订阅：m3u 头，或 txt 的 #genre# 分组行。 */
+    /** 正文像不像订阅：与竞速胜出校验同一口径（m3u/txt/json 特征，
+     *  HTML 错误页不算），见 OkGoHelper.isLiveSubscriptionBody。 */
     static boolean isSubscriptionBody(String body) {
-        if (TextUtils.isEmpty(body)) return false;
-        return body.contains("#EXTM3U") || body.contains("#genre#");
+        return OkGoHelper.isLiveSubscriptionBody(body);
     }
 
     /** ext 参数里的真实直播源地址，py/js 走 spider.liveContent，其余直接拉。 */
