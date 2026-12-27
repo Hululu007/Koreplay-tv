@@ -13,9 +13,9 @@ quickjs），界面全部用 Android 原生 View / RecyclerView 重写，
 
 最新版 APK（v1.6.2）：
 
-https://github.com/wentuo121/Koreplay/releases/latest/download/FeiPlay-TV-v1.6.2.apk
+https://github.com/wentuo121/FeiPlay-TV/releases/latest/download/FeiPlay-TV-v1.6.2.apk
 
-全部版本见 [Releases](https://github.com/wentuo121/Koreplay/releases)。
+全部版本见 [Releases](https://github.com/wentuo121/FeiPlay-TV/releases)。
 
 ## 功能
 
@@ -43,7 +43,7 @@ FeiPlay 不内置任何媒体源。安装后在「设置 → 接口配置」填�
 ## 源码与构建
 
 FeiPlay TV 源码在
-[`feiplay-tv`](https://github.com/wentuo121/Koreplay/tree/feiplay-tv)
+[`feiplay-tv`](https://github.com/wentuo121/FeiPlay-TV/tree/feiplay-tv)
 分支。构建需要 JDK 21、Android SDK 与 Python 3.10；
 签名钥匙与密码不入库，由环境变量传入：
 
@@ -55,6 +55,8 @@ export FEIPLAY_KEY_PASSWORD=...
 ```
 
 ## 协议
+
+Copyright (C) 2026 wentuo121
 
 GNU Affero General Public License v3.0，全文见 [LICENSE](LICENSE)，
 版权与第三方来源见 [NOTICE](NOTICE)。

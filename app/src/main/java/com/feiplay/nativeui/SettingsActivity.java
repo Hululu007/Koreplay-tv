@@ -6274,16 +6274,16 @@ public class SettingsActivity extends TvActivity {
         rows.add(new Row("FeiPlay", "面向电视的媒体播放器 · 基于 Koreplay 二次开发", null));
         rows.add(new Row("版本", version + "（" + code + "）", null));
         rows.add(new Row("包名", getPackageName(), null));
-        rows.add(new Row("项目主页", "github.com/wentuo121/Koreplay/tree/feiplay-tv ›",
-                () -> openUrl("https://github.com/wentuo121/Koreplay/tree/feiplay-tv")));
+        rows.add(new Row("项目主页", "github.com/wentuo121/FeiPlay-TV/tree/feiplay-tv ›",
+                () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/tree/feiplay-tv")));
         rows.add(new Row("上游项目", "github.com/ingriddaleusag-dotcom/Koreplay ›",
                 () -> openUrl("https://github.com/ingriddaleusag-dotcom/Koreplay")));
         rows.add(new Row("官网", "ingriddaleusag-dotcom.github.io/Koreplay-site ›",
                 () -> openUrl("https://ingriddaleusag-dotcom.github.io/Koreplay-site")));
         rows.add(new Row("开源协议", "AGPL-3.0 · 协议全文 ›",
-                () -> openUrl("https://github.com/wentuo121/Koreplay/blob/feiplay-tv/LICENSE")));
+                () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/blob/feiplay-tv/LICENSE")));
         rows.add(new Row("版权与来源声明", "NOTICE ›",
-                () -> openUrl("https://github.com/wentuo121/Koreplay/blob/feiplay-tv/NOTICE")));
+                () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/blob/feiplay-tv/NOTICE")));
         rows.add(new Row("千星开源公开信", "重新拆封阅读致同行者的一封信 ›",
                 () -> setStatus("公开信正文原生版还没搬，内容在原版「关于」里。")));
         rows.add(new Row("分发须知",
@@ -6298,7 +6298,7 @@ public class SettingsActivity extends TvActivity {
                 "追更同步使用 Trakt 的账号与观看记录接口。"
                         + "Koreplay uses Trakt but is not endorsed or certified by Trakt.",
                 null));
-        rows.add(new Row("© 2026 劈卡", "", null));
+        rows.add(new Row("© 2026 wentuo121", "", null));
         return rows;
     }
 
@@ -9449,8 +9449,8 @@ public class SettingsActivity extends TvActivity {
         chipsLp.topMargin = Ui.dp(this, 12);
         proto.addView(chips, chipsLp);
         String[][] protoLinks = {
-                {"协议全文", "https://github.com/wentuo121/Koreplay/blob/feiplay-tv/LICENSE"},
-                {"版权与来源声明", "https://github.com/wentuo121/Koreplay/blob/feiplay-tv/NOTICE"},
+                {"协议全文", "https://github.com/wentuo121/FeiPlay-TV/blob/feiplay-tv/LICENSE"},
+                {"版权与来源声明", "https://github.com/wentuo121/FeiPlay-TV/blob/feiplay-tv/NOTICE"},
         };
         for (int i = 0; i < protoLinks.length; i++) {
             String[] pl = protoLinks[i];
@@ -9474,7 +9474,7 @@ public class SettingsActivity extends TvActivity {
                     .icon(t.substring(0, 1), 0xFF64748B));
         }
         endGroup();
-        TextView copyright = Ui.text(this, "© 2026 劈卡", 11,
+        TextView copyright = Ui.text(this, "© 2026 wentuo121", 11,
                 alphaColor(palette()[3], 179));
         copyright.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
