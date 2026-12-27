@@ -20,7 +20,7 @@ jobs:
           git clone --depth 1 --branch feiplay-tv "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" work
           cd work
           sort -u /tmp/assets/keep.txt > /tmp/keep.txt
-          git ls-files | sort > /tmp/all.txt
+          git -c core.quotepath=false ls-files | sort > /tmp/all.txt
           comm -23 /tmp/all.txt /tmp/keep.txt > /tmp/delete.txt
           comm -13 /tmp/all.txt /tmp/keep.txt > /tmp/missing.txt
           echo "tracked=$(wc -l < /tmp/all.txt) keep=$(wc -l < /tmp/keep.txt) delete=$(wc -l < /tmp/delete.txt) missing=$(wc -l < /tmp/missing.txt)"
