@@ -68,6 +68,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -121,6 +123,22 @@ public class ApiConfig {
     private final ExecutorService jarLoadExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService danmuSearchExecutor = Executors.newSingleThreadExecutor();
     private final Set<String> warmedSearchSpiderKeys = new HashSet<>();
+    // 切换接口迟钝根因之一：旧接口的配置拉取/jar 下载占着单线程队列，
+    // 新接口只能排队等它超时。代次号 + 可取消 Call：新切换直接取消旧请求，
+    // 旧回调回来也按代次丢弃，绝不覆盖新接口。
+    private final AtomicInteger configGeneration = new AtomicInteger();
+    private final AtomicInteger jarGeneration = new AtomicInteger();
+    private final AtomicReference<okhttp3.Call> configCall = new AtomicReference<>();
+    private final AtomicReference<okhttp3.Call> liveConfigCall = new AtomicReference<>();
+    private final AtomicReference<okhttp3.Call> jarCall = new AtomicReference<>();
+    private final Object configParseLock = new Object();
+
+    private static void cancelCall(AtomicReference<okhttp3.Call> ref) {
+        okhttp3.Call call = ref.getAndSet(null);
+        if (call != null) {
+            try { call.cancel(); } catch (Throwable ignored) {}
+        }
+    }
 
     private final String userAgent = "okhttp/3.15";
 
@@ -211,6 +229,10 @@ public class ApiConfig {
         return configUrl;
     }
     public void loadConfig(boolean useCache, LoadConfigCallback callback, Activity activity) {
+        final int gen = configGeneration.incrementAndGet();
+        // 新切换取消旧接口还在飞的配置拉取和 jar 下载，不排队等它超时。
+        cancelCall(configCall);
+        cancelCall(jarCall);
         String apiUrl = Hawk.get(HawkConfig.API_URL, "");
         if (apiUrl.isEmpty()) {
             callback.error("-1");
@@ -223,12 +245,18 @@ public class ApiConfig {
         if (useCache && allowCachedConfig && cache.exists()) {
             try {
                 String json = readConfigFile(cache);
-                if (switchApiCollectionIfNeeded(apiUrl, json)) {
-                    loadConfig(false, callback, activity);
-                    return;
+                synchronized (configParseLock) {
+                    if (gen != configGeneration.get()) {
+                        callback.error("接口已切换");
+                        return;
+                    }
+                    if (switchApiCollectionIfNeeded(apiUrl, json)) {
+                        loadConfig(false, callback, activity);
+                        return;
+                    }
+                    clearApiLinesIfUnmatched(apiUrl);
+                    parseJson(apiUrl, json);
                 }
-                clearApiLinesIfUnmatched(apiUrl);
-                parseJson(apiUrl, json);
                 callback.success();
                 return;
             } catch (Throwable th) {
@@ -239,22 +267,28 @@ public class ApiConfig {
 
         final String configKey = TempKey;
 
-        fetchConfigAsync(apiUrl, configUrl, configKey, new ConfigFetchCallback() {
+        fetchConfigAsync(apiUrl, configUrl, configKey, configCall, new ConfigFetchCallback() {
             @Override
             public void success(String json) {
-                if (!apiUrl.equals(Hawk.get(HawkConfig.API_URL, ""))) {
+                if (gen != configGeneration.get()
+                        || !apiUrl.equals(Hawk.get(HawkConfig.API_URL, ""))) {
                     callback.error("接口已切换");
                     return;
                 }
                 try {
-//                            LOG.longI("echo-ConfigJson", json);
-                    if (switchApiCollectionIfNeeded(apiUrl, json)) {
-                        FileUtils.saveCache(cache,json);
-                        loadConfig(false, callback, activity);
-                        return;
+                    synchronized (configParseLock) {
+                        if (gen != configGeneration.get()) {
+                            callback.error("接口已切换");
+                            return;
+                        }
+                        if (switchApiCollectionIfNeeded(apiUrl, json)) {
+                            FileUtils.saveCache(cache,json);
+                            loadConfig(false, callback, activity);
+                            return;
+                        }
+                        clearApiLinesIfUnmatched(apiUrl);
+                        parseJson(apiUrl, json);
                     }
-                    clearApiLinesIfUnmatched(apiUrl);
-                    parseJson(apiUrl, json);
                     FileUtils.saveCache(cache,json);
                     callback.success();
                 } catch (Throwable th) {
@@ -265,19 +299,26 @@ public class ApiConfig {
 
             @Override
             public void error(String error) {
-                if (!apiUrl.equals(Hawk.get(HawkConfig.API_URL, ""))) {
+                if (gen != configGeneration.get()
+                        || !apiUrl.equals(Hawk.get(HawkConfig.API_URL, ""))) {
                     callback.error("接口已切换");
                     return;
                 }
                 if (allowCachedConfig && cache.exists()) {
                     try {
                         String json = readConfigFile(cache);
-                        if (switchApiCollectionIfNeeded(apiUrl, json)) {
-                            loadConfig(false, callback, activity);
-                            return;
+                        synchronized (configParseLock) {
+                            if (gen != configGeneration.get()) {
+                                callback.error("接口已切换");
+                                return;
+                            }
+                            if (switchApiCollectionIfNeeded(apiUrl, json)) {
+                                loadConfig(false, callback, activity);
+                                return;
+                            }
+                            clearApiLinesIfUnmatched(apiUrl);
+                            parseJson(apiUrl, json);
                         }
-                        clearApiLinesIfUnmatched(apiUrl);
-                        parseJson(apiUrl, json);
                         callback.success();
                         return;
                     } catch (Throwable th) {
@@ -287,6 +328,75 @@ public class ApiConfig {
                 callback.error("拉取配置失败\n" + error);
             }
         });
+    }
+
+    private final Set<String> prefetchingConfigs =
+            java.util.Collections.synchronizedSet(new HashSet<>());
+
+    /**
+     * 预取其他接口的配置进缓存：切换接口时 loadConfig(useCache) 直接命中
+     * 本地缓存，不再等一次配置网络往返。只补缺失缓存、只走 http、
+     * 异步 enqueue 不占 configLoadExecutor 单线程队列，失败静默。
+     */
+    public void prefetchConfig(String url) {
+        if (url == null) return;
+        final String apiUrl = url.trim();
+        if (!apiUrl.startsWith("http://") && !apiUrl.startsWith("https://")) return;
+        if (apiUrl.contains(";")) return;
+        if (LocalConfigSources.isManaged(App.getInstance(), apiUrl)) return;
+        final File cache = new File(App.getInstance().getFilesDir().getAbsolutePath()
+                + "/" + MD5.encode(apiUrl));
+        if (cache.exists() && cache.length() > 0) return;
+        if (!prefetchingConfigs.add(apiUrl)) return;
+        try {
+            okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
+            if (client == null) client = com.github.catvod.net.OkHttp.client();
+            okhttp3.Request request = new okhttp3.Request.Builder().url(apiUrl).build();
+            client.newCall(request).enqueue(new okhttp3.Callback() {
+                @Override public void onFailure(okhttp3.Call call, java.io.IOException e) {
+                    prefetchingConfigs.remove(apiUrl);
+                }
+                @Override public void onResponse(okhttp3.Call call, okhttp3.Response response) {
+                    try {
+                        if (response.isSuccessful() && response.body() != null) {
+                            String body = response.body().string();
+                            String result = fixContentPath(apiUrl, FindResult(body, null));
+                            // 强校验再落缓存：旧版只验含 "{"，错误页/半截 JSON
+                            // 也写进缓存，切换时命中坏缓存反而更慢/失败。
+                            // 必须是可解析 JSON 对象，且带非空 sites（普通接口）
+                            // 或非空 urls（接口集合），与 parseJson 的要求一致。
+                            if (isUsableConfigJson(result)) {
+                                FileUtils.saveCache(cache, result);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        try { response.close(); } catch (Throwable ignored) {}
+                        prefetchingConfigs.remove(apiUrl);
+                    }
+                }
+            });
+        } catch (Throwable th) {
+            prefetchingConfigs.remove(apiUrl);
+        }
+    }
+
+    /** 预取/缓存配置可用性校验：严格 JSON 对象 + 非空 sites 或 urls。 */
+    private boolean isUsableConfigJson(String json) {
+        if (json == null) return false;
+        String t = json.trim();
+        if (t.length() < 2 || t.length() > 8 * 1024 * 1024
+                || t.charAt(0) != '{' || t.charAt(t.length() - 1) != '}') return false;
+        try {
+            JsonObject obj = gson.fromJson(t, JsonObject.class);
+            if (obj == null) return false;
+            if (obj.has("sites") && obj.get("sites").isJsonArray()
+                    && obj.getAsJsonArray("sites").size() > 0) return true;
+            return obj.has("urls") && obj.get("urls").isJsonArray()
+                    && obj.getAsJsonArray("urls").size() > 0;
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     public void loadLiveConfig(boolean useCache, LoadConfigCallback callback) {
@@ -316,7 +426,8 @@ public class ApiConfig {
                 th.printStackTrace();
             }
         }
-        fetchConfigAsync(liveApiUrl, liveApiConfigUrl, liveConfigKey, new ConfigFetchCallback() {
+        cancelCall(liveConfigCall);
+        fetchConfigAsync(liveApiUrl, liveApiConfigUrl, liveConfigKey, liveConfigCall, new ConfigFetchCallback() {
             @Override
             public void success(String json) {
                 try {
@@ -336,6 +447,24 @@ public class ApiConfig {
 
             @Override
             public void error(String error) {
+                // 默认客户端带当前点播接口的代理规则/自定义 DNS（hosts、DoH），
+                // bit.ly 短链跳 raw.githubusercontent 这类地址会被路由到死路
+                // （SocketException），原版没加载同一接口时不走这条路。
+                // 探测保存时已绕开重试能存，加载这里必须同一招，否则存了也加载失败。
+                String body = fetchLiveBypass(liveApiConfigUrl);
+                if (body != null) {
+                    try {
+                        parseLiveConfigContent(liveApiUrl, body);
+                        if (hasLiveConfigResult()) {
+                            loadedLiveConfigUrl = liveApiUrl;
+                            FileUtils.saveCache(live_cache, body);
+                            callback.success();
+                            return;
+                        }
+                    } catch (Throwable th) {
+                        th.printStackTrace();
+                    }
+                }
                 if (!managedLocal && live_cache.exists()) {
                     try {
                         parseLiveConfigContent(liveApiUrl, live_cache);
@@ -351,6 +480,16 @@ public class ApiConfig {
                 callback.error("直播配置拉取失败\n" + error);
             }
         });
+    }
+
+    /** 直播订阅多路拉取（默认/系统 DNS/DoH/镜像），见 OkGoHelper.fetchLiveText。 */
+    private String fetchLiveBypass(String url) {
+        if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return null;
+        try {
+            return OkGoHelper.fetchLiveText(url, null);
+        } catch (Throwable th) {
+            return null;
+        }
     }
 
     private boolean hasLiveConfigResult() {
@@ -382,7 +521,9 @@ public class ApiConfig {
     private static final int LOAD_JAR_MAX_RETRY = 1;
 
     public void loadJar(boolean useCache, String spider, LoadConfigCallback callback) {
-        loadJar(useCache, spider, callback, 0);
+        int gen = jarGeneration.incrementAndGet();
+        cancelCall(jarCall);
+        loadJar(useCache, spider, callback, 0, gen);
     }
 
     private interface JarLoadCallback {
@@ -399,20 +540,28 @@ public class ApiConfig {
         void error(String error);
     }
 
-    private void fetchConfigAsync(final String apiUrl, final String requestUrl, final String configKey, final ConfigFetchCallback callback) {
+    private void fetchConfigAsync(final String apiUrl, final String requestUrl, final String configKey,
+                                  final AtomicReference<okhttp3.Call> callRef,
+                                  final ConfigFetchCallback callback) {
         configLoadExecutor.execute(new Runnable() {
             @Override
             public void run() {
                 String result = "";
                 String error = "";
                 okhttp3.Response response = null;
+                okhttp3.Call call = null;
                 try {
                     okhttp3.Request request = new okhttp3.Request.Builder()
                             .url(requestUrl)
                             .build();
                     okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
                     if (client == null) client = com.github.catvod.net.OkHttp.client();
-                    response = client.newCall(request).execute();
+                    call = client.newCall(request);
+                    okhttp3.Call old = callRef.getAndSet(call);
+                    if (old != null && old != call) {
+                        try { old.cancel(); } catch (Throwable ignored) {}
+                    }
+                    response = call.execute();
                     if (!response.isSuccessful()) {
                         error = "HTTP " + response.code();
                         if (com.github.tvbox.osc.util.LocalConfigSources.isManaged(App.getInstance(), apiUrl)) {
@@ -432,19 +581,16 @@ public class ApiConfig {
                     if (TextUtils.isEmpty(error)) error = th.toString();
                 } finally {
                     if (response != null) closeQuietly(response.body());
+                    if (call != null) callRef.compareAndSet(call, null);
                 }
-                final String finalResult = result;
-                final String finalError = error;
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (TextUtils.isEmpty(finalError)) {
-                            callback.success(finalResult);
-                        } else {
-                            callback.error(finalError);
-                        }
-                    }
-                });
+                // 回调就在拉取线程执行：parseJson 大 JSON 解析不许回主线程冻 UI
+                // （旧版 post 回主线程解析，切换接口画面卡住就是它）。
+                // 各调用方回调里都自己 post 回主线程刷 UI。
+                if (TextUtils.isEmpty(error)) {
+                    callback.success(result);
+                } else {
+                    callback.error(error);
+                }
             }
         });
     }
@@ -480,6 +626,7 @@ public class ApiConfig {
                 InputStream inputStream = null;
                 FileOutputStream outputStream = null;
                 File temp = new File(cache.getAbsolutePath() + ".tmp");
+                okhttp3.Call call = null;
                 try {
                     File cacheDir = cache.getParentFile();
                     if (cacheDir != null && !cacheDir.exists()) cacheDir.mkdirs();
@@ -490,7 +637,12 @@ public class ApiConfig {
                             .build();
                     okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
                     if (client == null) client = com.github.catvod.net.OkHttp.client();
-                    response = client.newCall(request).execute();
+                    call = client.newCall(request);
+                    okhttp3.Call old = jarCall.getAndSet(call);
+                    if (old != null && old != call) {
+                        try { old.cancel(); } catch (Throwable ignored) {}
+                    }
+                    response = call.execute();
                     if (!response.isSuccessful()) {
                         error = "HTTP " + response.code();
                     } else if (response.body() == null) {
@@ -528,6 +680,7 @@ public class ApiConfig {
                     closeQuietly(inputStream);
                     closeQuietly(outputStream);
                     if (response != null) closeQuietly(response.body());
+                    if (call != null) jarCall.compareAndSet(call, null);
                     if (result == null && temp.exists()) temp.delete();
                 }
                 final File finalResult = result;
@@ -560,7 +713,7 @@ public class ApiConfig {
         }
     }
 
-    private void loadJar(boolean useCache, String spider, LoadConfigCallback callback, int retryCount) {
+    private void loadJar(boolean useCache, String spider, LoadConfigCallback callback, int retryCount, final int gen) {
         String[] urls = spider.split(";md5;");
         String jarUrl = urls[0];
         final boolean managedLocal = com.github.tvbox.osc.util.LocalConfigSources.isManaged(App.getInstance(), jarUrl);
@@ -573,6 +726,7 @@ public class ApiConfig {
                     loadJarAsync(cache, new JarLoadCallback() {
                         @Override
                         public void complete(boolean success) {
+                            if (gen != jarGeneration.get()) { callback.error("接口已切换"); return; }
                             if (success) {
                                 callback.success();
                             } else {
@@ -605,12 +759,13 @@ public class ApiConfig {
                     LOG.i("echo---delete bad jar cache failed:" + cache.getAbsolutePath());
                 }
                 LOG.i("echo---retry load jar reason:" + reason + " url:" + requestUrl + " retry:" + (retryCount + 1));
-                loadJar(false, spider, callback, retryCount+1);
+                loadJar(false, spider, callback, retryCount+1, gen);
                 return true;
             }
 
             @Override
             public void complete(File file, String error) {
+                if (gen != jarGeneration.get()) { callback.error("接口已切换"); return; }
                 if (file != null && file.exists()) {
                     loadJarAsync(file, new JarLoadCallback() {
                         @Override
@@ -768,15 +923,22 @@ public class ApiConfig {
 
     private static  String jarCache ="true";
     private void parseJson(String apiUrl, String jsonStr) {
-        resetConfigData();
+        // 先解析+校验再重置：旧版先 resetConfigData 再解析，坏配置抛异常后
+        // 留下新 spider/logo + 空站源的混合状态。校验不过直接抛，旧状态保留，
+        // 调用方走 error/回退缓存路径。
         JsonObject infoJson = gson.fromJson(jsonStr, JsonObject.class);
+        if (infoJson == null || !infoJson.has("sites")
+                || !infoJson.get("sites").isJsonArray()) {
+            throw new IllegalStateException("配置缺少 sites");
+        }
+        resetConfigData();
         WebSniffRules.load(infoJson.has("rules") && infoJson.get("rules").isJsonArray()
                 ? infoJson.getAsJsonArray("rules") : null,
                 infoJson.has("ads") && infoJson.get("ads").isJsonArray() ? infoJson.getAsJsonArray("ads") : null);
         // spider
         spider = DefaultConfig.safeJsonString(infoJson, "spider", "");
         jarCache = DefaultConfig.safeJsonString(infoJson, "jarCache", "true");
-        danmaku = DefaultConfig.safeJsonString(infoJson, "danmaku", "");
+        danmaku = danmakuFromConfig(infoJson);
         // 点播接口自带的直播
         configLives = infoJson.has("lives") && infoJson.get("lives").isJsonArray() ? infoJson.getAsJsonArray("lives") : null;
         // wallpaper
@@ -1550,6 +1712,49 @@ public class ApiConfig {
         return danmaku == null ? "" : danmaku;
     }
 
+    /**
+     * 接口自带弹幕源读取：各家字段名/形态不一，逐个认。
+     * danmaku / danmu / danmakuSearchUrl / danmuSearchUrl / danmakuApi / danmuApi，
+     * 值可为字符串、{url|api|searchUrl} 对象、或数组（取第一个可用项）。
+     * 只认顶层字符串 danmaku 时，自带源会被误报「未配置」。
+     */
+    static String danmakuFromConfig(JsonObject infoJson) {
+        if (infoJson == null) return "";
+        for (String key : new String[]{"danmaku", "danmu", "danmakuSearchUrl",
+                "danmuSearchUrl", "danmakuApi", "danmuApi"}) {
+            if (!infoJson.has(key)) continue;
+            String url = danmakuUrlFrom(infoJson.get(key));
+            if (!TextUtils.isEmpty(url)) return url;
+        }
+        return "";
+    }
+
+    private static String danmakuUrlFrom(JsonElement el) {
+        if (el == null || el.isJsonNull()) return "";
+        if (el.isJsonPrimitive()) {
+            String s = el.getAsString().trim();
+            // safeJsonString 对对象/数组会原样吐 JSON 文本，那不是地址
+            return (s.startsWith("{") || s.startsWith("[")) ? "" : s;
+        }
+        if (el.isJsonObject()) {
+            JsonObject obj = el.getAsJsonObject();
+            for (String key : new String[]{"url", "api", "searchUrl", "danmaku", "danmu"}) {
+                if (obj.has(key)) {
+                    String url = danmakuUrlFrom(obj.get(key));
+                    if (!TextUtils.isEmpty(url)) return url;
+                }
+            }
+            return "";
+        }
+        if (el.isJsonArray()) {
+            for (JsonElement item : el.getAsJsonArray()) {
+                String url = danmakuUrlFrom(item);
+                if (!TextUtils.isEmpty(url)) return url;
+            }
+        }
+        return "";
+    }
+
     public Spider getCSP(SourceBean sourceBean) {
         if (nodeSpiderFactory != null && isNodeJsSource(sourceBean)) {
             currentPyKey = "";
@@ -1620,6 +1825,11 @@ public class ApiConfig {
             if (root.has(key)) {
                 normalized.add(key, root.get(key));
             }
+        }
+        // Node/猫源自带弹幕常挂在 video 组内（danmaku/danmakuSearchUrl），根上没有时从 video 带入
+        if (TextUtils.isEmpty(danmakuFromConfig(normalized)) && video != root) {
+            String dm = danmakuFromConfig(video);
+            if (!TextUtils.isEmpty(dm)) normalized.addProperty("danmaku", dm);
         }
         synchronized (this) {
             com.github.tvbox.osc.viewmodel.SourceViewModel.clearRuntimeCache();
@@ -1760,7 +1970,9 @@ public class ApiConfig {
             String spiderApiKey = source.getJar() + "|" + source.getApi();
             if (!spiderApis.add(spiderApiKey)) sharedSpiderApis.add(spiderApiKey);
         }
-        configLoadExecutor.execute(new Runnable() {
+        // 独立线程预热：不占 configLoadExecutor 单线程队列，
+        // 否则预热期间直播配置拉取被堵在后面。
+        new Thread(new Runnable() {
             @Override
             public void run() {
                 LOG.i("echo-warm-spider start");
@@ -1770,7 +1982,7 @@ public class ApiConfig {
                     if (home != null && TextUtils.equals(home.getKey(), source.getKey())) continue;
                     // 同类 Spider 可能通过静态状态保存 ext，不能在后台预热时交替初始化。
                     if (sharedSpiderApis.contains(source.getJar() + "|" + source.getApi())) continue;
-                    if (eligibleCount >= 10) break;
+                    if (eligibleCount >= 30) break;
                     eligibleCount++;
                     String warmKey = source.getKey() + "|" + source.getApi() + "|" + source.getJar() + "|" + source.getExt();
                     synchronized (warmedSearchSpiderKeys) {
@@ -1785,7 +1997,7 @@ public class ApiConfig {
                     }
                 }
             }
-        });
+        }, "warm-search-spiders").start();
     }
 
     public Spider getPyCSP(String url) {
@@ -2196,6 +2408,12 @@ public class ApiConfig {
         currentPyKey = "";
         currentLivePyKey = "";
         currentLiveSpider = "";
-        clearLoader();
+        // 切换接口不许把 dex 加载器和爬虫实例全销毁：切回去又要重载 jar、
+        // 重跑 Init、重初始化爬虫，就是切换迟钝。加载器按 jar 内容缓存、
+        // 爬虫按 api+ext 缓存（见 JarLoader/JsLoader/pyLoader），
+        // 同定义复用、不同 ext 自然新建，不串源。
+        synchronized (warmedSearchSpiderKeys) {
+            warmedSearchSpiderKeys.clear();
+        }
     }
 }

@@ -79,6 +79,10 @@ public final class FrameDanmakuView extends FrameLayout {
     private boolean released;
     private int liveIndex;
     private boolean suppressed;
+    /** 全屏↔小窗过渡期冻结尺寸与出帧：旧纹理随容器缩放，过渡完一次套用新尺寸，避免逐帧 resize 全清+重排 */
+    private volatile boolean sizeFrozen;
+    private volatile int pendingWidth;
+    private volatile int pendingHeight;
     private boolean hasContent;
     private boolean sampling;
     private boolean statsEnabled;
@@ -129,6 +133,21 @@ public final class FrameDanmakuView extends FrameLayout {
         updateEngineVisibility();
         if (value) stopSampling();
         else sampleSoon();
+    }
+
+    /** 过渡期冻结：尺寸变化只记账不出帧（TextureView 把旧帧随容器拉伸，视觉跟随窗口），解冻一次重排。 */
+    public void setSizeFrozen(boolean frozen) {
+        if (sizeFrozen == frozen) return;
+        sizeFrozen = frozen;
+        if (frozen || layer == null) return;
+        int w = pendingWidth, h = pendingHeight;
+        if (w <= 0 || h <= 0) return;
+        Layer target = layer;
+        target.run(() -> {
+            if (target instanceof ThreadedLayer) ((ThreadedLayer) target).fullClearPending = true;
+            engine.setSize(w, h);
+            engine.resetSurface();
+        });
     }
 
     public void setPlaybackSource(PlaybackSource source) {
@@ -401,6 +420,7 @@ public final class FrameDanmakuView extends FrameLayout {
             // 先登记下一 vsync 再送帧：送帧耗时越过 vsync 时也不会多跳一帧（一卡一卡）
             if (next == FrameDanmakuEngine.NEXT_VSYNC) requestFrame();
             else if (next > 0) wakeAfter(next);
+            if (sizeFrozen) return; // 过渡期不出帧，旧画面随容器缩放
             if (engine.consumeDirty()) {
                 // 只失效弹幕包围盒与上一帧的并集，不整屏重绘
                 dirtyBounds.set(engine.drawLeft, engine.drawTop, engine.drawRight, engine.drawBottom);
@@ -413,7 +433,9 @@ public final class FrameDanmakuView extends FrameLayout {
         @Override
         protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
-            if (!disposed) engine.setSize(w, h);
+            pendingWidth = w;
+            pendingHeight = h;
+            if (!disposed && !sizeFrozen) engine.setSize(w, h);
         }
 
         @Override
@@ -510,7 +532,7 @@ public final class FrameDanmakuView extends FrameLayout {
             // 回调已排上，不会再多跳一帧造成一卡一卡
             if (next == FrameDanmakuEngine.NEXT_VSYNC) requestFrame();
             else if (next > 0) wakeAfter(next);
-            if (engine.consumeDirty()) present();
+            if (!sizeFrozen && engine.consumeDirty()) present(); // 过渡期冻结出帧，旧纹理随容器缩放
         }
 
         private void present() {
@@ -562,16 +584,23 @@ public final class FrameDanmakuView extends FrameLayout {
 
         @Override
         public void onSurfaceTextureAvailable(@NonNull SurfaceTexture texture, int width, int height) {
+            pendingWidth = width;
+            pendingHeight = height;
             run(() -> {
                 surface = new Surface(texture);
                 fullClearPending = true;
-                engine.setSize(width, height);
-                engine.resetSurface();
+                if (!sizeFrozen) {
+                    engine.setSize(width, height);
+                    engine.resetSurface();
+                }
             });
         }
 
         @Override
         public void onSurfaceTextureSizeChanged(@NonNull SurfaceTexture texture, int width, int height) {
+            pendingWidth = width;
+            pendingHeight = height;
+            if (sizeFrozen) return; // 过渡逐帧 resize 只记账，解冻一次全清+重排
             run(() -> {
                 fullClearPending = true;
                 engine.setSize(width, height);

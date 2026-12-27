@@ -23,6 +23,7 @@ public class JsLoader {
     private static final ConcurrentHashMap<String, Class<?>> classes = new ConcurrentHashMap<>();
     //当前的Js爬虫key
     private volatile String recentKey = "";
+    private static final ConcurrentHashMap<String, Spider> spiderBySite = new ConcurrentHashMap<>();
 
     public static void destroy() {
         for (Spider spider : spiders.values()){
@@ -37,6 +38,7 @@ public class JsLoader {
             spider.destroy();
         }
         spiders.clear();
+        spiderBySite.clear();
         classes.clear();
         recentKey = "";
     }
@@ -118,9 +120,13 @@ public class JsLoader {
         com.github.tvbox.osc.security.ExecutionGuard.require("quickjs");
         com.whl.quickjs.android.QuickJSLoader.init();
         recentKey = key;
-        if (spiders.containsKey(key)){
+        // 按站源+api+ext+jar 缓存：切接口回来同定义复用，ext 变了新建不串源
+        String cacheKey = key + "|" + api + "|" + ext + "|" + jar;
+        Spider cached = spiders.get(cacheKey);
+        if (cached != null){
+            spiderBySite.put(key, cached);
             Log.i("JSLoader", "echo-getSpider cached "+key);
-            return spiders.get(key);
+            return cached;
         }
         Class<?> classLoader = null;
         if (!jar.isEmpty()) {
@@ -135,7 +141,8 @@ public class JsLoader {
             Spider sp = new JsSpider(key, api, classLoader);
             sp.siteKey = key;
             sp.init(App.getInstance(), ext);
-            spiders.put(key, sp);
+            spiders.put(cacheKey, sp);
+            spiderBySite.put(key, sp);
             return sp;
         } catch (Throwable th) {
             LOG.i("echo-getSpider-error "+th.getMessage());
@@ -145,7 +152,7 @@ public class JsLoader {
 
     public Object[] proxyInvoke(Map<String, String> params) {
         try {
-            Spider proxyFun = spiders.get(recentKey);
+            Spider proxyFun = spiderBySite.get(recentKey);
             if (proxyFun != null) {
                 return proxyFun.proxyLocal(params);
             }

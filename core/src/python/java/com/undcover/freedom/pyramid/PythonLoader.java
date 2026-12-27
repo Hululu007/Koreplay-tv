@@ -140,9 +140,10 @@ public class PythonLoader {
             url = jo.optString("ext");
         }
         if (!key.isEmpty() && !url.isEmpty()) {
-            if (spiders.containsKey(key)) {
-                return "";
-            } else {
+            for (String k : spiders.keySet()) {
+                if (k.startsWith(key + "|")) return "";
+            }
+            {
                 return url;
             }
         }
@@ -155,9 +156,11 @@ public class PythonLoader {
 
     public Spider getSpider(String key, String url, String ext) throws Exception {
         if (app == null) throw new Exception("set application first");
-        if (spiders.containsKey(key)) {
+        String cacheKey = key + "|" + url + "|" + ext;
+        Spider cached = spiders.get(cacheKey);
+        if (cached != null) {
             PyLog.d(key + " :缓存加载成功！");
-            return spiders.get(key);
+            return cached;
         }
 
         // 使用ExecutorService来管理线程
@@ -180,7 +183,7 @@ public class PythonLoader {
 
             // 任务成功，缓存并返回
             if (!sp.isLoadSuccess()) return new SpiderNull();
-            spiders.put(key, sp);
+            spiders.put(cacheKey, sp);
             return sp;
         } catch (TimeoutException e) {
             PyLog.e("echo-init方法执行超时");

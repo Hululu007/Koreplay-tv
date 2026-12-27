@@ -1,0 +1,2594 @@
+package com.feiplay.nativeui;
+
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.lifecycle.Observer;
+import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+
+import com.bumptech.glide.Glide;
+import com.github.catvod.crawler.JsLoader;
+import com.github.tvbox.osc.api.ApiConfig;
+import com.github.tvbox.osc.bean.AbsXml;
+import com.github.tvbox.osc.bean.Movie;
+import com.github.tvbox.osc.bean.SourceBean;
+import com.github.tvbox.osc.util.HawkConfig;
+import com.github.tvbox.osc.util.HistoryHelper;
+import com.github.tvbox.osc.viewmodel.SourceViewModel;
+import com.lzy.okgo.OkGo;
+import com.orhanobut.hawk.Hawk;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.OutputStreamWriter;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 原生搜索，照现版 A 的 TV 搜索页补齐：
+ * 左 396dp 拼音首字母键盘（7 列 6 行，删除/清空/空格/搜索，输入小写字母）；
+ * 输入联想（爱奇艺+腾讯公开接口，停手 300ms 防抖，旧请求不盖新建议）；
+ * 无词时右栏是搜索历史 + 热搜（电影/剧集/综艺/少儿 × 榜单A/B/C，点热搜直接搜）；
+ * 搜索多站源并发（6 个起步、3 秒让位、15 秒单源超时，先返回先显示），
+ * 结果左来源栏（全部聚合第一位 + 各站源名/结果数）右海报墙，卡片带站源名，
+ * 点结果进该站源详情；指定搜索源面板（全选/全不选/逐源开关/只搜默认源，
+ * Hawk 键与现版同名 mobile_search_blocked_sources / mobile_search_only_default）。
+ * 焦点全原生 View：开机落键盘 A；键盘最右列右键进联想/来源栏/热搜，
+ * 来源栏左键回键盘原键、右键进海报，海报第一列左键回来源当前行；
+ * 从详情回来回原海报。无模糊无阴影无大动画，列表刷新只刷变化行。
+ */
+public class SearchActivity extends TvActivity {
+    private static final String ALL_SOURCE = "__all__";
+    private static final String BLOCKED_KEY = "mobile_search_blocked_sources";
+    private static final String ONLY_DEFAULT_KEY = "mobile_search_only_default";
+    private static final int RESULT_COLS = 4;
+    private static final int HOT_COLS = 4;
+    private static final int BATCH = 12;
+    private static final long ADVANCE_MS = 1200;
+    private static final long SITE_TIMEOUT_MS = 20000;
+    private static final long SITE_HARD_MS = 60000;
+    private static final String DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+
+    // 键盘照现版 TvKeyboard：7 列，末行空格/搜索各占 2 列。action: 0 输入 1 删除 2 清空 4 空格 5 搜索
+    private static class Key {
+        final String label; final int span; final int action; final boolean primary;
+        Key(String l, int s, int a, boolean p) { label = l; span = s; action = a; primary = p; }
+    }
+    private static final Key[][] KEY_ROWS = buildKeys();
+    private static Key[][] buildKeys() {
+        List<Key[]> rows = new ArrayList<>();
+        String[] lines = {"ABCDEFG", "HIJKLMN", "OPQRSTU", "VWXYZ", "1234567"};
+        for (int i = 0; i < lines.length; i++) {
+            List<Key> row = new ArrayList<>();
+            for (char c : lines[i].toCharArray()) row.add(new Key(String.valueOf(c), 1, 0, false));
+            if (i == 3) { row.add(new Key("删除", 1, 1, false)); row.add(new Key("清空", 1, 2, false)); }
+            rows.add(row.toArray(new Key[0]));
+        }
+        rows.add(new Key[]{new Key("8", 1, 0, false), new Key("9", 1, 0, false),
+                new Key("0", 1, 0, false), new Key("空格", 2, 4, false),
+                new Key("搜索", 2, 5, true)});
+        return rows.toArray(new Key[0][]);
+    }
+
+    private static class ResultItem {
+        final Movie.Video video; final String sourceKey; final String sourceName;
+        ResultItem(Movie.Video v, String k, String n) { video = v; sourceKey = k; sourceName = n; }
+    }
+    private static class Tab {
+        final String key; final String name; int count; boolean loading;
+        Tab(String k, String n) { key = k; name = n; }
+    }
+    private static class HotItem {
+        String title = "", cover = "", pv = "", comment = "", upinfo = "";
+    }
+    private static class HotGroup {
+        final String key, label; final List<HotItem> items;
+        HotGroup(String k, String l, List<HotItem> i) { key = k; label = l; items = i; }
+    }
+    private class SearchTask {
+        final String key, name, word; final int gen;
+        SourceViewModel vm; Observer<AbsXml> observer; boolean done;
+        volatile long execStartMs = 0; // 真正开始跑爬虫的时刻，硬截止从这里算
+        long submitMs = 0;
+        SearchTask(String k, String n, String w, int g) { key = k; name = n; word = w; gen = g; }
+    }
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final StringBuilder input = new StringBuilder();
+    private String keyword = "";
+    private Button lastKeyBtn;
+    private final List<List<Button>> keyBtns = new ArrayList<>();
+    private Button filterBtn;
+    private final List<Button> topBtns = new ArrayList<>();
+    private Button viewBtn;
+    private TextView scopeTv;
+    private int resultViewMode = 0; // 0 网格 1 列表（Hawk mobile_search_view_mode，照现版）
+    private int trendingViewMode = 0; // 0 网格 1 列表 2 紧凑 3 仅标题（照现版）
+
+    private TextView inputTv;
+    private TextView statusTv;
+    private LinearLayout trendingView;
+    private LinearLayout resultsView;
+    private FrameLayout suggestOverlay;
+    private RecyclerView suggestList;
+    private SuggestAdapter suggestAdapter;
+    private final List<String> suggestions = new ArrayList<>();
+    private boolean suggestLoading = false;
+    private int suggestGen = 0;
+    private Runnable suggestRunnable;
+
+    private LinearLayout historyBlock;
+    private RecyclerView historyList;
+    private HistoryAdapter historyAdapter;
+    private List<String> history = new ArrayList<>();
+    private final List<Button> hotCatBtns = new ArrayList<>();
+    private LinearLayout hotGroupRow;
+    private TextView hotCountTv;
+    private TextView hotStatusTv;
+    private RecyclerView hotGrid;
+    private HotAdapter hotAdapter;
+    private int hotCat = 1;
+    private String hotGroupKey = "";
+    private List<HotGroup> hotGroups = new ArrayList<>();
+    private final Map<Integer, List<HotGroup>> hotCache = new HashMap<>();
+    private int hotGen = 0;
+
+    private RecyclerView railList;
+    private RailAdapter railAdapter;
+    private RecyclerView resultGrid;
+    private PosterAdapter posterAdapter;
+    private TextView emptyTv;
+    private final List<Tab> tabs = new ArrayList<>();
+    private String selectedTabKey = ALL_SOURCE;
+    private final Map<String, List<ResultItem>> resultsBySource = new LinkedHashMap<>();
+    private final Map<String, Integer> resultOrder = new HashMap<>();
+    private int orderCounter = 0;
+    private List<ResultItem> aggregated = new ArrayList<>();
+    private boolean searching = false;
+    private int searchGen = 0;
+    private final Set<String> pendingKeys = Collections.synchronizedSet(new HashSet<>());
+    private final ArrayDeque<SearchTask> waiting = new ArrayDeque<>();
+    private final Set<String> startedKeys = new HashSet<>();
+    private final Set<String> releasedKeys = new HashSet<>();
+    private final Set<SearchTask> runningTasks = Collections.synchronizedSet(new HashSet<>());
+    private ThreadPoolExecutor searchExecutor;
+    private ScheduledExecutorService searchScheduler;
+    private int lastPosterPos = -1;
+    private String lastPosterKey = "";
+    private boolean resumedOnce = false;
+    // 限定单源（追剧推荐绑定站源 / action __self_search__ 的 skey，照原版 A
+    // restrictSourceKey）：Intent extra sourceKey 非空时只搜该源，无视屏蔽/只搜默认。
+    private String restrictSourceKey = "";
+    private String restrictSourceName = "";
+    // 离开暂停/回来续搜（照原版 A pauseSearch/resumeSearch）：pendingKeys 保留未搜完的源
+    private boolean searchPaused = false;
+    private final Map<String, String> searchNames = new HashMap<>();
+
+    private boolean warmScheduled = false;
+    private final Runnable warmRunnable = () -> {
+        warmScheduled = false;
+        // 预热 30 源与搜索抢同一把 loader 锁（JsLoader synchronized）：
+        // 搜索进行中绝不预热，首次搜索先按搜索顺序自己冷启动。
+        if (searching || isFinishing() || isDestroyed()) return;
+        try { ApiConfig.get().warmSearchSpiders(); } catch (Throwable ignored) {}
+    };
+    private int railPendingPos = -1;
+    private final Runnable railSelectRunnable = () -> {
+        int pos = railPendingPos;
+        railPendingPos = -1;
+        if (pos >= 0 && pos < tabs.size()
+                && !tabs.get(pos).key.equals(selectedTabKey)) selectTab(pos);
+    };
+
+    private FrameLayout filterOverlay;
+    private RecyclerView filterList;
+    private FilterAdapter filterAdapter;
+    private Button filterAllBtn, filterNoneBtn, filterOnlyBtn;
+    private List<SourceBean> filterSources = new ArrayList<>();
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        buildUi();
+        // 预热延后到空闲时：进页立刻预热 30 源会抢 loader 锁，
+        // 首次搜索排在预热后面只出几个源。带词直搜更不预热。
+        scheduleWarm(12_000);
+        refreshHistory();
+        updateInput();
+        showTrending();
+        loadTrending(false);
+        if (getIntent() != null) {
+            restrictSourceKey = getIntent().getStringExtra("sourceKey");
+            if (TextUtils.isEmpty(restrictSourceKey)) {
+                restrictSourceKey = getIntent().getStringExtra("restrictSourceKey");
+            }
+            if (restrictSourceKey == null) restrictSourceKey = "";
+            restrictSourceName = getIntent().getStringExtra("sourceName");
+            if (restrictSourceName == null) restrictSourceName = "";
+            refreshScope();
+        }
+        String preset = getIntent() == null ? null : getIntent().getStringExtra("keyword");
+        if (!TextUtils.isEmpty(preset)) {
+            // 主页长按封面进来：带片名直接搜全部站源
+            input.setLength(0);
+            input.append(preset.trim());
+            updateInput();
+            doSearch(preset.trim());
+        }
+        if (TextUtils.isEmpty(preset) && !keyBtns.isEmpty() && !keyBtns.get(0).isEmpty()) {
+            lastKeyBtn = keyBtns.get(0).get(0);
+            lastKeyBtn.requestFocus();
+        }
+    }
+
+    private void scheduleWarm(long delayMs) {
+        if (warmScheduled) return;
+        warmScheduled = true;
+        main.postDelayed(warmRunnable, delayMs);
+    }
+
+    private void cancelWarm() {
+        warmScheduled = false;
+        main.removeCallbacks(warmRunnable);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!resumedOnce) { resumedOnce = true; return; }
+        resumeSearch();
+        // 从详情回来回原海报（按站源+编号找，找不到退原下标）
+        if (lastPosterPos >= 0 && posterAdapter.getItemCount() > 0
+                && resultsView.getVisibility() == View.VISIBLE) {
+            int pos = lastPosterPos;
+            if (!lastPosterKey.isEmpty()) {
+                for (int i = 0; i < posterAdapter.items.size(); i++) {
+                    ResultItem it = posterAdapter.items.get(i);
+                    if ((it.sourceKey + "|" + it.video.id).equals(lastPosterKey)) { pos = i; break; }
+                }
+            }
+            final int target = Math.min(pos, posterAdapter.getItemCount() - 1);
+            resultGrid.post(() -> Ui.focusGridItem(resultGrid, target));
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        // 离开搜索页（进详情等）暂停未搜完的源，回来续搜；真退出走 onDestroy 全取消
+        if (!isFinishing()) pauseSearch();
+        super.onPause();
+    }
+
+    /** 暂停：停运行时与网络，保留 pendingKeys/已出结果，迟到回包按 gen 丢弃。 */
+    private void pauseSearch() {
+        if (searchPaused || !searching || pendingKeys.isEmpty()) return;
+        searchPaused = true;
+        searching = false;
+        stopSearchRuntime(false, false);
+        if (!tabs.isEmpty()) {
+            tabs.get(0).loading = false;
+            refreshRailRow(0);
+        }
+        statusTv.setText("搜索已暂停，回来继续搜「" + keyword + "」（还剩 "
+                + pendingKeys.size() + " 个站源）。");
+    }
+
+    /** 回来续搜：未搜完的源重新排队，已出结果保留不重搜。 */
+    private void resumeSearch() {
+        if (!searchPaused) return;
+        searchPaused = false;
+        List<String> keys = new ArrayList<>(pendingKeys);
+        if (keys.isEmpty() || TextUtils.isEmpty(keyword)) {
+            searching = false;
+            updateResultStatus();
+            return;
+        }
+        final int gen = ++searchGen;
+        synchronized (waiting) {
+            waiting.clear();
+            for (String key : keys) {
+                String name = searchNames.containsKey(key) ? searchNames.get(key) : key;
+                waiting.add(new SearchTask(key, name, keyword, gen));
+            }
+        }
+        startedKeys.clear();
+        releasedKeys.clear();
+        searching = true;
+        if (!tabs.isEmpty()) {
+            tabs.get(0).loading = true;
+            refreshRailRow(0);
+        }
+        statusTv.setText("继续搜索「" + keyword + "」：还剩 " + keys.size() + " 个站源…");
+        ensureSearchRuntime();
+        for (int i = 0; i < BATCH; i++) {
+            if (!startNextTask(gen)) break;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelWarm();
+        main.removeCallbacks(railSelectRunnable);
+        stopSearchRuntime(true, true);
+        suggestGen++;
+        hotGen++;
+        super.onDestroy();
+    }
+
+    // ------------------------------------------------------------ 界面
+    private void buildUi() {
+        resultViewMode = Hawk.get("mobile_search_view_mode", 0);
+        trendingViewMode = Hawk.get("mobile_trending_view_mode", 0);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.BG);
+        int pad = Ui.dp(this, Ui.EDGE_DP);
+        root.setPadding(pad, Ui.dp(this, 10), pad, Ui.dp(this, 14));
+
+        // 顶栏照现版：返回 | 输入框 | 改词 | 指定搜索源 | 搜索 | 视图切换
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        Button backBtn = Ui.capsule(this, "返回");
+        backBtn.setOnClickListener(v -> finish());
+        topBar.addView(backBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40)));
+        topBtns.add(backBtn);
+        inputTv = Ui.text(this, "", 17, Ui.TEXT);
+        inputTv.setSingleLine(true);
+        inputTv.setEllipsize(TextUtils.TruncateAt.START);
+        inputTv.setGravity(Gravity.CENTER_VERTICAL);
+        inputTv.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(0,
+                Ui.dp(this, 42), 1f);
+        inputLp.leftMargin = Ui.dp(this, 12);
+        topBar.addView(inputTv, inputLp);
+        Button editBtn = Ui.capsule(this, "改词");
+        editBtn.setOnClickListener(v -> backToKeyboard());
+        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40));
+        editLp.leftMargin = Ui.dp(this, 8);
+        topBar.addView(editBtn, editLp);
+        topBtns.add(editBtn);
+        filterBtn = Ui.capsule(this, "指定搜索源");
+        filterBtn.setOnClickListener(v -> openFilter());
+        LinearLayout.LayoutParams filterLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40));
+        filterLp.leftMargin = Ui.dp(this, 8);
+        topBar.addView(filterBtn, filterLp);
+        topBtns.add(filterBtn);
+        Button searchBtn = Ui.capsule(this, "搜索");
+        searchBtn.setTextColor(Ui.capsuleTextColor(Ui.PINK));
+        searchBtn.setOnClickListener(v -> doSearch(input.toString().trim()));
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40));
+        searchLp.leftMargin = Ui.dp(this, 8);
+        topBar.addView(searchBtn, searchLp);
+        topBtns.add(searchBtn);
+        viewBtn = Ui.capsule(this, resultViewMode == 0 ? "列表视图" : "网格视图");
+        viewBtn.setOnClickListener(v -> toggleResultViewMode());
+        LinearLayout.LayoutParams viewLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40));
+        viewLp.leftMargin = Ui.dp(this, 8);
+        topBar.addView(viewBtn, viewLp);
+        topBtns.add(viewBtn);
+        root.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50)));
+
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.HORIZONTAL);
+
+        // 左：拼音键盘面板 396dp（照现版）
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.setBackground(panelBg());
+        left.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        for (int r = 0; r < KEY_ROWS.length; r++) {
+            LinearLayout rowView = new LinearLayout(this);
+            rowView.setOrientation(LinearLayout.HORIZONTAL);
+            List<Button> rowBtns = new ArrayList<>();
+            for (int c = 0; c < KEY_ROWS[r].length; c++) {
+                Key k = KEY_ROWS[r][c];
+                Button b = Ui.capsule(this, k.label);
+                b.setBackground(Ui.keyBg(this, k.primary));
+                b.setTextSize(Ui.sp(this, k.label.length() > 1 ? 15 : 18));
+                b.setPadding(0, 0, 0, 0);
+                // 键高照原版上限 48dp（原 72dp 把键拉成竖长椭圆）
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, Ui.dp(this, 48), k.span);
+                if (c > 0) lp.leftMargin = Ui.dp(this, 6);
+                rowView.addView(b, lp);
+                rowBtns.add(b);
+                b.setOnClickListener(v -> onKey(k));
+                b.setOnFocusChangeListener((v, focused) -> {
+                    if (focused) lastKeyBtn = b;
+                });
+            }
+            keyBtns.add(rowBtns);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rowLp.topMargin = Ui.dp(this, r == 0 ? 0 : 6);
+            left.addView(rowView, rowLp);
+        }
+        scopeTv = Ui.text(this, "", 13, Ui.MUTED);
+        LinearLayout.LayoutParams scopeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        scopeLp.topMargin = Ui.dp(this, 14);
+        left.addView(scopeTv, scopeLp);
+        TextView hint = Ui.text(this, "键盘最右列右键进来源栏/热搜 · 来源栏左键回键盘、右键进海报", 12, Ui.MUTED);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = Ui.dp(this, 6);
+        left.addView(hint, hintLp);
+        body.addView(left, new LinearLayout.LayoutParams(Ui.dp(this, 396),
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 右：状态 + 热搜/结果 + 联想浮层 + 指定搜索源浮层
+        FrameLayout rightWrap = new FrameLayout(this);
+        LinearLayout right = new LinearLayout(this);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setBackground(panelBg());
+        right.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        statusTv = Ui.text(this, "输入片名首字母，右侧出联想；按「搜索」搜全部站源。", 14, Ui.MUTED);
+        statusTv.setSingleLine(true);
+        statusTv.setEllipsize(TextUtils.TruncateAt.END);
+        right.addView(statusTv);
+        FrameLayout content = new FrameLayout(this);
+        LinearLayout.LayoutParams contentLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        contentLp.topMargin = Ui.dp(this, 8);
+        right.addView(content, contentLp);
+
+        trendingView = buildTrending();
+        content.addView(trendingView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        resultsView = buildResults();
+        resultsView.setVisibility(View.GONE);
+        content.addView(resultsView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        suggestOverlay = buildSuggest();
+        suggestOverlay.setVisibility(View.GONE);
+        FrameLayout.LayoutParams sugLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sugLp.topMargin = Ui.dp(this, 34);
+        rightWrap.addView(right, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rightWrap.addView(suggestOverlay, sugLp);
+
+        filterOverlay = buildFilter();
+        filterOverlay.setVisibility(View.GONE);
+        rightWrap.addView(filterOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        rightLp.leftMargin = Ui.dp(this, 14);
+        body.addView(rightWrap, rightLp);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        bodyLp.topMargin = Ui.dp(this, 8);
+        root.addView(body, bodyLp);
+        setContentView(root);
+        refreshScope();
+    }
+
+    private void refreshScope() {
+        if (scopeTv == null) return;
+        if (!TextUtils.isEmpty(restrictSourceKey)) {
+            String name = restrictSourceName;
+            if (TextUtils.isEmpty(name)) {
+                try {
+                    SourceBean bean = ApiConfig.get().getSource(restrictSourceKey);
+                    if (bean != null && !TextUtils.isEmpty(bean.getName())) name = bean.getName();
+                } catch (Throwable ignored) {}
+            }
+            scopeTv.setText("当前只搜索：" + (TextUtils.isEmpty(name) ? restrictSourceKey : name));
+            return;
+        }
+        boolean only = Hawk.get(ONLY_DEFAULT_KEY, false);
+        if (only) {
+            SourceBean home = ApiConfig.get().getHomeSourceBean();
+            String name = home == null || TextUtils.isEmpty(home.getName())
+                    ? "默认源" : home.getName();
+            scopeTv.setText("当前只搜索：" + name);
+        } else {
+            int blocked = blockedSources().size();
+            scopeTv.setText(blocked > 0
+                    ? "搜索全部站源（已屏蔽 " + blocked + " 个，指定搜索源里改）"
+                    : "搜索全部站源");
+        }
+    }
+
+    private void toggleResultViewMode() {
+        resultViewMode = resultViewMode == 0 ? 1 : 0;
+        Hawk.put("mobile_search_view_mode", resultViewMode);
+        viewBtn.setText(resultViewMode == 0 ? "列表视图" : "网格视图");
+        applyResultLayout();
+        posterAdapter.notifyDataSetChanged();
+    }
+
+    private int resultCols() { return resultViewMode == 0 ? RESULT_COLS : 1; }
+
+    private void applyResultLayout() {
+        if (resultGrid == null) return;
+        resultGrid.setLayoutManager(resultViewMode == 0
+                ? new GridLayoutManager(this, RESULT_COLS)
+                : new LinearLayoutManager(this));
+    }
+
+    private GradientDrawable panelBg() {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(Color.parseColor("#12161D"));
+        d.setCornerRadius(Ui.dp(this, 18));
+        d.setStroke(Ui.dp(this, 1), Color.parseColor("#2C3542"));
+        return d;
+    }
+
+    private LinearLayout buildTrending() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        historyBlock = new LinearLayout(this);
+        historyBlock.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout histHead = new LinearLayout(this);
+        histHead.setOrientation(LinearLayout.HORIZONTAL);
+        histHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView histTitle = Ui.text(this, "搜索历史", 16, Ui.TEXT);
+        histTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        histHead.addView(histTitle, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button clearHist = Ui.capsule(this, "清空");
+        clearHist.setTextSize(Ui.sp(this, 13));
+        clearHist.setOnClickListener(v -> {
+            HistoryHelper.clearSearchHistory();
+            refreshHistory();
+            if (lastKeyBtn != null) lastKeyBtn.requestFocus();
+        });
+        histHead.addView(clearHist, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 34)));
+        historyBlock.addView(histHead);
+        historyList = new RecyclerView(this);
+        historyList.setLayoutManager(new LinearLayoutManager(this,
+                LinearLayoutManager.HORIZONTAL, false));
+        Ui.tune(historyList);
+        historyAdapter = new HistoryAdapter();
+        historyList.setAdapter(historyAdapter);
+        LinearLayout.LayoutParams histLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        histLp.topMargin = Ui.dp(this, 6);
+        historyBlock.addView(historyList, histLp);
+        col.addView(historyBlock);
+
+        LinearLayout hotHead = new LinearLayout(this);
+        hotHead.setOrientation(LinearLayout.HORIZONTAL);
+        hotHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView hotTitle = Ui.text(this, "热搜", 18, Ui.TEXT);
+        hotTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        hotHead.addView(hotTitle);
+        String[] cats = {"电影", "剧集", "综艺", "少儿"};
+        for (int i = 0; i < cats.length; i++) {
+            final int cat = i + 1;
+            Button b = Ui.capsule(this, cats[i]);
+            b.setTextSize(Ui.sp(this, 14));
+            b.setOnClickListener(v -> selectHotCat(cat));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 36));
+            lp.leftMargin = Ui.dp(this, 10);
+            hotHead.addView(b, lp);
+            hotCatBtns.add(b);
+        }
+        Button hotViewBtn = Ui.capsule(this, trendingViewLabel());
+        hotViewBtn.setTextSize(Ui.sp(this, 13));
+        hotViewBtn.setOnClickListener(v -> {
+            trendingViewMode = (trendingViewMode + 1) % 4;
+            Hawk.put("mobile_trending_view_mode", trendingViewMode);
+            hotViewBtn.setText(trendingViewLabel());
+            applyHotLayout();
+            hotAdapter.notifyDataSetChanged();
+        });
+        LinearLayout.LayoutParams hotViewLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 36));
+        hotViewLp.leftMargin = Ui.dp(this, 10);
+        hotHead.addView(hotViewBtn, hotViewLp);
+        hotCountTv = Ui.text(this, "", 13, Ui.MUTED);
+        LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        countLp.leftMargin = Ui.dp(this, 12);
+        hotHead.addView(hotCountTv, countLp);
+        LinearLayout.LayoutParams hotHeadLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hotHeadLp.topMargin = Ui.dp(this, 14);
+        col.addView(hotHead, hotHeadLp);
+
+        hotGroupRow = new LinearLayout(this);
+        hotGroupRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        groupLp.topMargin = Ui.dp(this, 8);
+        col.addView(hotGroupRow, groupLp);
+
+        FrameLayout hotArea = new FrameLayout(this);
+        hotGrid = new RecyclerView(this);
+        hotGrid.setLayoutManager(trendingViewMode == 0
+                ? new GridLayoutManager(this, HOT_COLS) : new LinearLayoutManager(this));
+        Ui.tune(hotGrid);
+        hotGrid.setHasFixedSize(true);
+        hotAdapter = new HotAdapter();
+        hotGrid.setAdapter(hotAdapter);
+        hotArea.addView(hotGrid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        hotStatusTv = Ui.text(this, "热搜加载中…", 15, Ui.MUTED);
+        hotStatusTv.setGravity(Gravity.CENTER);
+        hotArea.addView(hotStatusTv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams areaLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        areaLp.topMargin = Ui.dp(this, 8);
+        col.addView(hotArea, areaLp);
+        return col;
+    }
+
+    private LinearLayout buildResults() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout railCol = new LinearLayout(this);
+        railCol.setOrientation(LinearLayout.VERTICAL);
+        TextView railTitle = Ui.text(this, "站源", 14, Ui.TEXT);
+        railTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        railCol.addView(railTitle);
+        railList = new RecyclerView(this);
+        railList.setLayoutManager(new LinearLayoutManager(this));
+        Ui.tune(railList);
+        railAdapter = new RailAdapter();
+        railList.setAdapter(railAdapter);
+        LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        railLp.topMargin = Ui.dp(this, 6);
+        railCol.addView(railList, railLp);
+        row.addView(railCol, new LinearLayout.LayoutParams(Ui.dp(this, 176),
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout area = new FrameLayout(this);
+        resultGrid = new RecyclerView(this);
+        resultGrid.setLayoutManager(resultViewMode == 0
+                ? new GridLayoutManager(this, RESULT_COLS) : new LinearLayoutManager(this));
+        Ui.tune(resultGrid);
+        resultGrid.setHasFixedSize(true);
+        posterAdapter = new PosterAdapter();
+        resultGrid.setAdapter(posterAdapter);
+        area.addView(resultGrid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        emptyTv = Ui.text(this, "", 15, Ui.MUTED);
+        emptyTv.setGravity(Gravity.CENTER);
+        area.addView(emptyTv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams areaLp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        areaLp.leftMargin = Ui.dp(this, 12);
+        row.addView(area, areaLp);
+        return row;
+    }
+
+    private FrameLayout buildSuggest() {
+        FrameLayout wrap = new FrameLayout(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#1B2436"));
+        bg.setCornerRadius(Ui.dp(this, 14));
+        bg.setStroke(Ui.dp(this, 1), Color.parseColor("#2C3542"));
+        panel.setBackground(bg);
+        panel.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
+        TextView head = Ui.text(this, "联想", 13, Ui.MUTED);
+        panel.addView(head);
+        suggestList = new RecyclerView(this);
+        suggestList.setLayoutManager(new LinearLayoutManager(this));
+        Ui.tune(suggestList);
+        suggestAdapter = new SuggestAdapter();
+        suggestList.setAdapter(suggestAdapter);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 360));
+        lp.topMargin = Ui.dp(this, 4);
+        panel.addView(suggestList, lp);
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 420), ViewGroup.LayoutParams.WRAP_CONTENT);
+        panelLp.leftMargin = Ui.dp(this, 16);
+        wrap.addView(panel, panelLp);
+        return wrap;
+    }
+
+    private FrameLayout buildFilter() {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setBackgroundColor(Color.argb(190, 0, 0, 0));
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(panelBg());
+        panel.setPadding(Ui.dp(this, 18), Ui.dp(this, 14), Ui.dp(this, 18), Ui.dp(this, 14));
+        TextView title = Ui.text(this, "指定搜索源", 18, Ui.TEXT);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        panel.addView(title);
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterAllBtn = Ui.capsule(this, "全选");
+        filterAllBtn.setOnClickListener(v -> setAllBlocked(false));
+        filterNoneBtn = Ui.capsule(this, "全不选");
+        filterNoneBtn.setOnClickListener(v -> setAllBlocked(true));
+        filterOnlyBtn = Ui.capsule(this, "");
+        filterOnlyBtn.setOnClickListener(v -> {
+            boolean cur = Hawk.get(ONLY_DEFAULT_KEY, false);
+            Hawk.put(ONLY_DEFAULT_KEY, !cur);
+            refreshFilterOnly();
+        });
+        btnRow.addView(filterAllBtn, new LinearLayout.LayoutParams(0, Ui.dp(this, 40), 1f));
+        LinearLayout.LayoutParams noneLp = new LinearLayout.LayoutParams(0, Ui.dp(this, 40), 1f);
+        noneLp.leftMargin = Ui.dp(this, 10);
+        btnRow.addView(filterNoneBtn, noneLp);
+        LinearLayout.LayoutParams onlyLp = new LinearLayout.LayoutParams(0, Ui.dp(this, 40), 1.4f);
+        onlyLp.leftMargin = Ui.dp(this, 10);
+        btnRow.addView(filterOnlyBtn, onlyLp);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnRowLp.topMargin = Ui.dp(this, 12);
+        panel.addView(btnRow, btnRowLp);
+        filterList = new RecyclerView(this);
+        filterList.setLayoutManager(new LinearLayoutManager(this));
+        Ui.tune(filterList);
+        filterAdapter = new FilterAdapter();
+        filterList.setAdapter(filterAdapter);
+        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        listLp.topMargin = Ui.dp(this, 10);
+        panel.addView(filterList, listLp);
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 520), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        panelLp.topMargin = Ui.dp(this, 20);
+        panelLp.bottomMargin = Ui.dp(this, 20);
+        wrap.addView(panel, panelLp);
+        return wrap;
+    }
+
+    // ------------------------------------------------------------ 输入与联想
+    private void updateInput() {
+        if (input.length() == 0) {
+            inputTv.setText("搜索视频…（片名首字母）");
+            inputTv.setTextColor(Ui.MUTED);
+        } else {
+            inputTv.setText(input.toString());
+            inputTv.setTextColor(Ui.TEXT);
+        }
+    }
+
+    private void onKey(Key k) {
+        switch (k.action) {
+            case 0:
+                input.append(k.label.toLowerCase());
+                updateInput();
+                scheduleSuggest();
+                break;
+            case 1:
+                if (input.length() > 0) input.deleteCharAt(input.length() - 1);
+                updateInput();
+                scheduleSuggest();
+                break;
+            case 2:
+                clearInput();
+                break;
+            case 4:
+                if (input.length() > 0 && input.charAt(input.length() - 1) != ' ') {
+                    input.append(' ');
+                    updateInput();
+                    scheduleSuggest();
+                }
+                break;
+            case 5:
+                doSearch(input.toString().trim());
+                break;
+        }
+    }
+
+    private void clearInput() {
+        input.setLength(0);
+        keyword = "";
+        updateInput();
+        hideSuggest();
+        cancelSearchRuntime();
+        searchPaused = false;
+        searching = false;
+        showTrending();
+        statusTv.setText("输入片名首字母，右侧出联想；按「搜索」搜全部站源。");
+    }
+
+    private void scheduleSuggest() {
+        String text = input.toString().trim();
+        if (suggestRunnable != null) main.removeCallbacks(suggestRunnable);
+        if (text.isEmpty()) {
+            hideSuggest();
+            return;
+        }
+        final int gen = ++suggestGen;
+        suggestRunnable = () -> fetchSuggest(text, gen);
+        main.postDelayed(suggestRunnable, 300);
+    }
+
+    private void hideSuggest() {
+        suggestGen++;
+        if (suggestRunnable != null) main.removeCallbacks(suggestRunnable);
+        suggestions.clear();
+        suggestLoading = false;
+        suggestAdapter.notifyDataSetChanged();
+        suggestOverlay.setVisibility(View.GONE);
+    }
+
+    /** 联想照现版：爱奇艺 + 腾讯视频两个公开接口并发，合并去重取 15。 */
+    private void fetchSuggest(String word, int gen) {
+        suggestLoading = true;
+        suggestOverlay.setVisibility(View.VISIBLE);
+        suggestAdapter.notifyDataSetChanged();
+        new Thread(() -> {
+            LinkedHashSet<String> merged = new LinkedHashSet<>();
+            Thread t1 = new Thread(() -> {
+                List<String> r = fetchIqiyiSuggest(word);
+                synchronized (merged) { merged.addAll(r); }
+            });
+            Thread t2 = new Thread(() -> {
+                List<String> r = fetchTencentSuggest(word);
+                synchronized (merged) { merged.addAll(r); }
+            });
+            t1.start(); t2.start();
+            try { t1.join(6000); t2.join(6000); } catch (InterruptedException ignored) {}
+            List<String> out = new ArrayList<>(merged);
+            if (out.size() > 15) out = out.subList(0, 15);
+            final List<String> result = out;
+            main.post(() -> {
+                if (gen != suggestGen) return; // 旧请求不盖新建议
+                if (!word.equals(input.toString().trim())) return;
+                suggestLoading = false;
+                suggestions.clear();
+                suggestions.addAll(result);
+                suggestAdapter.notifyDataSetChanged();
+                suggestOverlay.setVisibility(
+                        suggestions.isEmpty() ? View.GONE : View.VISIBLE);
+            });
+        }, "search-suggest").start();
+    }
+
+    private List<String> fetchIqiyiSuggest(String word) {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONObject json = httpGetJson(
+                    "https://suggest.video.iqiyi.com/?if=mobile&key=" + urlEncode(word),
+                    null, DESKTOP_UA);
+            if (json == null || !"A00000".equals(json.optString("code"))) return out;
+            JSONArray data = json.optJSONArray("data");
+            if (data == null) return out;
+            for (int i = 0; i < data.length(); i++) {
+                String name = data.optJSONObject(i) == null ? ""
+                        : data.optJSONObject(i).optString("name");
+                if (!name.isEmpty()) out.add(name);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private List<String> fetchTencentSuggest(String word) {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONObject json = httpGetJson(
+                    "https://tv.aiseet.atianqi.com/i-tvbin/qtv_video/search/get_search_smart_box"
+                            + "?format=json&page_num=0&page_size=20&key=" + urlEncode(word),
+                    null, DESKTOP_UA);
+            if (json == null) return out;
+            JSONObject result = json.optJSONObject("result");
+            if (result == null || result.optInt("ret", -1) != 0) return out;
+            JSONArray vec = json.optJSONObject("data") == null ? null
+                    : json.optJSONObject("data").optJSONObject("search_data") == null ? null
+                    : json.optJSONObject("data").optJSONObject("search_data")
+                            .optJSONArray("vecGroupData");
+            if (vec == null || vec.length() == 0) return out;
+            JSONArray group = vec.optJSONObject(0) == null ? null
+                    : vec.optJSONObject(0).optJSONArray("group_data");
+            if (group == null) return out;
+            for (int i = 0; i < group.length(); i++) {
+                JSONObject cell = group.optJSONObject(i) == null ? null
+                        : group.optJSONObject(i).optJSONObject("cell_info");
+                String title = cell == null ? "" : cell.optString("title")
+                        .replaceAll("</?hl>", "");
+                if (!title.isEmpty()) out.add(title);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    // ------------------------------------------------------------ 历史与热搜
+    private void refreshHistory() {
+        ArrayList<String> saved = Hawk.get(HawkConfig.SEARCH_HISTORY, new ArrayList<String>());
+        history = saved == null ? new ArrayList<>() : new ArrayList<>(saved);
+        historyAdapter.notifyDataSetChanged();
+        historyBlock.setVisibility(history.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    private void showTrending() {
+        trendingView.setVisibility(View.VISIBLE);
+        resultsView.setVisibility(View.GONE);
+    }
+
+    private String trendingViewLabel() {
+        switch (trendingViewMode) {
+            case 1: return "列表";
+            case 2: return "紧凑";
+            case 3: return "仅标题";
+            default: return "网格";
+        }
+    }
+
+    private int hotCols() { return trendingViewMode == 0 ? HOT_COLS : 1; }
+
+    private void applyHotLayout() {
+        if (hotGrid == null) return;
+        hotGrid.setLayoutManager(trendingViewMode == 0
+                ? new GridLayoutManager(this, HOT_COLS) : new LinearLayoutManager(this));
+    }
+
+    private void selectHotCat(int cat) {
+        if (hotCat == cat && !hotGroups.isEmpty()) return;
+        hotCat = cat;
+        loadTrending(false);
+    }
+
+    private void refreshHotCatBtns() {
+        for (int i = 0; i < hotCatBtns.size(); i++) {
+            hotCatBtns.get(i).setTextColor(Ui.capsuleTextColor(
+                    hotCat == i + 1 ? Ui.PINK : Ui.TEXT));
+        }
+    }
+
+    private void loadTrending(boolean force) {
+        refreshHotCatBtns();
+        final int cat = hotCat;
+        final int gen = ++hotGen;
+        List<HotGroup> cached = force ? null : hotCache.get(cat);
+        if (cached != null && !cached.isEmpty()) {
+            applyTrending(cached);
+            return;
+        }
+        hotStatusTv.setText("热搜加载中…");
+        hotStatusTv.setVisibility(View.VISIBLE);
+        new Thread(() -> {
+            List<HotGroup> groups = fetchTrending(cat);
+            main.post(() -> {
+                if (gen != hotGen || cat != hotCat) return;
+                if (!groups.isEmpty()) hotCache.put(cat, groups);
+                applyTrending(groups);
+            });
+        }, "search-trending").start();
+    }
+
+    private void applyTrending(List<HotGroup> groups) {
+        hotGroups = groups == null ? new ArrayList<>() : groups;
+        boolean keep = false;
+        for (HotGroup g : hotGroups) if (g.key.equals(hotGroupKey)) keep = true;
+        if (!keep) hotGroupKey = hotGroups.isEmpty() ? "" : hotGroups.get(0).key;
+        hotGroupRow.removeAllViews();
+        for (HotGroup g : hotGroups) {
+            Button b = Ui.capsule(this, g.label);
+            b.setTextSize(Ui.sp(this, 13));
+            b.setTextColor(Ui.capsuleTextColor(
+                    g.key.equals(hotGroupKey) ? Ui.PINK : Ui.TEXT));
+            b.setOnClickListener(v -> {
+                hotGroupKey = g.key;
+                applyTrending(hotGroups);
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 34));
+            if (hotGroupRow.getChildCount() > 0) lp.leftMargin = Ui.dp(this, 8);
+            hotGroupRow.addView(b, lp);
+        }
+        List<HotItem> items = currentHotItems();
+        hotAdapter.setItems(items);
+        hotCountTv.setText(items.isEmpty() ? "" : items.size() + " 项");
+        if (items.isEmpty()) {
+            hotStatusTv.setText("热搜加载失败，检查网络后切个分类重试");
+            hotStatusTv.setVisibility(View.VISIBLE);
+        } else {
+            hotStatusTv.setVisibility(View.GONE);
+        }
+    }
+
+    private List<HotItem> currentHotItems() {
+        for (HotGroup g : hotGroups) if (g.key.equals(hotGroupKey)) return g.items;
+        return hotGroups.isEmpty() ? new ArrayList<>() : hotGroups.get(0).items;
+    }
+
+    /** 热榜照现版三源：komect/豆瓣/夸克 → 榜单A/B/C，每榜取 60。 */
+    private List<HotGroup> fetchTrending(int cat) {
+        List<HotGroup> out = new ArrayList<>();
+        List<HotItem> a = fetchKomect(cat);
+        if (!a.isEmpty()) out.add(new HotGroup("alpha", "榜单A", cap60(a)));
+        List<HotItem> b = fetchDouban(cat);
+        if (!b.isEmpty()) out.add(new HotGroup("beta", "榜单B", cap60(b)));
+        List<HotItem> c = fetchQuark(cat);
+        if (!c.isEmpty()) out.add(new HotGroup("gamma", "榜单C", cap60(c)));
+        return out;
+    }
+
+    private List<HotItem> cap60(List<HotItem> list) {
+        return list.size() > 60 ? new ArrayList<>(list.subList(0, 60)) : list;
+    }
+
+    private String catLabel(int cat) {
+        switch (cat) {
+            case 1: return "电影";
+            case 2: return "剧集";
+            case 3: return "综艺";
+            case 4: return "少儿";
+            default: return "";
+        }
+    }
+
+    private List<HotItem> fetchKomect(int cat) {
+        List<HotItem> out = new ArrayList<>();
+        String type;
+        switch (cat) {
+            case 1: type = "电影"; break;
+            case 2: type = "电视剧"; break;
+            case 3: type = "综艺"; break;
+            case 4: type = "少儿"; break;
+            default: return out;
+        }
+        try {
+            JSONObject body = new JSONObject();
+            body.put("openId", "111");
+            body.put("provCode", "42");
+            body.put("licensedParty", "未来电视");
+            body.put("deviceType", "502090");
+            body.put("contentTypeIndexs", new JSONArray().put(new JSONObject()
+                    .put("contentType", type).put("pageNum", 1).put("pageSize", 20)));
+            Map<String, String> headers = new HashMap<>();
+            headers.put("auth", "3637df52d98ce8815fe47bbe49fe6459");
+            headers.put("Origin", "https://msi.nsoap.komect.com");
+            headers.put("Referer", "https://msi.nsoap.komect.com/minitvH5/index.html");
+            headers.put("channelId", "H5");
+            JSONObject json = httpPostJson(
+                    "https://msi.nsoap.komect.com/msi/cbiz/dp/contentInfo/homePage/list",
+                    body.toString(), headers);
+            if (json == null || json.optInt("recode", 0) != 1) return out;
+            JSONArray items = json.optJSONObject("data") == null ? null
+                    : json.optJSONObject("data").optJSONArray("items");
+            if (items == null || items.length() == 0) return out;
+            JSONArray list = items.optJSONObject(0) == null ? null
+                    : items.optJSONObject(0).optJSONArray("contentInfoList");
+            if (list == null) return out;
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject raw = list.optJSONObject(i);
+                if (raw == null) continue;
+                String title = raw.optString("dpContentName");
+                if (title.isEmpty()) continue;
+                HotItem item = new HotItem();
+                item.title = title;
+                item.cover = raw.optString("dpContentPicUrl");
+                item.pv = formatStat("播放", raw.optDouble("dpPlayCount", 0));
+                item.comment = raw.optString("dpContentShortDesc");
+                item.upinfo = catLabel(cat) + "热榜";
+                out.add(item);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private List<HotItem> fetchDouban(int cat) {
+        List<HotItem> out = new ArrayList<>();
+        String type;
+        switch (cat) {
+            case 1: type = "movie_showing"; break;
+            case 2: type = "tv_hot"; break;
+            case 3: type = "tv_variety_show"; break;
+            default: return out;
+        }
+        try {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Referer", "https://movie.douban.com");
+            JSONObject json = httpGetJson(
+                    "https://m.douban.com/rexxar/api/v2/subject_collection/" + type
+                            + "/items?start=0&count=20", headers, DESKTOP_UA);
+            if (json == null) return out;
+            JSONArray items = json.optJSONArray("subject_collection_items");
+            if (items == null) return out;
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject raw = items.optJSONObject(i);
+                if (raw == null) continue;
+                String title = raw.optString("title");
+                if (title.isEmpty()) continue;
+                HotItem item = new HotItem();
+                item.title = title;
+                JSONObject cover = raw.optJSONObject("cover");
+                JSONObject pic = raw.optJSONObject("pic");
+                item.cover = cover == null ? "" : cover.optString("url");
+                if (item.cover.isEmpty() && pic != null) item.cover = pic.optString("large");
+                if (item.cover.isEmpty() && pic != null) item.cover = pic.optString("normal");
+                JSONObject rating = raw.optJSONObject("rating");
+                double value = rating == null ? 0 : rating.optDouble("value", 0);
+                double count = rating == null ? 0 : rating.optDouble("count", 0);
+                item.pv = value > 0 ? "豆瓣 " + trimZeros(value) : formatStat("热度", count);
+                item.comment = raw.optString("card_subtitle");
+                item.upinfo = catLabel(cat) + "热榜";
+                out.add(item);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private List<HotItem> fetchQuark(int cat) {
+        List<HotItem> out = new ArrayList<>();
+        String channel;
+        switch (cat) {
+            case 1: channel = "电影"; break;
+            case 2: channel = "电视剧"; break;
+            case 3: channel = "综艺"; break;
+            default: return out;
+        }
+        try {
+            String query = "method=yingshi_list.getData&q=default&hit=20"
+                    + "&fi_channel=" + urlEncode(channel)
+                    + "&vendor=100002&belong=other&start=1"
+                    + "&fi_rank_type=" + urlEncode("最新")
+                    + "&fi_cate=" + urlEncode("全部")
+                    + "&fi_area=" + urlEncode("全部")
+                    + "&fi_year=" + urlEncode("全部")
+                    + "&second_tag=true&_=" + System.currentTimeMillis();
+            JSONObject json = httpGetJson("https://quark.sm.cn/api/rest?" + query, null, null);
+            if (json == null) return out;
+            JSONArray items = json.optJSONArray("item");
+            if (items == null) return out;
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject raw = items.optJSONObject(i);
+                if (raw == null) continue;
+                String title = raw.optString("title");
+                if (title.isEmpty()) continue;
+                HotItem item = new HotItem();
+                item.title = title;
+                item.cover = raw.optString("src");
+                item.pv = formatStat("热度", raw.optDouble("hot_score", 0));
+                item.comment = raw.optString("episode_count");
+                item.upinfo = catLabel(cat) + "热榜";
+                out.add(item);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private String formatStat(String prefix, double value) {
+        if (value <= 0) return "";
+        String text;
+        if (value >= 1e8) text = trimZeros(value / 1e8) + "亿";
+        else if (value >= 1e4) text = trimZeros(value / 1e4) + "万";
+        else text = trimZeros(value);
+        return prefix + " " + text;
+    }
+
+    private String trimZeros(double value) {
+        double rounded = Math.round(value * 10) / 10.0;
+        return rounded == (long) rounded ? String.valueOf((long) rounded)
+                : String.valueOf(rounded);
+    }
+
+    // ------------------------------------------------------------ 多站源搜索
+    private Set<String> blockedCache;
+
+    private Set<String> blockedSources() {
+        // 过滤行绑格每格都调：缓存集合，切换时同步更新缓存再落盘，
+        // 不再每格 Hawk.get 反序列化 + new HashSet。
+        if (blockedCache == null) {
+            ArrayList<String> saved = Hawk.get(BLOCKED_KEY, new ArrayList<String>());
+            blockedCache = saved == null ? new HashSet<>() : new HashSet<>(saved);
+        }
+        return blockedCache;
+    }
+
+    private List<SourceBean> searchableSources() {
+        List<SourceBean> out = new ArrayList<>();
+        try {
+            for (SourceBean bean : ApiConfig.get().getSourceBeanList()) {
+                if (bean.getHide() != 1 && bean.isSearchable()) out.add(bean);
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private void doSearch(String wordRaw) {
+        String word = wordRaw == null ? "" : wordRaw.trim();
+        if (word.isEmpty()) {
+            statusTv.setText("先输入片名首字母或关键词，再按「搜索」。");
+            return;
+        }
+        hideSuggest();
+        cancelWarm();
+        main.removeCallbacks(railSelectRunnable);
+        railPendingPos = -1;
+        HistoryHelper.setSearchHistory(word);
+        refreshHistory();
+        keyword = word;
+        input.setLength(0);
+        input.append(word);
+        updateInput();
+
+        List<SourceBean> beans = searchableSources();
+        boolean onlyDefault = Hawk.get(ONLY_DEFAULT_KEY, false);
+        SourceBean home = ApiConfig.get().getHomeSourceBean();
+        String homeKey = home == null ? "" : home.getKey();
+        List<SourceBean> toSearch = new ArrayList<>();
+        if (!TextUtils.isEmpty(restrictSourceKey)) {
+            for (SourceBean b : beans) {
+                if (restrictSourceKey.equals(b.getKey())) toSearch.add(b);
+            }
+        } else if (onlyDefault) {
+            for (SourceBean b : beans) if (b.getKey() != null && b.getKey().equals(homeKey)) toSearch.add(b);
+        } else {
+            Set<String> blocked = blockedSources();
+            for (SourceBean b : beans) if (!blocked.contains(b.getKey())) toSearch.add(b);
+            // 首页选中的源优先（照现版）；其余先 HTTP 类源、后 type=3 爬虫源：
+            // 爬虫冷启动串行抢 loader 锁，排前面会堵住本可秒回的源，
+            // 首次搜索只出几个源即此。组内保持配置顺序（稳定排序）。
+            Collections.sort(toSearch, (a, b) -> {
+                int homeCmp = Boolean.compare(
+                        b.getKey() != null && b.getKey().equals(homeKey),
+                        a.getKey() != null && a.getKey().equals(homeKey));
+                if (homeCmp != 0) return homeCmp;
+                return Boolean.compare(a.getType() == 3, b.getType() == 3);
+            });
+        }
+
+        cancelSearchRuntime();
+        searchPaused = false;
+        searchNames.clear();
+        final int gen = ++searchGen;
+        tabs.clear();
+        Tab all = new Tab(ALL_SOURCE, "全部");
+        all.loading = true;
+        tabs.add(all);
+        selectedTabKey = ALL_SOURCE;
+        resultsBySource.clear();
+        resultOrder.clear();
+        orderCounter = 0;
+        aggregated = new ArrayList<>();
+        lastPosterPos = -1;
+        lastPosterKey = "";
+        trendingView.setVisibility(View.GONE);
+        resultsView.setVisibility(View.VISIBLE);
+        railAdapter.notifyDataSetChanged();
+        // 出结果焦点落「全部」：开搜即定来源栏第一项，不等全部搜完，
+        // 也不让隐藏联想/键盘后系统把焦点丢给顶栏「返回」。
+        railList.post(() -> {
+            if (gen == searchGen && resultsView.getVisibility() == View.VISIBLE)
+                Ui.focusGridItem(railList, 0);
+        });
+        posterAdapter.setItems(aggregated);
+        emptyTv.setText("正在搜索「" + word + "」…");
+        emptyTv.setVisibility(View.VISIBLE);
+
+        if (beans.isEmpty()) {
+            // 冷启动直进搜索时接口可能还没加载完：先加载，回来自动重搜一次
+            searching = true;
+            statusTv.setText("正在加载接口站源，加载完自动搜索「" + word + "」…");
+            emptyTv.setText("正在加载接口站源…");
+            new Thread(() -> ApiConfig.get().loadConfig(true, new ApiConfig.LoadConfigCallback() {
+                @Override public void success() {
+                    main.post(() -> { if (!isFinishing()) doSearch(word); });
+                }
+                @Override public void error(String msg) {
+                    main.post(() -> {
+                        searching = false;
+                        statusTv.setText("接口加载失败，回首页检查接口地址后再搜。");
+                        emptyTv.setText("接口加载失败");
+                    });
+                }
+                @Override public void notice(String msg) {}
+            }, SearchActivity.this), "search-load-config").start();
+            return;
+        }
+        if (toSearch.isEmpty()) {
+            searching = false;
+            all.loading = false;
+            refreshRailRow(0);
+            statusTv.setText(!TextUtils.isEmpty(restrictSourceKey)
+                    ? "限定站源不可搜索或已不存在，回首页换个站源试试。"
+                    : onlyDefault
+                    ? "只搜默认源已开，但首页站源不可搜索，去「指定搜索源」关掉试试。"
+                    : "可搜索站源全被屏蔽了，去「指定搜索源」全选。");
+            emptyTv.setText("没有可搜索的站源");
+            return;
+        }
+        searching = true;
+        statusTv.setText("正在搜索「" + word + "」：共 " + toSearch.size()
+                + " 个站源，先返回先显示，键盘右键进来源栏。");
+        synchronized (waiting) {
+            waiting.clear();
+            for (SourceBean b : toSearch) {
+                String name = TextUtils.isEmpty(b.getName()) ? b.getKey() : b.getName();
+                waiting.add(new SearchTask(b.getKey(), name, word, gen));
+                pendingKeys.add(b.getKey());
+                searchNames.put(b.getKey(), name);
+            }
+        }
+        startedKeys.clear();
+        releasedKeys.clear();
+        ensureSearchRuntime();
+        for (int i = 0; i < BATCH; i++) {
+            if (!startNextTask(gen)) break;
+        }
+    }
+
+    private void ensureSearchRuntime() {
+        if (searchExecutor == null || searchExecutor.isShutdown()) {
+            int max = android.os.Build.VERSION.SDK_INT >= 35 ? 24
+                    : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12;
+            searchExecutor = new ThreadPoolExecutor(0, max, 30, TimeUnit.SECONDS,
+                    new SynchronousQueue<>(), r -> {
+                        Thread t = new Thread(r, "native-search");
+                        t.setDaemon(true);
+                        return t;
+                    });
+        }
+        if (searchScheduler == null || searchScheduler.isShutdown()) {
+            searchScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "native-search-timer");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+    }
+
+    private void cancelSearchRuntime() { stopSearchRuntime(true, false); }
+
+    private void stopSearchRuntime(boolean clearPending, boolean shutdownPool) {
+        searchGen++;
+        synchronized (waiting) { waiting.clear(); }
+        if (clearPending) pendingKeys.clear();
+        startedKeys.clear();
+        releasedKeys.clear();
+        for (SearchTask t : new ArrayList<>(runningTasks)) detachTask(t);
+        runningTasks.clear();
+        // 线程池不随取消销毁：阻塞中的爬虫调用不响应中断（僵尸任务），
+        // 销毁重建只会让新搜索再开一批线程与僵尸一起抢 loader 锁；
+        // 同一池封顶总线程，僵尸占位、新任务排队，僵尸结束时有回调补位。
+        // 真退出页面（onDestroy）才 shutdown。
+        if (shutdownPool) {
+            if (searchScheduler != null) { searchScheduler.shutdownNow(); searchScheduler = null; }
+            if (searchExecutor != null) { searchExecutor.shutdownNow(); searchExecutor = null; }
+        }
+        try { OkGo.getInstance().cancelTag("detail_fallback_search"); } catch (Throwable ignored) {}
+        try { JsLoader.stopSearch(); } catch (Throwable ignored) {}
+    }
+
+    private void detachTask(SearchTask task) {
+        task.done = true;
+        if (task.vm != null && task.observer != null) {
+            try { task.vm.detailFallbackSearchResult.removeObserver(task.observer); }
+            catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean startNextTask(int gen) {
+        if (gen != searchGen) return false;
+        SearchTask task = null;
+        synchronized (waiting) {
+            while (!waiting.isEmpty()) {
+                SearchTask t = waiting.poll();
+                if (t.gen != gen || !pendingKeys.contains(t.key)) continue;
+                if (!startedKeys.add(t.key)) continue;
+                task = t;
+                break;
+            }
+        }
+        if (task == null) return false;
+        if (!submitTask(task)) {
+            startedKeys.remove(task.key);
+            synchronized (waiting) { waiting.addFirst(task); }
+            return false;
+        }
+        return true;
+    }
+
+    private boolean submitTask(final SearchTask task) {
+        if (!pendingKeys.contains(task.key) || task.gen != searchGen) return false;
+        int max = android.os.Build.VERSION.SDK_INT >= 35 ? 24
+                : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12;
+        if (runningTasks.size() >= max) return false;
+        runningTasks.add(task);
+        // 观察者在主线程注册（LiveData 要求），爬虫调用放搜索线程池：
+        // core 的 spider 搜索是同步阻塞的，绝不能在主线程跑。
+        task.vm = new SourceViewModel();
+        task.observer = data -> onTaskResult(task, data);
+        task.vm.detailFallbackSearchResult.observeForever(task.observer);
+        ensureSearchRuntime();
+        try {
+            searchExecutor.execute(() -> {
+                task.execStartMs = System.currentTimeMillis();
+                try {
+                    task.vm.getDetailFallbackSearch(task.key, task.word,
+                            String.valueOf(task.gen));
+                } catch (Throwable ignored) {
+                    main.post(() -> onTaskResult(task, null));
+                } finally {
+                    // 僵尸/迟到任务真正结束时补位：池满被拒排队的源靠这里续上
+                    main.post(() -> {
+                        if (searching && !waiting.isEmpty()) startNextTask(searchGen);
+                    });
+                }
+            });
+        } catch (Throwable e) {
+            runningTasks.remove(task);
+            detachTask(task);
+            // 池被僵尸占满被拒：1 秒后重试，不让排队源永久没人启动
+            if (searchScheduler != null && !searchScheduler.isShutdown()) {
+                try {
+                    searchScheduler.schedule(() -> main.post(() -> {
+                        if (searching) startNextTask(searchGen);
+                    }), 1000, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {}
+            }
+            return false;
+        }
+        // 3 秒让位：源还在跑，先把窗口让给下一个
+        searchScheduler.schedule(() -> main.post(() -> {
+            if (task.gen == searchGen && pendingKeys.contains(task.key)
+                    && releasedKeys.add(task.key)) {
+                startNextTask(task.gen);
+            }
+        }), ADVANCE_MS, TimeUnit.MILLISECONDS);
+        // 单源超时只让位补下一个，不作废回包：首次搜索 py 爬虫要
+        // 下载+导入冷启动，15 秒作废会把排队冷启动的源全丢掉，
+        // 只剩先跑完的几个源（再点一次热了才全）。迟到结果照常
+        // 发布，60 秒硬截止才作废。
+        searchScheduler.schedule(() -> main.post(() -> {
+            if (task.gen == searchGen && !task.done
+                    && releasedKeys.add(task.key)) {
+                startNextTask(task.gen);
+            }
+        }), SITE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        scheduleHardDeadline(task, SITE_HARD_MS);
+        return true;
+    }
+
+    /**
+     * 硬截止从任务真正开始执行算，不从提交算：提交后排队等 loader 锁
+     * 的冷启动源旧版 60 秒到点直接判空、迟到结果丢弃，首次只剩先跑的
+     * 几个源。未开始/开始未满 60 秒就顺延复查，总封顶 4 分钟防真僵尸
+     * 永久挂着「还在搜」。
+     */
+    private void scheduleHardDeadline(SearchTask task, long delayMs) {
+        if (searchScheduler == null || searchScheduler.isShutdown()) return;
+        if (task.submitMs == 0) task.submitMs = System.currentTimeMillis();
+        try {
+            searchScheduler.schedule(() -> main.post(() -> {
+                if (task.gen != searchGen || task.done) return;
+                long now = System.currentTimeMillis();
+                long started = task.execStartMs;
+                boolean ranFull = started > 0 && now - started >= SITE_HARD_MS;
+                boolean totalCap = now - task.submitMs >= 240_000;
+                if (!ranFull && !totalCap) {
+                    long next = started == 0 ? 5_000
+                            : Math.max(1_000, SITE_HARD_MS - (now - started));
+                    scheduleHardDeadline(task, next);
+                    return;
+                }
+                if (markFinished(task)) {
+                    publishResult(task, new ArrayList<>());
+                    startNextTask(task.gen);
+                    finishIfDone(task.gen);
+                }
+            }), delayMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean markFinished(SearchTask task) {
+        if (task.done) return false;
+        task.done = true;
+        runningTasks.remove(task);
+        if (task.vm != null && task.observer != null) {
+            try { task.vm.detailFallbackSearchResult.removeObserver(task.observer); }
+            catch (Throwable ignored) {}
+        }
+        return pendingKeys.remove(task.key);
+    }
+
+    private void onTaskResult(SearchTask task, AbsXml data) {
+        if (task.gen != searchGen || task.done) return; // 迟到回包丢弃
+        List<ResultItem> items = new ArrayList<>();
+        if (data != null && data.movie != null && data.movie.videoList != null) {
+            Set<String> seen = new HashSet<>();
+            for (Movie.Video v : data.movie.videoList) {
+                if (v == null || TextUtils.isEmpty(v.id) || !seen.add(v.id)) continue;
+                items.add(new ResultItem(v, task.key, task.name));
+            }
+        }
+        if (!markFinished(task)) return;
+        publishResult(task, items);
+        startNextTask(task.gen);
+        finishIfDone(task.gen);
+    }
+
+    private void publishResult(SearchTask task, List<ResultItem> items) {
+        resultOrder.put(task.key, orderCounter++);
+        resultsBySource.put(task.key, items);
+        if (!items.isEmpty()) {
+            boolean exists = false;
+            for (Tab t : tabs) if (t.key.equals(task.key)) exists = true;
+            if (!exists) {
+                Tab tab = new Tab(task.key, task.name);
+                tab.count = items.size();
+                tabs.add(tab);
+                railAdapter.notifyItemInserted(tabs.size() - 1);
+            }
+        }
+        // 全部聚合按返回先后追加（publish 本就是返回序，不再每源全量重排重建）
+        aggregated.addAll(items);
+        Tab all = tabs.get(0);
+        all.count = aggregated.size();
+        all.loading = searching && !pendingKeys.isEmpty();
+        // 结果到达绝不抢焦回「全部」：用户在键盘/顶栏/来源栏/海报哪儿就留哪儿。
+        // 「全部」行原地更新计数不重绑，焦点在该行也不会被重绑踢走。
+        refreshRailRow(0);
+        if (ALL_SOURCE.equals(selectedTabKey)) {
+            // 新站源结果按返回先后追加在聚合末尾，只插入新行不整表刷，焦点不丢
+            posterAdapter.appendItems(items);
+        } else if (task.key.equals(selectedTabKey)) {
+            posterAdapter.setItems(items);
+        }
+        updateResultStatus();
+    }
+
+    private void finishIfDone(int gen) {
+        if (gen != searchGen || !pendingKeys.isEmpty()) return;
+        searching = false;
+        if (!tabs.isEmpty()) {
+            tabs.get(0).loading = false;
+            refreshRailRow(0);
+        }
+        try { OkGo.getInstance().cancelTag("detail_fallback_search"); } catch (Throwable ignored) {}
+        try { JsLoader.stopSearch(); } catch (Throwable ignored) {}
+        updateResultStatus();
+        // 搜完不抢焦、不擅自切回「全部」：焦点与当前来源保持用户所在处。
+        // 空闲后再预热剩余源，为下一次搜索备着（搜索中不抢锁）。
+        scheduleWarm(6_000);
+    }
+
+    /** 来源行原地刷新（已挂载直接改文字/底色，不重绑丢焦；未挂载才 notify）。 */
+    private void refreshRailRow(int index) {
+        if (index < 0 || index >= tabs.size()) return;
+        RecyclerView.ViewHolder h = railList == null ? null
+                : railList.findViewHolderForAdapterPosition(index);
+        if (h instanceof RailAdapter.Holder) {
+            railAdapter.bindRow((RailAdapter.Holder) h, index);
+        } else {
+            railAdapter.notifyItemChanged(index);
+        }
+    }
+
+    private void updateResultStatus() {
+        int doneSources = 0;
+        for (List<ResultItem> l : resultsBySource.values()) if (!l.isEmpty()) doneSources++;
+        if (searching) {
+            statusTv.setText("正在搜索「" + keyword + "」：已出 " + aggregated.size()
+                    + " 条（" + doneSources + " 个站源有结果），还在搜…");
+        } else {
+            statusTv.setText(aggregated.isEmpty()
+                    ? "没搜到「" + keyword + "」，换个关键词或去「指定搜索源」看看。"
+                    : "「" + keyword + "」共 " + aggregated.size() + " 条，"
+                            + doneSources + " 个站源有结果，左栏切换站源。");
+        }
+        if (posterAdapter.getItemCount() == 0) {
+            emptyTv.setText(searching ? "正在搜索「" + keyword + "」…"
+                    : "未找到相关视频");
+            emptyTv.setVisibility(View.VISIBLE);
+        } else {
+            emptyTv.setVisibility(View.GONE);
+        }
+    }
+
+    private void selectTab(int index) {
+        if (index < 0 || index >= tabs.size()) return;
+        String oldKey = selectedTabKey;
+        selectedTabKey = tabs.get(index).key;
+        for (int i = 0; i < tabs.size(); i++) {
+            if (tabs.get(i).key.equals(oldKey) || i == index) refreshRailRow(i);
+        }
+        List<ResultItem> items = ALL_SOURCE.equals(selectedTabKey)
+                ? aggregated
+                : resultsBySource.containsKey(selectedTabKey)
+                        ? resultsBySource.get(selectedTabKey) : new ArrayList<>();
+        posterAdapter.setItems(items);
+        lastPosterPos = -1;
+        lastPosterKey = "";
+        updateResultStatus();
+    }
+
+    private int selectedTabIndex() {
+        for (int i = 0; i < tabs.size(); i++) {
+            if (tabs.get(i).key.equals(selectedTabKey)) return i;
+        }
+        return 0;
+    }
+
+    private void openResult(ResultItem item, int pos) {
+        Movie.Video v = item.video;
+        if (Ui.isFolder(v)) {
+            lastPosterPos = pos;
+            lastPosterKey = item.sourceKey + "|" + v.id;
+            Intent fit = new Intent(this, FolderActivity.class);
+            fit.putExtra("sourceKey", item.sourceKey);
+            fit.putExtra("vodId", v.id);
+            fit.putExtra("name", v.name);
+            startActivity(fit);
+            return;
+        }
+        if (Ui.isActionItem(v, item.sourceKey)) {
+            lastPosterPos = pos;
+            lastPosterKey = item.sourceKey + "|" + v.id;
+            Ui.handleAction(this, v, item.sourceKey,
+                    () -> { if (!TextUtils.isEmpty(keyword)) doSearch(keyword); }, resultGrid);
+            return;
+        }
+        lastPosterPos = pos;
+        lastPosterKey = item.sourceKey + "|" + v.id;
+        android.content.Intent detail =
+                Ui.detailIntent(this, item.sourceKey, v.id, v.name, v.pic);
+        detail.putExtra("keyword", keyword == null ? "" : keyword);
+        startActivity(detail);
+    }
+
+    // ------------------------------------------------------------ 指定搜索源
+    private void openFilter() {
+        filterSources = new ArrayList<>();
+        try {
+            for (SourceBean bean : ApiConfig.get().getSourceBeanList()) {
+                if (bean.getHide() != 1) filterSources.add(bean);
+            }
+        } catch (Throwable ignored) {}
+        refreshFilterOnly();
+        filterAdapter.notifyDataSetChanged();
+        filterOverlay.setVisibility(View.VISIBLE);
+        filterAllBtn.requestFocus();
+    }
+
+    private void closeFilter() {
+        filterOverlay.setVisibility(View.GONE);
+        refreshScope();
+        filterBtn.requestFocus();
+    }
+
+    private void refreshFilterOnly() {
+        boolean only = Hawk.get(ONLY_DEFAULT_KEY, false);
+        SourceBean home = ApiConfig.get().getHomeSourceBean();
+        String homeName = home == null || TextUtils.isEmpty(home.getName())
+                ? "默认源" : home.getName();
+        filterOnlyBtn.setText(only ? "只搜默认源：开（" + homeName + "）" : "只搜默认源：关");
+        filterOnlyBtn.setTextColor(Ui.capsuleTextColor(only ? Ui.PINK : Ui.TEXT));
+    }
+
+    private void setAllBlocked(boolean blocked) {
+        List<String> keys = new ArrayList<>();
+        if (blocked) {
+            try {
+                for (SourceBean bean : ApiConfig.get().getSourceBeanList()) {
+                    if (bean.getHide() != 1) keys.add(bean.getKey());
+                }
+            } catch (Throwable ignored) {}
+        }
+        Hawk.put(BLOCKED_KEY, new ArrayList<>(keys));
+        // 缓存必须同步更新：旧版只写 Hawk 不更新 blockedCache，
+        // 列表重绑与下一次搜索读的都是旧缓存，全选/全不选等于假接通。
+        blockedCache = new HashSet<>(keys);
+        filterAdapter.notifyDataSetChanged();
+        refreshScope();
+    }
+
+    // ------------------------------------------------------------ 焦点链
+    private int focusedAdapterPos(RecyclerView rv, View focused) {
+        View v = focused;
+        while (v != null && v.getParent() != rv) {
+            android.view.ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        if (v == null) return -1;
+        return rv.getChildAdapterPosition(v);
+    }
+
+    private int[] keyPos(View f) {
+        for (int r = 0; r < keyBtns.size(); r++) {
+            int c = keyBtns.get(r).indexOf(f);
+            if (c >= 0) return new int[]{r, c};
+        }
+        return null;
+    }
+
+    private int colStart(int row, int idx) {
+        int acc = 0;
+        for (int i = 0; i < idx; i++) acc += KEY_ROWS[row][i].span;
+        return acc;
+    }
+
+    private Button keyAtCol(int row, int col) {
+        int acc = 0;
+        for (int i = 0; i < KEY_ROWS[row].length; i++) {
+            if (col < acc + KEY_ROWS[row][i].span) return keyBtns.get(row).get(i);
+            acc += KEY_ROWS[row][i].span;
+        }
+        return keyBtns.get(row).get(keyBtns.get(row).size() - 1);
+    }
+
+    /** 控件在屏幕上的纵向中心，同高左右互跳按这个对齐。 */
+    private int centerY(View v) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return loc[1] + v.getHeight() / 2;
+    }
+
+    private int centerX(View v) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return loc[0] + v.getWidth() / 2;
+    }
+
+    /** 顶栏下键/键盘首行上键：按横向中心对位，不乱落。 */
+    private void focusTopSameX(View from) {
+        Button best = null; int bestDiff = Integer.MAX_VALUE;
+        for (Button b : topBtns) {
+            int diff = Math.abs(centerX(b) - centerX(from));
+            if (diff < bestDiff) { bestDiff = diff; best = b; }
+        }
+        if (best != null) best.requestFocus();
+    }
+
+    private void focusKeySameX(View from) {
+        if (keyBtns.isEmpty()) return;
+        Button best = null; int bestDiff = Integer.MAX_VALUE;
+        for (Button b : keyBtns.get(0)) {
+            int diff = Math.abs(centerX(b) - centerX(from));
+            if (diff < bestDiff) { bestDiff = diff; best = b; }
+        }
+        if (best != null) best.requestFocus(); else backToKeyboard();
+    }
+
+    /** RecyclerView 里与 from 同高的可见项位置，没有返回 -1。 */
+    private int sameHeightPos(RecyclerView rv, View from) {
+        if (rv == null || from == null) return -1;
+        int y = centerY(from), best = -1, bestDiff = Integer.MAX_VALUE;
+        for (int i = 0; i < rv.getChildCount(); i++) {
+            View child = rv.getChildAt(i);
+            int pos = rv.getChildAdapterPosition(child);
+            if (pos < 0) continue;
+            int diff = Math.abs(centerY(child) - y);
+            if (diff < bestDiff) { bestDiff = diff; best = pos; }
+        }
+        return best;
+    }
+
+    /** 来源栏左键回键盘：落与当前站源同高的最右键
+     *  （如木偶同高「清空」、泡沫同高「7」、歇会同高「搜索」）。 */
+    private void backToKeyboardSameHeight(View from) {
+        if (from == null || keyBtns.isEmpty()) { backToKeyboard(); return; }
+        int y = centerY(from);
+        Button best = null;
+        int bestDiff = Integer.MAX_VALUE;
+        for (List<Button> row : keyBtns) {
+            if (row.isEmpty()) continue;
+            Button edge = row.get(row.size() - 1);
+            int diff = Math.abs(centerY(edge) - y);
+            if (diff < bestDiff) { bestDiff = diff; best = edge; }
+        }
+        if (best != null) best.requestFocus();
+        else backToKeyboard();
+    }
+
+    /** 键盘最右列右键进来源栏：落与当前键同高的站源。 */
+    private void exitKeyboardRight(View from) {
+        if (suggestOverlay.getVisibility() == View.VISIBLE && !suggestions.isEmpty()) {
+            Ui.focusGridItem(suggestList, 0);
+        } else if (resultsView.getVisibility() == View.VISIBLE && !tabs.isEmpty()) {
+            int target = selectedTabIndex();
+            int same = sameHeightPos(railList, from);
+            if (same >= 0) target = same;
+            Ui.focusGridItem(railList, target);
+        } else if (!history.isEmpty()) {
+            int pos = sameHeightPos(historyList, from);
+            Ui.focusGridItem(historyList, pos >= 0 ? pos : 0);
+        } else if (hotAdapter.getItemCount() > 0) {
+            int pos = sameHeightPos(hotGrid, from);
+            Ui.focusGridItem(hotGrid, pos >= 0 ? pos : 0);
+        } else if (!hotCatBtns.isEmpty()) {
+            hotCatBtns.get(Math.min(hotCat - 1, hotCatBtns.size() - 1)).requestFocus();
+        }
+    }
+
+    private void backToKeyboard() {
+        if (lastKeyBtn != null) lastKeyBtn.requestFocus();
+        else if (!keyBtns.isEmpty()) keyBtns.get(0).get(0).requestFocus();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (filterOverlay.getVisibility() == View.VISIBLE) {
+                    closeFilter();
+                    return true;
+                }
+                View f = getCurrentFocus();
+                if (suggestOverlay.getVisibility() == View.VISIBLE
+                        && f != null && focusedAdapterPos(suggestList, f) >= 0) {
+                    hideSuggest();
+                    backToKeyboard();
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            View f = getCurrentFocus();
+            if (f == null) return super.dispatchKeyEvent(event);
+
+            if (filterOverlay.getVisibility() == View.VISIBLE) {
+                return handleFilterKeys(event, code, f);
+            }
+
+            int[] kp = keyPos(f);
+            if (kp != null) {
+                int row = kp[0], col = kp[1];
+                int colPos = colStart(row, col);
+                boolean rightEdge = colPos + KEY_ROWS[row][col].span >= 7;
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        if (col > 0) keyBtns.get(row).get(col - 1).requestFocus();
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        if (rightEdge) exitKeyboardRight(f);
+                        else keyBtns.get(row).get(col + 1).requestFocus();
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        if (row == 0) focusTopSameX(f);
+                        else keyAtCol(row - 1, colPos).requestFocus();
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        if (row < keyBtns.size() - 1) keyAtCol(row + 1, colPos).requestFocus();
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int topIdx = topBtns.indexOf(f);
+            if (topIdx >= 0) {
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        if (topIdx > 0) topBtns.get(topIdx - 1).requestFocus();
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        if (topIdx < topBtns.size() - 1) {
+                            topBtns.get(topIdx + 1).requestFocus();
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        focusKeySameX(f);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int suggestPos = focusedAdapterPos(suggestList, f);
+            if (suggestPos >= 0) {
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        backToKeyboardSameHeight(f);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        if (suggestPos > 0) Ui.focusGridItem(suggestList, suggestPos - 1);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        if (suggestPos < suggestions.size() - 1) {
+                            Ui.focusGridItem(suggestList, suggestPos + 1);
+                        }
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int railPos = focusedAdapterPos(railList, f);
+            if (railPos >= 0 && resultsView.getVisibility() == View.VISIBLE) {
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        backToKeyboardSameHeight(f);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        // 滑过切换的防抖未到点就右进海报：先把当前来源切过去，
+                        // 海报墙与来源栏不脱节；落点与来源同高（照既定规则）。
+                        main.removeCallbacks(railSelectRunnable);
+                        railPendingPos = -1;
+                        if (railPos >= 0 && railPos < tabs.size()
+                                && !tabs.get(railPos).key.equals(selectedTabKey)) {
+                            selectTab(railPos);
+                        }
+                        if (posterAdapter.getItemCount() > 0) {
+                            int same = sameHeightPos(resultGrid, f);
+                            Ui.focusGridItem(resultGrid, same >= 0 ? same : 0);
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        if (railPos > 0) Ui.focusGridItem(railList, railPos - 1);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        if (railPos < tabs.size() - 1) Ui.focusGridItem(railList, railPos + 1);
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int posterPos = focusedAdapterPos(resultGrid, f);
+            if (posterPos >= 0 && resultsView.getVisibility() == View.VISIBLE) {
+                if (Ui.moveGridFocus(resultGrid, resultCols(), posterAdapter.getItemCount(),
+                        posterPos, code, null,
+                        () -> {
+                            int same = sameHeightPos(railList, f);
+                            Ui.focusGridItem(railList,
+                                    same >= 0 ? same : selectedTabIndex());
+                        }, null)) {
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int histPos = focusedAdapterPos(historyList, f);
+            if (histPos >= 0) {
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        if (histPos == 0) backToKeyboardSameHeight(f);
+                        else Ui.focusGridItem(historyList, histPos - 1);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        if (histPos < historyAdapter.getItemCount() - 1) {
+                            Ui.focusGridItem(historyList, histPos + 1);
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        if (!hotCatBtns.isEmpty()) {
+                            hotCatBtns.get(Math.min(hotCat - 1, hotCatBtns.size() - 1))
+                                    .requestFocus();
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int catIdx = hotCatBtns.indexOf(f);
+            if (catIdx >= 0) {
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        if (catIdx == 0) backToKeyboardSameHeight(f);
+                        else hotCatBtns.get(catIdx - 1).requestFocus();
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        if (catIdx < hotCatBtns.size() - 1) {
+                            hotCatBtns.get(catIdx + 1).requestFocus();
+                        } else if (hotGroupRow.getChildCount() > 0) {
+                            hotGroupRow.getChildAt(0).requestFocus();
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        if (!history.isEmpty()) Ui.focusGridItem(historyList, 0);
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        if (hotGroupRow.getChildCount() > 0) {
+                            hotGroupRow.getChildAt(0).requestFocus();
+                        } else if (hotAdapter.getItemCount() > 0) {
+                            Ui.focusGridItem(hotGrid, 0);
+                        }
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int groupIdx = -1;
+            for (int i = 0; i < hotGroupRow.getChildCount(); i++) {
+                if (hotGroupRow.getChildAt(i) == f) groupIdx = i;
+            }
+            if (groupIdx >= 0) {
+                switch (code) {
+                    case KeyEvent.KEYCODE_DPAD_LEFT:
+                        if (groupIdx == 0) backToKeyboardSameHeight(f);
+                        else hotGroupRow.getChildAt(groupIdx - 1).requestFocus();
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_RIGHT:
+                        if (groupIdx < hotGroupRow.getChildCount() - 1) {
+                            hotGroupRow.getChildAt(groupIdx + 1).requestFocus();
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_UP:
+                        if (!hotCatBtns.isEmpty()) {
+                            hotCatBtns.get(Math.min(hotCat - 1, hotCatBtns.size() - 1))
+                                    .requestFocus();
+                        }
+                        return true;
+                    case KeyEvent.KEYCODE_DPAD_DOWN:
+                        if (hotAdapter.getItemCount() > 0) Ui.focusGridItem(hotGrid, 0);
+                        return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+            int hotPos = focusedAdapterPos(hotGrid, f);
+            if (hotPos >= 0) {
+                if (Ui.moveGridFocus(hotGrid, hotCols(), hotAdapter.getItemCount(), hotPos, code,
+                        () -> {
+                            if (hotGroupRow.getChildCount() > 0) {
+                                hotGroupRow.getChildAt(0).requestFocus();
+                            } else if (!hotCatBtns.isEmpty()) {
+                                hotCatBtns.get(0).requestFocus();
+                            }
+                        },
+                        () -> backToKeyboardSameHeight(f), null)) {
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private boolean handleFilterKeys(KeyEvent event, int code, View f) {
+        if (f == filterAllBtn || f == filterNoneBtn || f == filterOnlyBtn) {
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    if (f == filterNoneBtn) filterAllBtn.requestFocus();
+                    else if (f == filterOnlyBtn) filterNoneBtn.requestFocus();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    if (f == filterAllBtn) filterNoneBtn.requestFocus();
+                    else if (f == filterNoneBtn) filterOnlyBtn.requestFocus();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    if (filterAdapter.getItemCount() > 0) Ui.focusGridItem(filterList, 0);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+        int pos = focusedAdapterPos(filterList, f);
+        if (pos >= 0) {
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_UP:
+                    if (pos == 0) filterAllBtn.requestFocus();
+                    else Ui.focusGridItem(filterList, pos - 1);
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                    if (pos < filterAdapter.getItemCount() - 1) {
+                        Ui.focusGridItem(filterList, pos + 1);
+                    }
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    return true;
+            }
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            return true; // 面板开着时方向键不逃到下面
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    // ------------------------------------------------------------ 适配器
+    private class SuggestAdapter extends RecyclerView.Adapter<SuggestAdapter.Holder> {
+        class Holder extends RecyclerView.ViewHolder {
+            Button btn;
+            Holder(Button b) { super(b); btn = b; }
+        }
+        @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
+            Button b = Ui.capsule(SearchActivity.this, "");
+            b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            b.setSingleLine(true);
+            b.setEllipsize(TextUtils.TruncateAt.END);
+            RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(SearchActivity.this, 44));
+            lp.bottomMargin = Ui.dp(SearchActivity.this, 4);
+            b.setLayoutParams(lp);
+            return new Holder(b);
+        }
+        @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
+            if (suggestions.isEmpty()) {
+                h.btn.setText(suggestLoading ? "联想中…" : "");
+                h.btn.setOnClickListener(null);
+                return;
+            }
+            String word = suggestions.get(pos);
+            h.btn.setText("搜  " + word);
+            h.btn.setOnClickListener(v -> doSearch(word));
+        }
+        @Override public int getItemCount() {
+            return suggestions.isEmpty() ? (suggestLoading ? 1 : 0) : suggestions.size();
+        }
+    }
+
+    private class HistoryAdapter extends RecyclerView.Adapter<HistoryAdapter.Holder> {
+        class Holder extends RecyclerView.ViewHolder {
+            Button btn;
+            Holder(Button b) { super(b); btn = b; }
+        }
+        @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
+            Button b = Ui.capsule(SearchActivity.this, "");
+            b.setSingleLine(true);
+            b.setEllipsize(TextUtils.TruncateAt.END);
+            b.setMaxWidth(Ui.dp(SearchActivity.this, 200));
+            RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(SearchActivity.this, 38));
+            lp.rightMargin = Ui.dp(SearchActivity.this, 8);
+            b.setLayoutParams(lp);
+            return new Holder(b);
+        }
+        @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
+            String word = history.get(pos);
+            RecyclerView.LayoutParams lp = (RecyclerView.LayoutParams) h.btn.getLayoutParams();
+            lp.rightMargin = Ui.dp(SearchActivity.this, pos == history.size() - 1 ? 0 : 8);
+            h.btn.setLayoutParams(lp);
+            h.btn.setText(word);
+            h.btn.setOnClickListener(v -> doSearch(word));
+            h.btn.setOnLongClickListener(v -> {
+                ArrayList<String> list = new ArrayList<>(history);
+                list.remove(word);
+                Hawk.put(HawkConfig.SEARCH_HISTORY, list);
+                refreshHistory();
+                Toast.makeText(SearchActivity.this, "已删除「" + word + "」",
+                        Toast.LENGTH_SHORT).show();
+                if (!history.isEmpty()) Ui.focusGridItem(historyList, 0);
+                else backToKeyboard();
+                return true;
+            });
+        }
+        @Override public int getItemCount() { return history.size(); }
+    }
+
+    private class HotAdapter extends RecyclerView.Adapter<HotAdapter.Holder> {
+        private final List<HotItem> items = new ArrayList<>();
+        void setItems(List<HotItem> list) {
+            items.clear();
+            if (list != null) items.addAll(list);
+            notifyDataSetChanged();
+        }
+        class Holder extends RecyclerView.ViewHolder {
+            ImageView img; TextView title; TextView note;
+            Holder(View root, ImageView i, TextView t, TextView n) {
+                super(root); img = i; title = t; note = n;
+            }
+        }
+        @Override public int getItemViewType(int pos) { return trendingViewMode; }
+        @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
+            if (vt == 1) return new Holder(makeListCard(84, 112), lastImg, lastTitle, lastNote);
+            if (vt == 2) return new Holder(makeListCard(48, 64), lastImg, lastTitle, lastNote);
+            if (vt == 3) return new Holder(makeTitleCard(), lastImg, lastTitle, lastNote);
+            return new Holder(makePosterCard(196), lastImg, lastTitle, lastNote);
+        }
+        @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
+            HotItem item = items.get(pos);
+            h.title.setText(item.title);
+            String note = TextUtils.isEmpty(item.pv) ? item.comment
+                    : TextUtils.isEmpty(item.comment) ? item.pv
+                    : item.pv + " · " + item.comment;
+            h.note.setText(note);
+            loadPoster(h.img, item.cover, 150, 196);
+            h.itemView.setOnClickListener(v -> doSearch(item.title));
+        }
+        @Override public int getItemCount() { return items.size(); }
+    }
+
+    private class RailAdapter extends RecyclerView.Adapter<RailAdapter.Holder> {
+        class Holder extends RecyclerView.ViewHolder {
+            LinearLayout row; View bar; TextView name; TextView count;
+            android.graphics.drawable.Drawable bgSelected, bgNormal;
+            Holder(LinearLayout r, View b, TextView n, TextView c) {
+                super(r); row = r; bar = b; name = n; count = c;
+                bgSelected = railBg(true);
+                bgNormal = railBg(false);
+            }
+        }
+        @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
+            LinearLayout row = new LinearLayout(SearchActivity.this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setFocusable(true);
+            row.setFocusableInTouchMode(true);
+            row.setElevation(0);
+            row.setBackground(railBg());
+            RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = Ui.dp(SearchActivity.this, 4);
+            row.setLayoutParams(lp);
+            View bar = new View(SearchActivity.this);
+            bar.setBackgroundColor(Color.TRANSPARENT);
+            row.addView(bar, new LinearLayout.LayoutParams(Ui.dp(SearchActivity.this, 3),
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            LinearLayout texts = new LinearLayout(SearchActivity.this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.setDuplicateParentStateEnabled(true);
+            texts.setPadding(Ui.dp(SearchActivity.this, 11), Ui.dp(SearchActivity.this, 8),
+                    Ui.dp(SearchActivity.this, 8), Ui.dp(SearchActivity.this, 8));
+            TextView name = Ui.text(SearchActivity.this, "", 15, Ui.TEXT);
+            name.setDuplicateParentStateEnabled(true);
+            name.setTextColor(Ui.capsuleTextColor(Ui.TEXT));
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            texts.addView(name);
+            TextView count = Ui.text(SearchActivity.this, "", 12, Ui.MUTED);
+            count.setDuplicateParentStateEnabled(true);
+            count.setTextColor(Ui.capsuleTextColor(Ui.MUTED));
+            count.setSingleLine(true);
+            texts.addView(count);
+            row.addView(texts, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            return new Holder(row, bar, name, count);
+        }
+        @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
+            bindRow(h, pos);
+        }
+        void bindRow(Holder h, int pos) {
+            Tab tab = tabs.get(pos);
+            boolean selected = tab.key.equals(selectedTabKey);
+            h.name.setText(tab.name);
+            h.name.setTypeface(selected || ALL_SOURCE.equals(tab.key)
+                    ? android.graphics.Typeface.DEFAULT_BOLD
+                    : android.graphics.Typeface.DEFAULT);
+            h.count.setText(tab.loading ? "搜索中…"
+                    : tab.count > 0 ? tab.count + " 个结果" : "");
+            h.count.setVisibility(h.count.getText().length() == 0 ? View.GONE : View.VISIBLE);
+            h.bar.setBackgroundColor(selected ? Color.WHITE : Color.TRANSPARENT);
+            h.row.setBackground(selected ? h.bgSelected : h.bgNormal);
+            h.itemView.setOnClickListener(v -> {
+                int p = h.getBindingAdapterPosition();
+                if (p >= 0) selectTab(p);
+            });
+            // 来源栏滑过即切换（140ms 防抖防快速滑过连刷海报墙），不用确认键
+            h.itemView.setOnFocusChangeListener((v, focused) -> {
+                if (!focused) return;
+                int p = h.getBindingAdapterPosition();
+                if (p < 0 || p >= tabs.size()) return;
+                if (tabs.get(p).key.equals(selectedTabKey)) return;
+                railPendingPos = p;
+                main.removeCallbacks(railSelectRunnable);
+                main.postDelayed(railSelectRunnable, 140);
+            });
+        }
+        @Override public int getItemCount() { return tabs.size(); }
+    }
+
+    private android.graphics.drawable.StateListDrawable railBg() { return railBg(false); }
+
+    private android.graphics.drawable.StateListDrawable railBg(boolean selected) {
+        android.graphics.drawable.StateListDrawable s =
+                new android.graphics.drawable.StateListDrawable();
+        GradientDrawable focused = new GradientDrawable();
+        focused.setColor(Color.WHITE);
+        focused.setCornerRadius(Ui.dp(this, 10));
+        s.addState(new int[]{android.R.attr.state_focused}, focused);
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(selected ? Color.argb(36, 255, 255, 255) : Color.TRANSPARENT);
+        normal.setCornerRadius(Ui.dp(this, 10));
+        s.addState(new int[]{}, normal);
+        return s;
+    }
+
+    private class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.Holder> {
+        final List<ResultItem> items = new ArrayList<>();
+        void setItems(List<ResultItem> list) {
+            items.clear();
+            if (list != null) items.addAll(list);
+            notifyDataSetChanged();
+        }
+        void appendItems(List<ResultItem> list) {
+            if (list == null || list.isEmpty()) return;
+            int start = items.size();
+            items.addAll(list);
+            notifyItemRangeInserted(start, list.size());
+        }
+        class Holder extends RecyclerView.ViewHolder {
+            ImageView img; TextView title; TextView note;
+            Holder(View root, ImageView i, TextView t, TextView n) {
+                super(root); img = i; title = t; note = n;
+            }
+        }
+        @Override public int getItemViewType(int pos) { return resultViewMode; }
+        @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
+            if (vt == 1) return new Holder(makeListCard(84, 112), lastImg, lastTitle, lastNote);
+            return new Holder(makePosterCard(196), lastImg, lastTitle, lastNote);
+        }
+        @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
+            ResultItem item = items.get(pos);
+            Movie.Video v = item.video;
+            h.title.setText(v.name == null ? "" : v.name);
+            String note = v.note == null ? "" : Ui.stripTags(v.note);
+            String year = v.year > 0 ? String.valueOf(v.year)
+                    : TextUtils.isEmpty(v.yearText) ? "" : v.yearText;
+            StringBuilder sb = new StringBuilder(item.sourceName);
+            if (!year.isEmpty()) sb.append(" · ").append(year);
+            if (!note.isEmpty()) sb.append(" · ").append(note);
+            h.note.setText(sb.toString());
+            loadPoster(h.img, v.pic, 150, 196);
+            h.itemView.setOnClickListener(view -> {
+                int p = h.getBindingAdapterPosition();
+                if (p >= 0 && p < items.size()) openResult(items.get(p), p);
+            });
+            h.itemView.setOnFocusChangeListener((view, focused) -> {
+                if (!focused) return;
+                int p = h.getBindingAdapterPosition();
+                if (p >= 0 && p < items.size()) {
+                    lastPosterPos = p;
+                    lastPosterKey = items.get(p).sourceKey + "|" + items.get(p).video.id;
+                }
+            });
+        }
+        @Override public int getItemCount() { return items.size(); }
+    }
+
+    private class FilterAdapter extends RecyclerView.Adapter<FilterAdapter.Holder> {
+        class Holder extends RecyclerView.ViewHolder {
+            Button btn;
+            Holder(Button b) { super(b); btn = b; }
+        }
+        @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
+            Button b = Ui.capsule(SearchActivity.this, "");
+            b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+            b.setSingleLine(true);
+            b.setEllipsize(TextUtils.TruncateAt.END);
+            RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(SearchActivity.this, 46));
+            lp.bottomMargin = Ui.dp(SearchActivity.this, 5);
+            b.setLayoutParams(lp);
+            return new Holder(b);
+        }
+        @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
+            SourceBean bean = filterSources.get(pos);
+            boolean blocked = blockedSources().contains(bean.getKey());
+            String name = TextUtils.isEmpty(bean.getName()) ? bean.getKey() : bean.getName();
+            h.btn.setText((blocked ? "○ 不搜  " : "● 搜  ") + name
+                    + (bean.isSearchable() ? "" : "（不可搜索）"));
+            h.btn.setTextColor(Ui.capsuleTextColor(blocked ? Ui.MUTED : Ui.TEXT));
+            h.btn.setOnClickListener(v -> {
+                Set<String> set = blockedSources();
+                if (!set.remove(bean.getKey())) set.add(bean.getKey());
+                Hawk.put(BLOCKED_KEY, new ArrayList<>(set));
+                notifyItemChanged(pos);
+            });
+        }
+        @Override public int getItemCount() { return filterSources.size(); }
+    }
+
+    // 海报卡共用（图+标题+备注，白框只圈图）；makePosterCard 把子控件暂存下面三字段
+    private ImageView lastImg;
+    private TextView lastTitle;
+    private TextView lastNote;
+
+    private LinearLayout makePosterCard(int imgHeightDp) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setFocusable(true);
+        card.setFocusableInTouchMode(true);
+        card.setElevation(0);
+        int m = Ui.dp(this, 6);
+        RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(m, m, m, m);
+        card.setLayoutParams(lp);
+        FrameLayout frame = new FrameLayout(this);
+        frame.setDuplicateParentStateEnabled(true);
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        img.setBackgroundColor(Ui.PANEL);
+        int imgH = Ui.dp(this, imgHeightDp);
+        frame.addView(img, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, imgH));
+        View ring = new View(this);
+        ring.setBackground(Ui.posterFrame(this));
+        ring.setDuplicateParentStateEnabled(true);
+        frame.addView(ring, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, imgH));
+        card.addView(frame);
+        TextView title = Ui.text(this, "", 14, Ui.TEXT);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(title);
+        TextView note = Ui.text(this, "", 12, Ui.MUTED);
+        note.setSingleLine(true);
+        note.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(note);
+        lastImg = img;
+        lastTitle = title;
+        lastNote = note;
+        return card;
+    }
+
+    /** 列表行卡（结果列表/热搜列表/紧凑）：左图右标题备注，白框只圈图。 */
+    private LinearLayout makeListCard(int imgWDp, int imgHDp) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setFocusable(true);
+        card.setFocusableInTouchMode(true);
+        card.setElevation(0);
+        int m = Ui.dp(this, 6);
+        RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(m, m, m, m);
+        card.setLayoutParams(lp);
+        FrameLayout frame = new FrameLayout(this);
+        frame.setDuplicateParentStateEnabled(true);
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        img.setBackgroundColor(Ui.PANEL);
+        frame.addView(img, new FrameLayout.LayoutParams(
+                Ui.dp(this, imgWDp), Ui.dp(this, imgHDp)));
+        View ring = new View(this);
+        ring.setBackground(Ui.posterFrame(this));
+        ring.setDuplicateParentStateEnabled(true);
+        frame.addView(ring, new FrameLayout.LayoutParams(
+                Ui.dp(this, imgWDp), Ui.dp(this, imgHDp)));
+        card.addView(frame);
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        texts.setPadding(Ui.dp(this, 14), 0, 0, 0);
+        TextView title = Ui.text(this, "", 16, Ui.TEXT);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(title);
+        TextView note = Ui.text(this, "", 13, Ui.MUTED);
+        note.setSingleLine(true);
+        note.setEllipsize(TextUtils.TruncateAt.END);
+        texts.addView(note);
+        card.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        lastImg = img;
+        lastTitle = title;
+        lastNote = note;
+        return card;
+    }
+
+    /** 热搜仅标题行：胶囊行，焦点白底深字。 */
+    private LinearLayout makeTitleCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setFocusable(true);
+        card.setFocusableInTouchMode(true);
+        card.setElevation(0);
+        card.setBackground(Ui.capsuleBg(this));
+        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10));
+        int m = Ui.dp(this, 6);
+        RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(m, m, m, m);
+        card.setLayoutParams(lp);
+        card.setDuplicateParentStateEnabled(true);
+        ImageView img = new ImageView(this);
+        img.setVisibility(View.GONE);
+        card.addView(img, new LinearLayout.LayoutParams(0, 0));
+        TextView title = Ui.text(this, "", 15, Ui.TEXT);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setDuplicateParentStateEnabled(true);
+        title.setTextColor(Ui.capsuleTextColor(Ui.TEXT));
+        card.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView note = Ui.text(this, "", 13, Ui.MUTED);
+        note.setSingleLine(true);
+        note.setDuplicateParentStateEnabled(true);
+        note.setTextColor(Ui.capsuleTextColor(Ui.MUTED));
+        card.addView(note);
+        lastImg = img;
+        lastTitle = title;
+        lastNote = note;
+        return card;
+    }
+
+    private void loadPoster(ImageView img, String pic, int wDp, int hDp) {
+        Ui.loadPoster(this, img, pic, Ui.dp(this, wDp), Ui.dp(this, hDp));
+    }
+
+    // ------------------------------------------------------------ 轻量 HTTP（联想/热搜，照现版）
+    private String urlEncode(String value) {
+        try { return URLEncoder.encode(value, "UTF-8"); }
+        catch (Exception e) { return value; }
+    }
+
+    private JSONObject httpGetJson(String url, Map<String, String> headers, String ua) {
+        try {
+            okhttp3.OkHttpClient client =
+                    com.github.tvbox.osc.util.OkGoHelper.getDefaultClient();
+            if (client == null) client = com.github.catvod.net.OkHttp.client();
+            if (client == null) return null;
+            client = client.newBuilder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(5, TimeUnit.SECONDS)
+                    .build();
+            okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(url)
+                    .header("User-Agent",
+                            ua == null ? "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36" : ua);
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    rb.header(e.getKey(), e.getValue());
+                }
+            }
+            try (okhttp3.Response resp = client.newCall(rb.build()).execute()) {
+                if (resp.code() < 200 || resp.code() > 299 || resp.body() == null) return null;
+                return new JSONObject(resp.body().string());
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private JSONObject httpPostJson(String url, String body, Map<String, String> headers) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36");
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    conn.setRequestProperty(e.getKey(), e.getValue());
+                }
+            }
+            OutputStreamWriter writer = new OutputStreamWriter(conn.getOutputStream());
+            writer.write(body);
+            writer.close();
+            if (conn.getResponseCode() < 200 || conn.getResponseCode() > 299) return null;
+            return new JSONObject(readAll(conn));
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String readAll(HttpURLConnection conn) throws Exception {
+        java.io.InputStream in = conn.getInputStream();
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        in.close();
+        return out.toString("UTF-8");
+    }
+}

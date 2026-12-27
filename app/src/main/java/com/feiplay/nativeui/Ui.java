@@ -1,0 +1,1121 @@
+package com.feiplay.nativeui;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.net.Uri;
+import android.text.TextUtils;
+import android.util.DisplayMetrics;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.util.TypedValue;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+
+import androidx.recyclerview.widget.RecyclerView;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.Toast;
+import android.widget.TextView;
+
+import com.bumptech.glide.load.model.GlideUrl;
+import com.bumptech.glide.load.model.LazyHeaders;
+
+import org.json.JSONObject;
+
+import java.net.URLDecoder;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/** 全局样式：深底、白框焦点、无阴影。焦点框只圈图片，标题在框外。 */
+final class Ui {
+    // 主题色（设置-主题与外观四套实心深色，照现版 A FluentTheme；无模糊无阴影）
+    static int BG = Color.parseColor("#060B14");
+    static int PANEL = Color.parseColor("#16233B");
+    static final int TEXT = Color.WHITE;
+    static int MUTED = Color.parseColor("#A9B7CC");
+    static int PINK = Color.parseColor("#FF5C8A");
+    static final String[] THEME_NAMES = {"深海蓝", "石墨黑", "墨绿", "暗紫红"};
+    private static final int[][] THEMES = {
+            {0xFF060B14, 0xFF101B2E, 0xFFA9B7CC, 0xFF4CC9F0},
+            {0xFF0B0B0D, 0xFF161619, 0xFFA8A8B0, 0xFFF5B63F},
+            {0xFF0A120E, 0xFF12201A, 0xFFA3B8AC, 0xFF3ED598},
+            {0xFF140D12, 0xFF21141D, 0xFFBCA6B4, 0xFFF06BA8},
+    };
+
+    /**
+     * 详情入口路由（照 A）：TMDB 集成开且（内联播放开或样式二开）时先进
+     * TMDB 详情页（样式二在此生效），带站源引用，播放钮直达普通详情播；
+     * 否则普通详情。样式二开但没填 Token 也进（种子资料+明说），不假装没开。
+     */
+    static Intent detailIntent(Activity act, String sourceKey, String vodId,
+                               String name, String pic) {
+        boolean integration = Prefs.bool("tmdbIntegrationEnabled", true);
+        boolean style2 = integration && Prefs.bool("tmdbInlinePlaybackStyle2Enabled", false);
+        boolean inline = integration && Prefs.bool("tmdbDisableDetailJump", false)
+                && !Prefs.str("tmdbAccessToken", "").isEmpty();
+        if ((style2 || inline) && name != null && !name.isEmpty()
+                && vodId != null && !vodId.isEmpty()) {
+            Intent it = new Intent(act, TmdbDetailActivity.class);
+            it.putExtra("title", name);
+            it.putExtra("poster", pic == null ? "" : pic);
+            it.putExtra("sourceKey", sourceKey == null ? "" : sourceKey);
+            it.putExtra("vodId", vodId);
+            it.putExtra("vodName", name);
+            it.putExtra("vodPic", pic == null ? "" : pic);
+            return it;
+        }
+        Intent it = new Intent(act, DetailActivity.class);
+        it.putExtra("sourceKey", sourceKey);
+        it.putExtra("vodId", vodId);
+        it.putExtra("name", name);
+        it.putExtra("pic", pic);
+        return it;
+    }
+
+    static int themeIndex() {
+        try {
+            Integer v = com.orhanobut.hawk.Hawk.get("native_theme", 0);
+            return v == null ? 0 : Math.max(0, Math.min(3, v));
+        } catch (Throwable e) { return 0; }
+    }
+
+    static void applyTheme() {
+        int[] th = THEMES[themeIndex()];
+        BG = th[0]; PANEL = th[1]; MUTED = th[2]; PINK = th[3];
+        refreshThemeOptions();
+    }
+
+    // 主题子项真消费（themeConfig 与现版 A 互认）：字体大小/卡片圆角/界面风格/
+    // 保留模块品牌色。值缓存，applyTheme 时刷新，sp()/圆角走热路径不读 Hawk。
+    private static float fontScaleFactor = 1f;
+    private static float cornerFactor = 1f;
+    private static boolean modernStyle = false;
+    private static boolean brandColorsOn = true;
+    private static boolean themeOptionsLoaded = false;
+
+    static void refreshThemeOptions() {
+        themeOptionsLoaded = true;
+        try {
+            JSONObject cfg = Prefs.themeConfig();
+            switch (cfg.optString("fontScale", "NORMAL")) {
+                case "SMALL": fontScaleFactor = 0.9f; break;
+                case "LARGE": fontScaleFactor = 1.1f; break;
+                case "XLARGE": fontScaleFactor = 1.2f; break;
+                default: fontScaleFactor = 1f; break;
+            }
+            switch (cfg.optString("corner", "STANDARD")) {
+                case "SQUARE": cornerFactor = 0.25f; break;
+                case "ROUND": cornerFactor = 1.8f; break;
+                default: cornerFactor = 1f; break;
+            }
+            modernStyle = "MODERN".equals(cfg.optString("uiStyle", "CLASSIC"));
+            brandColorsOn = !cfg.has("brandColors") || cfg.optBoolean("brandColors", true);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void ensureThemeOptions() {
+        if (!themeOptionsLoaded) refreshThemeOptions();
+    }
+
+    /** 卡片圆角档位换算：方正收小、圆润放大，胶囊(999)不受影响。 */
+    static float cornerDp(float base) {
+        ensureThemeOptions();
+        return base >= 100f ? base : base * cornerFactor;
+    }
+
+    static boolean brandColors() {
+        ensureThemeOptions();
+        return brandColorsOn;
+    }
+    static final int CAP_BG = Color.argb(112, 0, 0, 0);
+
+    private Ui() {}
+
+    /** 设计稿 1280×720dp（与现版 A 同画布）；布局常量原按 960 写，改画布后整体等比缩小到 3/4。 */
+    static final float DESIGN_W = 1280f;
+    static final float DESIGN_H = 720f;
+
+    /** 按物理像素算目标密度：等比适配宽高，取小者保证整屏装得下。 */
+    static float targetDensity(int widthPx, int heightPx) {
+        int longSide = Math.max(widthPx, heightPx);
+        int shortSide = Math.min(widthPx, heightPx);
+        if (longSide <= 0 || shortSide <= 0) return 1f;
+        return Math.min(longSide / DESIGN_W, shortSide / DESIGN_H);
+    }
+
+    /** 每 1dp 占多少物理像素 = 屏宽像素 ÷ 1280，与 AutoSize 换算一致，诊断用。 */
+    private static int cachedW = -1, cachedH = -1;
+    private static float cachedUnit = 1f;
+
+    static float unitPx(Context c) {
+        DisplayMetrics real = realMetrics(c);
+        int w = real.widthPixels, h = real.heightPixels;
+        if (w != cachedW || h != cachedH) {
+            cachedW = w; cachedH = h;
+            cachedUnit = targetDensity(w, h);
+        }
+        return cachedUnit;
+    }
+
+    /** 物理像素（getRealMetrics），不是被 density 换算过的逻辑尺寸。 */
+    static DisplayMetrics realMetrics(Context c) {
+        DisplayMetrics dm = new DisplayMetrics();
+        try {
+            WindowManager wm = (WindowManager) c.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                wm.getDefaultDisplay().getRealMetrics(dm);
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) return dm;
+            }
+        } catch (Throwable ignored) {}
+        return c.getResources().getDisplayMetrics();
+    }
+
+    /** 密度由 AutoSize 按物理屏宽 ÷ 1280 设计稿换算，这里直接用 dp。 */
+    static int dp(Context c, float v) {
+        // DIP 换算就是乘 density；dp() 在绑卡/绘制热路径被调几千次，
+        // 不走 TypedValue.applyDimension 的分支与 DisplayMetrics 字段读取。
+        return Math.round(v * c.getResources().getDisplayMetrics().density);
+    }
+
+    /** 字号用 sp，跟随同一密度换算；再乘主题「字体大小」档位（设置里改完
+     *  调 applyTheme 刷新缓存，新建页面即生效，已建页面下次进入生效）。 */
+    static float sp(Context c, float v) {
+        ensureThemeOptions();
+        return v * fontScaleFactor;
+    }
+
+    private static GradientDrawable round(int fill, int stroke, int strokeW, float radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(radius);
+        if (strokeW > 0) d.setStroke(strokeW, stroke);
+        return d;
+    }
+
+    /** 胶囊/导航按钮：未聚焦半透明深底细白边，聚焦实心白底深字。 */
+    static StateListDrawable capsuleBg(Context c) {
+        ensureThemeOptions();
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_focused},
+                round(Color.WHITE, Color.WHITE, dp(c, 1), dp(c, 999)));
+        // 界面风格：经典=半透明深底细白边；现代=主题面板实底+强调色描边（无阴影无模糊）
+        s.addState(new int[]{}, modernStyle
+                ? round(PANEL, PINK, dp(c, 1), dp(c, 999))
+                : round(CAP_BG, Color.argb(160, 255, 255, 255), dp(c, 1), dp(c, 999)));
+        return s;
+    }
+
+    /**
+     * 胶囊文字颜色状态列表：聚焦深字、未聚焦用传入色（白/粉/置灰）。
+     * 只用状态列表，绝不在焦点监听里 setTextColor(int)：那会把状态列表
+     * 整个覆盖成单色，之后焦点恢复不触发监听时就白底白字（真机「热门电影」
+     * 字很淡就是这个）。需要变未聚焦色的地方（选集粉色、dock 置灰）换整张列表。
+     */
+    private static final java.util.Map<Integer, ColorStateList> CAP_TEXT_CACHE =
+            new java.util.HashMap<>();
+
+    static ColorStateList capsuleTextColor(int unfocused) {
+        // 未聚焦色只有白/粉/灰几种，绑卡时反复 new 状态列表纯属分配垃圾；
+        // ColorStateList 不可变，可安全共享。
+        synchronized (CAP_TEXT_CACHE) {
+            ColorStateList hit = CAP_TEXT_CACHE.get(unfocused);
+            if (hit != null) return hit;
+            ColorStateList made = new ColorStateList(
+                    new int[][]{{android.R.attr.state_focused}, {}},
+                    new int[]{Color.BLACK, unfocused});
+            if (CAP_TEXT_CACHE.size() < 32) CAP_TEXT_CACHE.put(unfocused, made);
+            return made;
+        }
+    }
+
+    /** 搜索键盘键（照原版 TvKeyboard）：方圆 10dp、深灰底、细白边，聚焦白底深字。 */
+    static StateListDrawable keyBg(Context c, boolean primary) {
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_focused},
+                round(Color.WHITE, Color.TRANSPARENT, 0, dp(c, cornerDp(10))));
+        s.addState(new int[]{}, round(
+                Color.parseColor(primary ? "#28313F" : "#1F2631"),
+                Color.argb(38, 255, 255, 255), dp(c, 1), dp(c, cornerDp(10))));
+        return s;
+    }
+
+    static Button capsule(Context c, String text) {
+        Button b = new Button(c);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(sp(c, 14));
+        // 文字垂直居中：关字体内边距（中文上下留白不对称，字看着偏下，
+        // 站源胶囊「片单精选」真机即此），gravity 写死居中不靠 Button 默认
+        b.setGravity(Gravity.CENTER);
+        b.setIncludeFontPadding(false);
+        b.setTextColor(capsuleTextColor(TEXT));
+        b.setBackground(capsuleBg(c));
+        b.setStateListAnimator(null);
+        b.setElevation(0);
+        int px = dp(c, 16), py = dp(c, 7);
+        b.setPadding(px, py, px, py);
+        b.setMinWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumWidth(0);
+        b.setMinimumHeight(0);
+        // 焦点字色重申状态列表（不写单色）：真机「首页」白底白字，
+        // 焦点变化时把整张列表重新挂上并刷新状态，聚焦恒黑字。
+        b.setOnFocusChangeListener((v, hasFocus) -> {
+            Button btn = (Button) v;
+            if (btn.getTextColors() == null
+                    || btn.getTextColors().getColorForState(
+                            new int[]{android.R.attr.state_focused}, Color.WHITE) != Color.BLACK) {
+                btn.setTextColor(capsuleTextColor(TEXT));
+            }
+            btn.refreshDrawableState();
+        });
+        return b;
+    }
+
+    /**
+     * 文件夹/分类条目判定（照原版 A VodItem.isCategoryEntry）：
+     * vod_tag=tag 为 folder/cover 即分类入口，点击下钻不进详情。
+     * tag 容错：源给的可能是 "Folder"、"folder "、"folder,xxx" 这类写法，
+     * 精确 equals 会漏判，漏判后条目落到 action 分发原地刷新，看着像
+     * 「只在当前界面变、没进子界面」（抖音源游戏等真机即此）。
+     * 兜底：个别源不给 tag、备注写「N 个分类」，同样按分类入口处理；
+     * 备注先剥 HTML、全角数字转半角、去掉全部空白（含不换行空格/全角
+     * 空格/零宽字符，Java \s 不认这些，旧正则就是栽在这），再匹配；
+     * 普通影片备注是集数/评分，不会误判。
+     */
+    private static final java.util.regex.Pattern TAG_PATTERN =
+            java.util.regex.Pattern.compile("<[^>]*>");
+
+    /** 去 HTML 标签：无 '<' 直接原串返回（绝大多数备注），有才走预编译正则。
+     *  旧写法绑卡时 replaceAll 每次现编译正则。 */
+    static String stripTags(String s) {
+        if (s == null || s.indexOf('<') < 0) return s == null ? "" : s;
+        return TAG_PATTERN.matcher(s).replaceAll("");
+    }
+
+    static boolean isFolder(com.github.tvbox.osc.bean.Movie.Video v) {
+        if (v == null) return false;
+        if (v.tag != null) {
+            for (String t : v.tag.toLowerCase(java.util.Locale.ROOT).split("[^a-z]+")) {
+                if ("folder".equals(t) || "cover".equals(t)) return true;
+            }
+        }
+        if (v.note == null) return false;
+        StringBuilder sb = new StringBuilder();
+        for (char c : stripTags(v.note).toCharArray()) {
+            if (c >= '０' && c <= '９') c = (char) (c - '０' + '0');
+            if (Character.isWhitespace(c) || c == '\u00A0' || c == '\u3000'
+                    || c == '\u200B' || c == '\uFEFF') continue;
+            sb.append(c);
+        }
+        return sb.toString().matches("^(共)?\\d+个(子)?分类([·|/].*)?$");
+    }
+
+    /** 海报图片焦点框：黑衬边+白框+内黑线三描边，白底/黑底封面都看得见。只圈图片。 */
+    static Drawable posterFrame(Context c) {
+        GradientDrawable outer = round(Color.TRANSPARENT, Color.BLACK, dp(c, 5), dp(c, cornerDp(10)));
+        GradientDrawable mid = round(Color.TRANSPARENT, Color.WHITE, dp(c, 4), dp(c, cornerDp(7)));
+        GradientDrawable inner = round(Color.TRANSPARENT, Color.BLACK, dp(c, 2), dp(c, cornerDp(5)));
+        LayerDrawable layer = new LayerDrawable(new Drawable[]{outer, mid, inner});
+        int i1 = dp(c, 5), i2 = dp(c, 9);
+        layer.setLayerInset(1, i1, i1, i1, i1);
+        layer.setLayerInset(2, i2, i2, i2, i2);
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_focused}, layer);
+        s.addState(new int[]{}, round(Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(c, cornerDp(8))));
+        return s;
+    }
+
+    /**
+     * 封面地址解析，规则同现版 A 的 Pic.kt / core ImgUtil.getUrl：
+     * 地址可带 @Headers={json}、@Cookie=、@User-Agent=、@Referer= 后缀，
+     * 拆出来作请求头；没带 Referer 时按域名补（豆瓣/腾讯/优酷等图源防盗链，
+     * 裸请求 403，海报只剩蓝色空块就是没走这层）。返回 Glide 可直接 load 的模型。
+     */
+    // 封面模型缓存：绑卡热路径每次都拆 @Headers、toLowerCase 全串、Uri.parse，
+    // 滚动回绑同一批海报全是重复活。GlideUrl/String 不可变，LRU 共享安全。
+    private static final java.util.Map<String, Object> PIC_MODEL_CACHE =
+            new java.util.LinkedHashMap<String, Object>(256, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Object> e) {
+                    return size() > 512;
+                }
+            };
+
+    static Object picModel(String raw) {
+        if (TextUtils.isEmpty(raw)) return null;
+        synchronized (PIC_MODEL_CACHE) {
+            Object hit = PIC_MODEL_CACHE.get(raw);
+            if (hit != null) return hit;
+        }
+        Object made = picModelUncached(raw);
+        if (made != null) {
+            synchronized (PIC_MODEL_CACHE) { PIC_MODEL_CACHE.put(raw, made); }
+        }
+        return made;
+    }
+
+    private static Object picModelUncached(String raw) {
+        String s = raw.trim();
+        if (s.startsWith("data:")) return s;
+        String url = s.split("@", 2)[0];
+        if (TextUtils.isEmpty(url)) return null;
+        Map<String, String> headers = new LinkedHashMap<>();
+        String encoded = headerValue(s, "@Headers=");
+        if (!TextUtils.isEmpty(encoded)) {
+            try {
+                JSONObject json = new JSONObject(URLDecoder.decode(encoded, "UTF-8"));
+                Iterator<String> keys = json.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    headers.put(k, json.optString(k));
+                }
+            } catch (Throwable ignored) {}
+        }
+        putHeader(headers, "Cookie", headerValue(s, "@Cookie="));
+        putHeader(headers, "User-Agent", headerValue(s, "@User-Agent="));
+        putHeader(headers, "Referer", headerValue(s, "@Referer="));
+        boolean hasReferer = false;
+        for (String k : headers.keySet()) if (k.equalsIgnoreCase("Referer")) hasReferer = true;
+        if (!hasReferer) putHeader(headers, "Referer", autoReferer(url));
+        if (headers.isEmpty()) return url;
+        LazyHeaders.Builder builder = new LazyHeaders.Builder();
+        for (Map.Entry<String, String> e : headers.entrySet()) builder.setHeader(e.getKey(), e.getValue());
+        return new GlideUrl(url, builder.build());
+    }
+
+    private static String headerValue(String s, String key) {
+        int i = s.indexOf(key);
+        if (i < 0) return null;
+        String rest = s.substring(i + key.length());
+        int at = rest.indexOf('@');
+        return at >= 0 ? rest.substring(0, at) : rest;
+    }
+
+    private static void putHeader(Map<String, String> headers, String key, String value) {
+        if (!TextUtils.isEmpty(key) && !TextUtils.isEmpty(value)) headers.put(key, value.trim());
+    }
+
+    /** 按域名补 Referer：豆瓣、腾讯、优酷这些图源都有防盗链（同现版 A）。 */
+    private static String autoReferer(String url) {
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("doubanio.com") || lower.contains("douban.com")) return "https://movie.douban.com/";
+        if (lower.contains("qpic.cn") || lower.contains("v.qq.com")) return "https://v.qq.com/";
+        if (lower.contains("ykimg.com") || lower.contains("youku.com")) return "https://www.youku.com/";
+        if (lower.contains("iqiyipic.com") || lower.contains("iqiyi.com")) return "https://www.iqiyi.com/";
+        if (lower.contains("mgtv.com") || lower.contains("hunantv.com")) return "https://www.mgtv.com/";
+        if (lower.contains("sohucs.com") || lower.contains("sohu.com")) return "https://tv.sohu.com/";
+        if (lower.contains("sinaimg.cn") || lower.contains("weibo.com")) return "https://weibo.com/";
+        if (lower.contains("126.net") || lower.contains("163.com")) return "https://music.163.com/";
+        if (lower.contains("hdslb.com") || lower.contains("bilibili.com")) return "https://www.bilibili.com/";
+        if (lower.contains("tmdb.org") || lower.contains("themoviedb.org")) return "https://www.themoviedb.org/";
+        try {
+            Uri uri = Uri.parse(url);
+            String host = uri.getHost();
+            if (!TextUtils.isEmpty(host)) {
+                String scheme = uri.getScheme();
+                return (TextUtils.isEmpty(scheme) ? "http" : scheme) + "://" + host + "/";
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * 海报墙方向键严格按格移动：上/下同列 ±cols，左/右同行 ±1，
+     * 不交给系统几何找焦点（海报高、下一行只露一半时系统会跳列/跳到
+     * 导航分类，Koh 真机「只摁上下焦点跳别的地方」就是这个）。
+     * 第一行上键、第一列左键走调用方给的原焦点链；其余边缘停原地。
+     * nearEnd 在焦点接近尾部时回调（分页预加载），可为 null。
+     * 返回 true 表示已处理，调用方不要再走默认分发。
+     */
+    static boolean moveGridFocus(RecyclerView rv, int cols, int count, int pos, int code,
+                                 Runnable firstRowUp, Runnable firstColLeft, Runnable nearEnd) {
+        if (pos < 0 || count <= 0) return false;
+        int target;
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                if (pos % cols == 0) {
+                    if (firstColLeft != null) firstColLeft.run();
+                    return true;
+                }
+                target = pos - 1;
+                break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                if (pos % cols == cols - 1 || pos >= count - 1) return true;
+                target = pos + 1;
+                break;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                if (pos < cols) {
+                    if (firstRowUp != null) firstRowUp.run();
+                    return true;
+                }
+                target = pos - cols;
+                break;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                if (pos / cols >= (count - 1) / cols) {
+                    // 已在最后一行：停原地，尾部下键触发下一页加载
+                    if (nearEnd != null) nearEnd.run();
+                    return true;
+                }
+                // 下一行不满、同列没格子时落下一行最近的格子（最后一个），不卡死
+                target = Math.min(pos + cols, count - 1);
+                break;
+            default:
+                return false;
+        }
+        focusGridItem(rv, target);
+        if (nearEnd != null && target >= count - cols * 2) nearEnd.run();
+        return true;
+    }
+
+    /** 焦点落到指定格：已挂载直接落（RecyclerView 最小滚动跟随，不整页翻）；
+     *  未挂载先滚到该格再落，落不上延一帧重试，绝不把焦点丢给系统乱找。 */
+    static void focusGridItem(RecyclerView rv, int pos) {
+        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(pos);
+        if (vh != null) { vh.itemView.requestFocus(); return; }
+        // 目标格未挂载：先把焦点交给 RecyclerView 本身再滚。直接 scrollToPosition
+        // 会回收当前焦点格，焦点丢失后系统找第一个可聚焦控件（首页导航），
+        // post 落焦前导航闪一下（真机封面上下切换闪导航即此）。
+        // RecyclerView 默认 FOCUS_AFTER_DESCENDANTS：直接 rv.requestFocus()
+        // 会先找子控件，滚回收焦点格后系统把焦点给页面第一个控件
+        // （首页导航一闪一闪即此）。停靠期间封死子孙焦点，焦点真停在
+        // 列表本身（无视觉），落到目标格后再恢复。
+        final int oldDesc = rv.getDescendantFocusability();
+        rv.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        rv.setFocusable(true);
+        rv.setFocusableInTouchMode(false);
+        rv.requestFocus();
+        rv.scrollToPosition(pos);
+        rv.post(() -> {
+            RecyclerView.ViewHolder v2 = rv.findViewHolderForAdapterPosition(pos);
+            if (v2 != null) {
+                rv.setDescendantFocusability(oldDesc);
+                v2.itemView.requestFocus();
+            } else rv.postDelayed(() -> {
+                RecyclerView.ViewHolder v3 = rv.findViewHolderForAdapterPosition(pos);
+                rv.setDescendantFocusability(oldDesc);
+                if (v3 != null) v3.itemView.requestFocus();
+                else rv.requestFocus();
+            }, 60);
+        });
+    }
+
+    /**
+     * 列表统一调校（不改长相/焦点规则）：关条目动画、关边缘辉光与滚动条绘制、
+     * 绑卡缓存与回收池放大到一屏量级，方向键连按/滚动时少建新 Holder、少绑卡。
+     * 回收池只放大前几个 viewType；Holder 里留的是已解码小图，量级可控。
+     */
+    static void tune(RecyclerView rv) {
+        if (rv == null) return;
+        rv.setItemAnimator(null);
+        rv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        rv.setVerticalScrollBarEnabled(false);
+        rv.setHorizontalScrollBarEnabled(false);
+        rv.setItemViewCacheSize(12);
+        RecyclerView.RecycledViewPool pool = rv.getRecycledViewPool();
+        for (int t = 0; t < 4; t++) pool.setMaxRecycledViews(t, 16);
+    }
+
+    private static RecyclerView.RecycledViewPool sharedRowPool;
+
+    /** 内层横排列表共享回收池：推荐/TMDB 每行新建内层 RV，
+     *  不共享时每行 Holder 都从零建。 */
+    static RecyclerView.RecycledViewPool sharedRowPool() {
+        if (sharedRowPool == null) {
+            sharedRowPool = new RecyclerView.RecycledViewPool();
+            sharedRowPool.setMaxRecycledViews(0, 24);
+        }
+        return sharedRowPool;
+    }
+
+    /**
+     * 海报加载统一入口：同图同尺寸重绑直接跳过（notifyDataSetChanged/焦点刷新
+     * 会把可见海报整批重绑，旧写法每张都 Glide.clear+load 闪占位、查缓存解码）。
+     * 加载失败清标记，下次重绑还能重试；空图清图清标记。
+     */
+    static void loadPoster(Activity act, android.widget.ImageView img, String raw,
+                           int wPx, int hPx) {
+        loadPoster(act, img, raw, wPx, hPx, PANEL);
+    }
+
+    /** placeholderColor=0 表示不设占位/错误图（保持各页原有加载长相）。 */
+    static void loadPoster(Activity act, android.widget.ImageView img, String raw,
+                           int wPx, int hPx, int placeholderColor) {
+        if (act == null || img == null) return;
+        Object model = picModel(raw);
+        if (model == null) {
+            if (img.getTag() != null) {
+                img.setTag(null);
+                com.bumptech.glide.Glide.with(act).clear(img);
+                img.setImageDrawable(null);
+            }
+            return;
+        }
+        String key = raw + "|" + wPx + "x" + hPx;
+        if (key.equals(img.getTag()) && img.getDrawable() != null) return;
+        img.setTag(key);
+        com.bumptech.glide.RequestBuilder<android.graphics.drawable.Drawable> req =
+                com.bumptech.glide.Glide.with(act).load(model)
+                .override(wPx, hPx)
+                .dontAnimate()
+                .centerCrop();
+        if (placeholderColor != 0) {
+            req = req.placeholder(
+                            new android.graphics.drawable.ColorDrawable(placeholderColor))
+                    .error(new android.graphics.drawable.ColorDrawable(placeholderColor));
+        }
+        req
+                .listener(new com.bumptech.glide.request.RequestListener<
+                        android.graphics.drawable.Drawable>() {
+                    @Override public boolean onLoadFailed(
+                            com.bumptech.glide.load.engine.GlideException e, Object m,
+                            com.bumptech.glide.request.target.Target<
+                                    android.graphics.drawable.Drawable> t,
+                            boolean first) {
+                        if (key.equals(img.getTag())) img.setTag(null);
+                        return false;
+                    }
+                    @Override public boolean onResourceReady(
+                            android.graphics.drawable.Drawable r, Object m,
+                            com.bumptech.glide.request.target.Target<
+                                    android.graphics.drawable.Drawable> t,
+                            com.bumptech.glide.load.DataSource src, boolean first) {
+                        return false;
+                    }
+                })
+                .into(img);
+    }
+
+    /** U6 书法挑尾字标（Koh 选定，照现版 A CustomNavigation 参数描）：
+     *  衬线斜体 Fei 白 / Play 浅蓝 #8EC9E8，25sp；下划线 104×12dp，
+     *  金色 #F5A623 左粗右细一挑上扬，青色 #35C4DC 副线托右半。宽 120dp 防尾字被切。 */
+    static View wordmark(Context c) {
+        return new View(c) {
+            private final android.graphics.Paint paint =
+                    new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path sub = new android.graphics.Path();
+            private final android.graphics.Path main = new android.graphics.Path();
+            private float feiW = -1f;
+            @Override protected void onMeasure(int wSpec, int hSpec) {
+                setMeasuredDimension(dp(getContext(), 120), dp(getContext(), 40));
+            }
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                Context ctx = getContext();
+                if (feiW < 0) {
+                    paint.setTypeface(android.graphics.Typeface.create(
+                            android.graphics.Typeface.SERIF,
+                            android.graphics.Typeface.BOLD_ITALIC));
+                    paint.setTextSize(dp(ctx, 25));
+                    feiW = paint.measureText("Fei");
+                    float w = dp(ctx, 104), h = dp(ctx, 12);
+                    float top = getHeight() - h;
+                    sub.reset();
+                    sub.moveTo(w * 0.42f, top + h * 0.82f);
+                    sub.quadTo(w * 0.72f, top + h * 0.95f, w * 0.98f, top + h * 0.30f);
+                    main.reset();
+                    main.moveTo(w * 0.01f, top + h * 0.55f);
+                    main.quadTo(w * 0.45f, top + h * 0.92f, w * 1.0f, top + h * 0.05f);
+                    main.quadTo(w * 0.48f, top + h * 0.62f, w * 0.02f, top + h * 0.88f);
+                    main.close();
+                }
+                float baseline = dp(ctx, 26);
+                paint.setStyle(android.graphics.Paint.Style.FILL);
+                paint.setColor(Color.WHITE);
+                canvas.drawText("Fei", 0, baseline, paint);
+                paint.setColor(0xFF8EC9E8);
+                canvas.drawText("Play", feiW, baseline, paint);
+                float h = dp(ctx, 12);
+                paint.setColor(0xFF35C4DC);
+                paint.setStyle(android.graphics.Paint.Style.STROKE);
+                paint.setStrokeWidth(h * 0.14f);
+                paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                canvas.drawPath(sub, paint);
+                paint.setColor(0xFFF5A623);
+                paint.setStyle(android.graphics.Paint.Style.FILL);
+                canvas.drawPath(main, paint);
+            }
+        };
+    }
+
+
+    /** 全页统一视觉边距（dp）：胶囊右缘、海报图右缘、分类行右端都对齐到距屏边 28dp。
+     *  海报卡自带 6dp 外边距，网格容器需反向 -6dp 外扩（见各页 plp/glp），
+     *  这样卡图边缘 = 28dp，与顶部胶囊右缘同线（几何实测：1280 设计宽下
+     *  右缘 x=1252dp；旧版胶囊 28 / 海报 34 / 分类末项 38 三条线不齐）。 */
+    static final int EDGE_DP = 28;
+    static final int CARD_MARGIN_DP = 6;
+
+    // 首页布局档位（照原版 A ThemeState.HomeLayoutStyle，键 themeConfig.homeLayout）
+    static final int HOME_POSTER_WALL = 0;   // 现行海报墙：6 列竖卡，无横幅
+    static final int HOME_QIYIGUO = 1;       // 奇异果大横幅：横幅 + 6 列竖卡
+    static final int HOME_TENCENT = 2;       // 腾讯风格：横幅 + 5 列横卡
+    static final int HOME_EMBY = 3;          // Emby影院：横幅 + 5 列横卡
+    private static final String[] HOME_LAYOUT_NAMES = {
+            "POSTER_WALL", "QIYIGUO_BANNER", "TENCENT_HOME", "EMBY_CINEMA"};
+
+    /** 读首页布局档位：优先原版 A 的 themeConfig JSON（homeLayout 字段），
+     *  其次原生键 native_home_layout（同名字符串或序号），都没有回海报墙。 */
+    static int homeLayout() {
+        try {
+            String cfg = com.orhanobut.hawk.Hawk.get("themeConfig", "");
+            if (cfg != null && !cfg.trim().isEmpty()) {
+                String v = new JSONObject(cfg).optString("homeLayout", "");
+                for (int i = 0; i < HOME_LAYOUT_NAMES.length; i++) {
+                    if (HOME_LAYOUT_NAMES[i].equalsIgnoreCase(v.trim())) return i;
+                }
+            }
+            String v = com.orhanobut.hawk.Hawk.get("native_home_layout", "");
+            if (v != null) {
+                for (int i = 0; i < HOME_LAYOUT_NAMES.length; i++) {
+                    if (HOME_LAYOUT_NAMES[i].equalsIgnoreCase(v.trim())) return i;
+                }
+                int n = Integer.parseInt(v.trim());
+                if (n >= 0 && n < HOME_LAYOUT_NAMES.length) return n;
+            }
+        } catch (Throwable ignored) {}
+        return HOME_POSTER_WALL;
+    }
+
+    static String homeLayoutName(int layout) {
+        return layout >= 0 && layout < HOME_LAYOUT_NAMES.length
+                ? HOME_LAYOUT_NAMES[layout] : HOME_LAYOUT_NAMES[0];
+    }
+
+    // ------------------------------------------------------------ 站源 action 条目
+    // 照原版 A MobileActionHandler 分发：action 是 JSON 弹交互框（input/multiInput/
+    // menu/select/msgbox/browser），是普通字符串调爬虫 action（type3 走
+    // Spider.action，其余走 HTTP ac=action）；返回 JSON 的 toast/actionId 再分发
+    // __keep__/__detail__/__self_search__/__refresh__/__copy__/下一层弹窗。
+    // 原生无二维码库：qrcode 字段以文本呈现可复制，initAction 轮询照常跑，
+    // 扫码登录完成仍能被轮询结果推进。旋转验证码（captcha）只提交字段不做手势。
+
+    private static final java.util.Set<String> ACTION_APIS = new java.util.HashSet<>(
+            java.util.Arrays.asList("csp_Introduce", "csp_Config", "csp_Push"));
+
+    static boolean isActionItem(com.github.tvbox.osc.bean.Movie.Video v, String sourceKey) {
+        if (v == null) return false;
+        if (!TextUtils.isEmpty(v.action) || "action".equals(v.tag)) return true;
+        try {
+            com.github.tvbox.osc.bean.SourceBean bean =
+                    com.github.tvbox.osc.api.ApiConfig.get().getSource(sourceKey);
+            return bean != null && ACTION_APIS.contains(bean.getApi());
+        } catch (Throwable e) { return false; }
+    }
+
+    /** 执行 action 条目。onRefresh 供 __refresh__ 回调（可为 null）；returnFocus 弹窗关后回焦。 */
+    static void handleAction(Activity act, com.github.tvbox.osc.bean.Movie.Video v,
+                             String sourceKey, Runnable onRefresh, View returnFocus) {
+        if (act == null || v == null) return;
+        String action = !TextUtils.isEmpty(v.action) ? v.action : v.id;
+        if (TextUtils.isEmpty(action)) return;
+        JSONObject config = parseJsonObject(action);
+        if (config != null) {
+            presentAction(act, config, sourceKey, onRefresh, returnFocus);
+            return;
+        }
+        submitAction(act, action, null, sourceKey, onRefresh, returnFocus, v.id);
+    }
+
+    private static JSONObject parseJsonObject(String s) {
+        if (s == null) return null;
+        try {
+            JSONObject o = new JSONObject(s.trim());
+            return o;
+        } catch (Throwable e) { return null; }
+    }
+
+    private static void toast(Activity act, String msg) {
+        if (msg == null || msg.trim().isEmpty()) return;
+        act.runOnUiThread(() -> Toast.makeText(act, msg, Toast.LENGTH_SHORT).show());
+    }
+
+    private static void submitAction(Activity act, String action, String value,
+                                     String sourceKey, Runnable onRefresh, View returnFocus,
+                                     String fallbackDetailId) {
+        if (TextUtils.isEmpty(action)) return;
+        new Thread(() -> {
+            String result;
+            try {
+                result = callAction(sourceKey, action, value);
+            } catch (Throwable e) {
+                toast(act, "调用失败：" + (e.getMessage() == null ? "" : e.getMessage()));
+                return;
+            }
+            boolean empty = result == null || result.trim().isEmpty()
+                    || (parseJsonObject(result) != null && parseJsonObject(result).length() == 0);
+            if (empty && !TextUtils.isEmpty(fallbackDetailId) && isActionSource(sourceKey)) {
+                // 照 A：动作源空回包时补调 detailContent 触发源内逻辑
+                try {
+                    com.github.tvbox.osc.bean.SourceBean bean =
+                            com.github.tvbox.osc.api.ApiConfig.get().getSource(sourceKey);
+                    if (bean != null) com.github.tvbox.osc.api.ApiConfig.get().getCSP(bean)
+                            .detailContent(java.util.Collections.singletonList(fallbackDetailId));
+                } catch (Throwable ignored) {}
+                return;
+            }
+            act.runOnUiThread(() -> handleActionResult(act, result, sourceKey, onRefresh, returnFocus));
+        }, "vod-action").start();
+    }
+
+    private static boolean isActionSource(String sourceKey) {
+        try {
+            com.github.tvbox.osc.bean.SourceBean bean =
+                    com.github.tvbox.osc.api.ApiConfig.get().getSource(sourceKey);
+            return bean != null && ACTION_APIS.contains(bean.getApi());
+        } catch (Throwable e) { return false; }
+    }
+
+    private static String callAction(String sourceKey, String action, String value) throws Exception {
+        com.github.tvbox.osc.bean.SourceBean source =
+                com.github.tvbox.osc.api.ApiConfig.get().getSource(sourceKey);
+        if (source == null) return "";
+        if (source.getType() == 3
+                || com.github.tvbox.osc.api.ApiConfig.isNodeJsSource(source)) {
+            // 照 A：type3/Node 源只传 action 字符串（value 不下传，A 同此行为）
+            com.github.catvod.crawler.Spider spider =
+                    com.github.tvbox.osc.api.ApiConfig.get().getCSP(source);
+            String r = spider == null ? null : spider.action(action);
+            return r == null ? "" : r;
+        }
+        android.net.Uri.Builder b = android.net.Uri.parse(source.getApi()).buildUpon()
+                .appendQueryParameter("ac", "action")
+                .appendQueryParameter("action", action);
+        if (!TextUtils.isEmpty(value)) b.appendQueryParameter("value", value);
+        if (!TextUtils.isEmpty(source.getExt())) b.appendQueryParameter("extend", source.getExt());
+        String r = com.github.catvod.net.OkHttp.string(b.build().toString());
+        return r == null ? "" : r;
+    }
+
+    private static void handleActionResult(Activity act, String result, String sourceKey,
+                                           Runnable onRefresh, View returnFocus) {
+        if (result == null || result.trim().isEmpty()) return;
+        JSONObject json = parseJsonObject(result);
+        if (json == null) { toast(act, result); return; }
+        String toastText = json.optString("toast", "");
+        if (!toastText.isEmpty()) toast(act, toastText);
+        JSONObject actionMap = null;
+        Object data = json.opt("action");
+        if (data instanceof JSONObject) actionMap = (JSONObject) data;
+        else if (data instanceof String) actionMap = parseJsonObject((String) data);
+        else if (json.has("type") || json.has("actionId")) actionMap = json;
+        if (actionMap == null) return;
+        String actionId = actionMap.optString("actionId", "");
+        switch (actionId) {
+            case "__keep__": {
+                String msg = actionMap.optString("msg", "");
+                if (!msg.isEmpty()) {
+                    JSONObject cfg = new JSONObject();
+                    try {
+                        cfg.put("type", "input").put("title", "消息")
+                                .put("msg", msg).put("button", 1);
+                    } catch (Throwable ignored) {}
+                    presentAction(act, cfg, sourceKey, onRefresh, returnFocus);
+                }
+                break;
+            }
+            case "__detail__": {
+                String ids = actionMap.optString("ids", "");
+                if (!ids.isEmpty()) {
+                    String skey = actionMap.optString("skey", "");
+                    Intent it = detailIntent(act,
+                            skey.isEmpty() ? sourceKey : skey, ids,
+                            actionMap.optString("name", ""), actionMap.optString("pic", ""));
+                    act.startActivity(it);
+                }
+                break;
+            }
+            case "__self_search__": {
+                String keyword = actionMap.optString("tid", "");
+                if (!keyword.isEmpty()) {
+                    String skey = actionMap.optString("skey", "");
+                    Intent it = new Intent(act, SearchActivity.class);
+                    it.putExtra("keyword", keyword);
+                    // skey 非空即限定单源搜（照 A restrictSourceKey）
+                    if (!skey.isEmpty()) it.putExtra("sourceKey", skey);
+                    act.startActivity(it);
+                }
+                break;
+            }
+            case "__refresh__":
+                if (onRefresh != null) onRefresh.run();
+                break;
+            case "__copy__":
+                copyText(act, actionMap.optString("text", ""));
+                break;
+            default:
+                if (actionMap.has("type")) {
+                    presentAction(act, actionMap, sourceKey, onRefresh, returnFocus);
+                }
+                break;
+        }
+    }
+
+    private static void copyText(Activity act, String text) {
+        if (TextUtils.isEmpty(text)) return;
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                    act.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(
+                    android.content.ClipData.newPlainText("", text));
+            toast(act, "已复制");
+        } catch (Throwable ignored) {}
+    }
+
+    private static void presentAction(Activity act, JSONObject config, String sourceKey,
+                                      Runnable onRefresh, View returnFocus) {
+        String type = config.optString("type", "input");
+        if (type.isEmpty()) type = "input";
+        if ("browser".equals(type)) {
+            String url = config.optString("url", "");
+            if (url.isEmpty()) { toast(act, "URL 为空"); return; }
+            try {
+                act.startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+            } catch (Throwable e) {
+                copyText(act, url);
+                toast(act, "没有可打开链接的应用，地址已复制");
+            }
+            return;
+        }
+        final String fType = type;
+        AlertDialog.Builder builder = new AlertDialog.Builder(act);
+        String title = config.optString("title", "");
+        builder.setTitle(title.isEmpty() ? "输入" : title);
+        android.widget.LinearLayout box = new android.widget.LinearLayout(act);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = dp(act, 20);
+        box.setPadding(pad, dp(act, 8), pad, 0);
+        String msg = config.optString("msg", "");
+        if ("msgbox".equals(fType) && msg.isEmpty()) {
+            msg = config.optString("htmlMsg", "").replaceAll("<[^>]*>", "");
+        }
+        if (!msg.isEmpty()) {
+            TextView tv = text(act, msg, 14, MUTED);
+            box.addView(tv);
+        }
+        String imageUrl = config.optString("imageUrl", "");
+        if (!imageUrl.isEmpty()) {
+            android.widget.ImageView img = new android.widget.ImageView(act);
+            img.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+            int h = Math.max(120, Math.min(300, config.optInt("imageHeight", 200)));
+            android.widget.LinearLayout.LayoutParams ilp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(act, h));
+            ilp.topMargin = dp(act, 10);
+            box.addView(img, ilp);
+            Object model = picModel(imageUrl);
+            if (model != null) com.bumptech.glide.Glide.with(act).load(model).into(img);
+        }
+        String qrcode = config.optString("qrcode", "");
+        if (!qrcode.isEmpty()) {
+            TextView tv = text(act, "二维码内容（长按复制）：" + qrcode, 13, TEXT);
+            tv.setTextIsSelectable(true);
+            android.widget.LinearLayout.LayoutParams qlp =
+                    new android.widget.LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            qlp.topMargin = dp(act, 10);
+            box.addView(tv, qlp);
+        }
+        final java.util.List<android.widget.EditText> edits = new ArrayList<>();
+        final java.util.List<String> editIds = new ArrayList<>();
+        final java.util.List<String> menuActions = new ArrayList<>();
+        final java.util.List<String> selectActions = new ArrayList<>();
+        final boolean[] selectChecked;
+        if ("menu".equals(fType)) {
+            org.json.JSONArray options = config.optJSONArray("option");
+            java.util.List<String> names = new ArrayList<>();
+            if (options != null) {
+                for (int i = 0; i < options.length(); i++) {
+                    Object o = options.opt(i);
+                    if (o instanceof JSONObject) {
+                        names.add(((JSONObject) o).optString("name", ""));
+                        menuActions.add(((JSONObject) o).optString("action", ""));
+                    } else if (o != null) {
+                        String t = String.valueOf(o);
+                        int dollar = t.indexOf('$');
+                        if (dollar >= 0) {
+                            names.add(t.substring(0, dollar));
+                            menuActions.add(t.substring(dollar + 1));
+                        } else { names.add(t); menuActions.add(t); }
+                    }
+                }
+            }
+            builder.setItems(names.toArray(new CharSequence[0]), (d, which) -> {
+                if (which >= 0 && which < menuActions.size()
+                        && !menuActions.get(which).isEmpty()) {
+                    submitAction(act, menuActions.get(which), null,
+                            sourceKey, onRefresh, returnFocus, null);
+                }
+            });
+            selectChecked = new boolean[0];
+        } else if ("select".equals(fType)) {
+            org.json.JSONArray options = config.optJSONArray("option");
+            java.util.List<String> names = new ArrayList<>();
+            java.util.List<Boolean> checked = new ArrayList<>();
+            if (options != null) {
+                for (int i = 0; i < options.length(); i++) {
+                    Object o = options.opt(i);
+                    if (o instanceof JSONObject) {
+                        names.add(((JSONObject) o).optString("name", ""));
+                        selectActions.add(((JSONObject) o).optString("action", ""));
+                        checked.add(((JSONObject) o).optBoolean("selected", false));
+                    } else if (o != null) {
+                        String t = String.valueOf(o);
+                        int dollar = t.indexOf('$');
+                        if (dollar >= 0) {
+                            names.add(t.substring(0, dollar));
+                            selectActions.add(t.substring(dollar + 1));
+                        } else { names.add(t); selectActions.add(t); }
+                        checked.add(false);
+                    }
+                }
+            }
+            selectChecked = new boolean[checked.size()];
+            for (int i = 0; i < checked.size(); i++) selectChecked[i] = checked.get(i);
+            builder.setMultiChoiceItems(names.toArray(new CharSequence[0]), selectChecked,
+                    (d, which, isChecked) -> selectChecked[which] = isChecked);
+            builder.setPositiveButton("确定", (d, which) -> {
+                String actionId = config.optString("actionId", "");
+                if (actionId.isEmpty()) return;
+                org.json.JSONArray selected = new org.json.JSONArray();
+                for (int i = 0; i < selectActions.size(); i++) {
+                    if (i < selectChecked.length && selectChecked[i]
+                            && !selectActions.get(i).isEmpty()) {
+                        selected.put(selectActions.get(i));
+                    }
+                }
+                JSONObject value = new JSONObject();
+                try { value.put("selected", selected); } catch (Throwable ignored) {}
+                submitAction(act, actionId, value.toString(),
+                        sourceKey, onRefresh, returnFocus, null);
+            });
+        } else if ("multiInput".equals(fType) || "multiInputX".equals(fType)) {
+            selectChecked = new boolean[0];
+            org.json.JSONArray inputs = config.optJSONArray("input");
+            if (inputs != null) {
+                for (int i = 0; i < inputs.length(); i++) {
+                    JSONObject in = inputs.optJSONObject(i);
+                    if (in == null) continue;
+                    String id = in.optString("id", "");
+                    android.widget.EditText et = new android.widget.EditText(act);
+                    et.setHint(in.optString("tip", in.optString("name", "请输入")));
+                    et.setText(in.optString("value", ""));
+                    et.setSingleLine(true);
+                    box.addView(et);
+                    edits.add(et);
+                    editIds.add(id);
+                }
+            }
+            builder.setPositiveButton("确定", (d, which) -> {
+                String actionId = config.optString("actionId", "");
+                if (actionId.isEmpty()) return;
+                JSONObject value = new JSONObject();
+                for (int i = 0; i < edits.size(); i++) {
+                    try {
+                        value.put(editIds.get(i), edits.get(i).getText().toString());
+                    } catch (Throwable ignored) {}
+                }
+                submitAction(act, actionId, value.toString(),
+                        sourceKey, onRefresh, returnFocus, null);
+            });
+        } else if ("msgbox".equals(fType)) {
+            selectChecked = new boolean[0];
+            builder.setPositiveButton("确定", (d, which) -> {
+                String actionId = config.optString("actionId", "");
+                if (!actionId.isEmpty()) {
+                    submitAction(act, actionId, null, sourceKey, onRefresh, returnFocus, null);
+                }
+            });
+        } else {
+            // input（默认）：button=1 只展示消息不输入；3 带复制，4 带清空
+            selectChecked = new boolean[0];
+            int button = config.optInt("button", 2);
+            if (button != 1) {
+                android.widget.EditText et = new android.widget.EditText(act);
+                String tip = config.optString("tip", "");
+                et.setHint(tip.isEmpty() ? "请输入" : tip);
+                et.setText(config.optString("value", ""));
+                boolean longText = "long_text".equals(config.optString("msgType", ""));
+                et.setSingleLine(!longText);
+                if (longText) et.setMaxLines(5);
+                box.addView(et);
+                edits.add(et);
+                editIds.add(config.optString("id", "value"));
+                if (button == 3) {
+                    builder.setNeutralButton("复制",
+                            (d, which) -> copyText(act, et.getText().toString()));
+                } else if (button == 4) {
+                    builder.setNeutralButton("清空", (d, which) -> et.setText(""));
+                }
+                builder.setPositiveButton("确定", (d, which) -> {
+                    String actionId = config.optString("actionId", "");
+                    if (actionId.isEmpty()) return;
+                    JSONObject value = new JSONObject();
+                    String id = editIds.get(0);
+                    try {
+                        value.put(id.isEmpty() ? "value" : id, et.getText().toString());
+                    } catch (Throwable ignored) {}
+                    submitAction(act, actionId, value.toString(),
+                            sourceKey, onRefresh, returnFocus, null);
+                });
+            }
+        }
+        if (box.getChildCount() > 0 && !"menu".equals(fType) && !"select".equals(fType)) {
+            android.widget.ScrollView scroll = new android.widget.ScrollView(act);
+            scroll.addView(box);
+            builder.setView(scroll);
+        }
+        builder.setNegativeButton("取消", (d, which) -> {
+            String cancel = config.optString("cancelAction", "");
+            if (!cancel.isEmpty()) {
+                new Thread(() -> {
+                    try { callAction(sourceKey, cancel, config.optString("cancelValue", "")); }
+                    catch (Throwable ignored) {}
+                }, "vod-action-cancel").start();
+            }
+        });
+        AlertDialog dialog = builder.create();
+        dialog.setOnDismissListener(d -> {
+            if (returnFocus != null) returnFocus.post(returnFocus::requestFocus);
+        });
+        dialog.show();
+        // 扫码/登录类：打开即跑 initAction，结果回来替换当前弹窗（照 A startPolling）
+        String initAction = config.optString("initAction", "");
+        if (!initAction.isEmpty()) {
+            new Thread(() -> {
+                String result;
+                try {
+                    result = callAction(sourceKey, initAction,
+                            config.optString("initValue", ""));
+                } catch (Throwable e) {
+                    toast(act, "轮询失败：" + (e.getMessage() == null ? "" : e.getMessage()));
+                    return;
+                }
+                act.runOnUiThread(() -> {
+                    if (!dialog.isShowing()) return;
+                    dialog.dismiss();
+                    handleActionResult(act, result, sourceKey, onRefresh, returnFocus);
+                });
+            }, "vod-action-poll").start();
+        }
+    }
+
+    static TextView text(Context c, String t, float sp, int color) {
+        TextView tv = new TextView(c);
+        tv.setText(t);
+        tv.setTextSize(sp(c, sp));
+        tv.setTextColor(color);
+        tv.setGravity(Gravity.CENTER_VERTICAL);
+        return tv;
+    }
+}

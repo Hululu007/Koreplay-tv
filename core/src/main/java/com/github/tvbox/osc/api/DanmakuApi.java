@@ -72,10 +72,7 @@ public class DanmakuApi {
     }
 
     public static String getDisplayApiUrl() {
-        String custom = Hawk.get(HawkConfig.DANMU_API, "");
-        if (!TextUtils.isEmpty(custom)) return custom.trim();
-        String config = ApiConfig.get().getDanmaku().trim();
-        return TextUtils.isEmpty(config) ? "" : config;
+        return getApiUrl();
     }
 
     public static void setCustomApi(String api) {
@@ -210,8 +207,7 @@ public class DanmakuApi {
 
     /** 用户自定义的 LogVar 型弹幕服务根地址；占位符/搜索型接口返回空 */
     public static String getCustomDanmakuBaseUrl() {
-        String custom = Hawk.get(HawkConfig.DANMU_API, "");
-        String url = TextUtils.isEmpty(custom) ? ApiConfig.get().getDanmaku().trim() : custom.trim();
+        String url = getApiUrl();
         if (TextUtils.isEmpty(url) || hasPlaceholder(url) || isDanmakuSearchApi(url)) return "";
         return normalizeBaseUrl(url);
     }
@@ -446,8 +442,25 @@ public class DanmakuApi {
 
     private static String getApiUrl() {
         String custom = Hawk.get(HawkConfig.DANMU_API, "");
-        if (!TextUtils.isEmpty(custom)) return custom.trim();
-        return ApiConfig.get().getDanmaku().trim();
+        if (!TextUtils.isEmpty(custom) && !TextUtils.isEmpty(custom.trim()))
+            return custom.trim();
+        String config = ApiConfig.get().getDanmaku().trim();
+        if (!TextUtils.isEmpty(config)) return config;
+        // 设置里 LogVar 列表（mobile_logvar_sources）存了源但 danmu_api 未同步时，
+        // 不能误报未配置：取列表第一个可用地址。
+        try {
+            String raw = Hawk.get("mobile_logvar_sources", "");
+            if (!TextUtils.isEmpty(raw)) {
+                JSONArray sources = new JSONArray(raw);
+                for (int i = 0; i < sources.length(); i++) {
+                    JSONObject item = sources.optJSONObject(i);
+                    String url = item == null ? "" : item.optString("url", "").trim();
+                    if (!TextUtils.isEmpty(url)) return url;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     private static boolean hasPlaceholder(String apiUrl) {

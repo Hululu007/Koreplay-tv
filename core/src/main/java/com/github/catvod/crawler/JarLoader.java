@@ -40,11 +40,43 @@ public class JarLoader {
     private final ConcurrentHashMap<String, String> aliases = new ConcurrentHashMap<>();
     private final ProtectedInitJar protectedInitJar = new ProtectedInitJar();
     private volatile String recent = MAIN_KEY;
+    // 当前主 jar 的内容键（contentNamed 的 md5 文件名）：切接口时主 jar 换了，
+    // 爬虫缓存键必须跟着换，否则同站源 key 会复用旧 jar 的爬虫类。
+    private volatile String mainContentKey = MAIN_KEY;
 
     public boolean load(String cache) {
-        boolean success = load(MAIN_KEY, FileUtils.contentNamed(new File(cache), jarDir()));
-        if (success) recent = MAIN_KEY;
-        return success;
+        File file = FileUtils.contentNamed(new File(cache), jarDir());
+        if (!exists(file)) return false;
+        String contentKey = file.getName();
+        synchronized (lock(MAIN_KEY)) {
+            // 同一份 jar 切回来直接复用已加载的 DexClassLoader，不重跑 Init。
+            if (loaders.containsKey(contentKey)) {
+                loaders.put(MAIN_KEY, loaders.get(contentKey));
+                Method proxy = proxyMethods.get(contentKey);
+                if (proxy != null) proxyMethods.put(MAIN_KEY, proxy);
+                Method danmu = danmuClickMethods.get(contentKey);
+                if (danmu != null) danmuClickMethods.put(MAIN_KEY, danmu);
+                Method danmuLong = danmuLongClickMethods.get(contentKey);
+                if (danmuLong != null) danmuLongClickMethods.put(MAIN_KEY, danmuLong);
+                mainContentKey = contentKey;
+                recent = contentKey;
+                injectProxyPort(loaders.get(contentKey));
+                return true;
+            }
+            boolean success = load(contentKey, file);
+            if (success) {
+                loaders.put(MAIN_KEY, loaders.get(contentKey));
+                Method proxy = proxyMethods.get(contentKey);
+                if (proxy != null) proxyMethods.put(MAIN_KEY, proxy);
+                Method danmu = danmuClickMethods.get(contentKey);
+                if (danmu != null) danmuClickMethods.put(MAIN_KEY, danmu);
+                Method danmuLong = danmuLongClickMethods.get(contentKey);
+                if (danmuLong != null) danmuLongClickMethods.put(MAIN_KEY, danmuLong);
+                mainContentKey = contentKey;
+                recent = contentKey;
+            }
+            return success;
+        }
     }
 
     public void setRecentJarKey(String key) {
@@ -75,6 +107,7 @@ public class JarLoader {
         siteJarKeys.clear();
         aliases.clear();
         recent = MAIN_KEY;
+        mainContentKey = MAIN_KEY;
     }
 
     private boolean load(String key, File file) {
@@ -210,8 +243,10 @@ public class JarLoader {
         jar = jar == null ? "" : jar;
         if (TextUtils.isEmpty(api)) return new SpiderNull();
 
-        String jaKey = TextUtils.isEmpty(jar) ? MAIN_KEY : jarKey(jar);
-        String spKey = jaKey + key;
+        String jaKey = TextUtils.isEmpty(jar) ? mainContentKey : jarKey(jar);
+        // 爬虫按 jar+站源+api+ext 缓存：切接口回来同定义直接复用，
+        // ext 变了新建，不串源也不重初始化。
+        String spKey = jaKey + "|" + key + "|" + api + "|" + ext;
         recent = jaKey;
         siteJarKeys.put(key, jaKey);
         injectProxyPort(loaders.get(jaKey));
@@ -223,7 +258,7 @@ public class JarLoader {
         }
 
         try {
-            if (!MAIN_KEY.equals(jaKey)) parseJar(jaKey, jar);
+            if (!TextUtils.isEmpty(jar)) parseJar(jaKey, jar);
             DexClassLoader loader = loaders.get(jaKey);
             if (loader == null) return new SpiderNull();
             Spider spider = (Spider) loader.loadClass("com.github.catvod.spider." + className(api)).newInstance();

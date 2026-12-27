@@ -298,19 +298,213 @@ public class OkGoHelper {
     static OkHttpClient defaultClient = null;
     static OkHttpClient noRedirectClient = null;
 
+    // 启动优化：三个 OkHttpClient + Picasso + DoH 解析不在 Application.onCreate
+    // 主线程同步做（弱电视上拖首帧）。后台线程初始化，真正取 client 时
+    // ensureInit 等它完成，语义与同步 init 一致，不会拿到 null。
+    private static volatile boolean initDone = false;
+    private static Thread initThread = null;
+    private static volatile Thread initializingThread = null;
+
+    public static void initAsync() {
+        synchronized (OkGoHelper.class) {
+            if (initDone || initThread != null) return;
+            initThread = new Thread(() -> {
+                try { init(); } catch (Throwable ignored) {}
+            }, "okgo-init");
+            initThread.start();
+        }
+    }
+
+    private static void ensureInit() {
+        if (initDone || Thread.currentThread() == initializingThread) return;
+        Thread t;
+        synchronized (OkGoHelper.class) { t = initThread; }
+        if (t != null && t != Thread.currentThread()) {
+            try { t.join(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        if (!initDone) init();
+    }
+
     public static OkHttpClient getDefaultClient() {
+        ensureInit();
         return defaultClient;
     }
 
     public static OkHttpClient getNoRedirectClient() {
+        ensureInit();
         return noRedirectClient;
     }
 
     public static OkHttpClient getItvClient() {
+        ensureInit();
         return ItvClient;
     }
 
-    public static void init() {
+    /**
+     * 直播订阅多路拉取：bit.ly 短链跳 raw.githubusercontent 这类地址，
+     * 电视上默认客户端（接口代理规则+自定义 DNS）和系统 DNS 直连
+     * 都可能到不了（DNS 污染/连接被断，SocketException）。
+     * 依次试：默认客户端 → 系统 DNS+系统代理 → 系统 DNS 直连 →
+     * 腾讯 DoH 直连 → 阿里 DoH 直连；最终地址（跟完重定向）是
+     * raw.githubusercontent 时再试 gh-proxy 镜像——短链本身不含
+     * raw 字样，只查传入 URL 镜像永远不触发，必须记重定向落点。
+     * 总预算封顶（默认 30 秒，与 LiveLoader 等待窗对齐；旧版每路
+     * 8+12 秒串行五路加镜像最坏 100 秒以上，等待窗先超时误报）。
+     * 单路 callTimeout 封顶，HTTP 错误码只废这一路、继续下一路
+     * 与镜像（代理/DoH 路由不同，403/404 未必每路都一样）。
+     * 全失败抛最后一条路的异常（调用方把原文显示出来方便定位）。
+     */
+    public static String fetchLiveText(String url, String ua) throws java.io.IOException {
+        return fetchLiveText(url, ua, 30_000);
+    }
+
+    public static String fetchLiveText(String url, String ua, long budgetMs)
+            throws java.io.IOException {
+        ensureInit();
+        long deadline = System.currentTimeMillis() + Math.max(3_000, budgetMs);
+        OkHttpClient base = defaultClient != null ? defaultClient
+                : com.github.catvod.net.OkHttp.client();
+        java.util.List<OkHttpClient> clients = new ArrayList<>();
+        clients.add(base.newBuilder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(7, TimeUnit.SECONDS).build());
+        java.net.ProxySelector system = java.net.ProxySelector.getDefault();
+        OkHttpClient.Builder sysDns = base.newBuilder().dns(Dns.SYSTEM)
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(7, TimeUnit.SECONDS);
+        if (system != null) sysDns.proxySelector(system);
+        else sysDns.proxy(java.net.Proxy.NO_PROXY);
+        clients.add(sysDns.build());
+        clients.add(base.newBuilder().dns(Dns.SYSTEM)
+                .proxy(java.net.Proxy.NO_PROXY)
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(7, TimeUnit.SECONDS).build());
+        clients.add(dohClient(base, "https://doh.pub/dns-query",
+                "1.12.12.12", "120.53.53.53"));
+        clients.add(dohClient(base, "https://dns.alidns.com/dns-query",
+                "223.5.5.5", "223.6.6.6"));
+        java.io.IOException last = null;
+        String[] finalUrl = new String[]{url};
+        for (OkHttpClient client : clients) {
+            long remain = deadline - System.currentTimeMillis();
+            if (remain <= 800) break;
+            // 已知落点是 raw 且本路又是直连类路由时，给镜像留出时间
+            long cap = Math.min(8_000, remain);
+            if (isRawGithub(finalUrl[0]) && remain > 10_000) cap = Math.min(cap, remain - 8_000);
+            try {
+                return fetchTextOnce(client, url, ua, System.currentTimeMillis() + cap, finalUrl);
+            } catch (java.io.IOException e) {
+                last = e; // HTTP 错误码也只废这一路，继续下一路/镜像
+            }
+        }
+        String mirrorTarget = isRawGithub(finalUrl[0]) ? finalUrl[0]
+                : isRawGithub(url) ? url : null;
+        if (mirrorTarget != null) {
+            for (String mirror : new String[]{
+                    "https://gh-proxy.com/", "https://mirror.ghproxy.com/"}) {
+                long remain = deadline - System.currentTimeMillis();
+                if (remain <= 800) break;
+                try {
+                    return fetchTextOnce(clients.get(2), mirror + mirrorTarget, ua,
+                            System.currentTimeMillis() + Math.min(8_000, remain), finalUrl);
+                } catch (java.io.IOException e) {
+                    last = e;
+                }
+            }
+        }
+        throw last != null ? last : new java.io.IOException("直播订阅拉取失败");
+    }
+
+    private static boolean isRawGithub(String url) {
+        return url != null && url.contains("raw.githubusercontent.com");
+    }
+
+    private static OkHttpClient dohClient(OkHttpClient base, String dohUrl,
+                                          String... bootstrapIps) {
+        try {
+            java.util.List<InetAddress> bootstrap = new ArrayList<>();
+            for (String ip : bootstrapIps) bootstrap.add(InetAddress.getByName(ip));
+            OkHttpClient dohHttp = base.newBuilder()
+                    .dns(Dns.SYSTEM).proxy(java.net.Proxy.NO_PROXY)
+                    .connectTimeout(4, TimeUnit.SECONDS)
+                    .readTimeout(5, TimeUnit.SECONDS).build();
+            DnsOverHttps doh = new DnsOverHttps.Builder()
+                    .client(dohHttp).url(HttpUrl.get(dohUrl))
+                    .bootstrapDnsHosts(bootstrap).build();
+            return base.newBuilder().dns(doh)
+                    .proxy(java.net.Proxy.NO_PROXY)
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(7, TimeUnit.SECONDS).build();
+        } catch (Throwable th) {
+            return base.newBuilder()
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(7, TimeUnit.SECONDS).build();
+        }
+    }
+
+    /**
+     * 单路拉取，手动跟重定向（最多 8 跳）并把最终地址写回 finalUrl：
+     * 自动跟随时最终跳失败只剩异常、拿不到落点，短链镜像无从触发。
+     * 每跳 callTimeout 按本路截止时间收紧；gzip 正文（.xml.gz 等）
+     * 手动解压，OkHttp 只自动解 Content-Encoding。
+     */
+    private static String fetchTextOnce(OkHttpClient client, String url, String ua,
+                                        long deadlineMs, String[] finalUrl)
+            throws java.io.IOException {
+        String current = url;
+        for (int hop = 0; hop <= 8; hop++) {
+            long remain = deadlineMs - System.currentTimeMillis();
+            if (remain <= 300) throw new java.io.IOException("拉取超时");
+            finalUrl[0] = current;
+            OkHttpClient hopClient = client.newBuilder()
+                    .followRedirects(false).followSslRedirects(false)
+                    .callTimeout(remain, TimeUnit.MILLISECONDS).build();
+            okhttp3.Request.Builder req = new okhttp3.Request.Builder().url(current);
+            if (ua != null && !ua.isEmpty()) req.header("User-Agent", ua);
+            try (okhttp3.Response resp = hopClient.newCall(req.build()).execute()) {
+                int code = resp.code();
+                if (code == 301 || code == 302 || code == 303
+                        || code == 307 || code == 308) {
+                    String loc = resp.header("Location");
+                    if (loc == null || loc.trim().isEmpty()) {
+                        throw new java.io.IOException("HTTP " + code);
+                    }
+                    HttpUrl next = resp.request().url().resolve(loc.trim());
+                    if (next == null) throw new java.io.IOException("HTTP " + code);
+                    current = next.toString();
+                    finalUrl[0] = current;
+                    continue;
+                }
+                if (!resp.isSuccessful()) {
+                    throw new java.io.IOException("HTTP " + code);
+                }
+                okhttp3.ResponseBody body = resp.body();
+                byte[] bytes = body == null ? null : body.bytes();
+                if (bytes != null && bytes.length > 2
+                        && (bytes[0] & 0xFF) == 0x1F && (bytes[1] & 0xFF) == 0x8B) {
+                    try (java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(
+                            new java.io.ByteArrayInputStream(bytes))) {
+                        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = gz.read(buf)) > 0) out.write(buf, 0, n);
+                        bytes = out.toByteArray();
+                    }
+                }
+                String text = bytes == null ? null
+                        : new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+                if (text == null || text.trim().isEmpty()) {
+                    throw new java.io.IOException("empty body");
+                }
+                return text;
+            }
+        }
+        throw new java.io.IOException("重定向次数过多");
+    }
+
+    public static synchronized void init() {
+        if (initDone) return;
+        initializingThread = Thread.currentThread();
         initDnsOverHttps();
 
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
@@ -354,6 +548,7 @@ public class OkGoHelper {
 
         initExoOkHttpClient();
         initPicasso(okHttpClient);
+        initDone = true;
     }
 
     public static synchronized void reloadDns() {

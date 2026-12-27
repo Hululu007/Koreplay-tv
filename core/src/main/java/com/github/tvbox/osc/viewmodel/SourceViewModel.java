@@ -170,9 +170,38 @@ public class SourceViewModel extends ViewModel {
     private static final ExecutorService httpPrepareThreadPool = Executors.newFixedThreadPool(3);
     private final Map<String, Future<?>> sortTasks = new ConcurrentHashMap<>();
     private final Map<String, Future<?>> listTasks = new ConcurrentHashMap<>();
+    // 请求身份令牌：每次 getSort/getList 领新令牌，只有持当前令牌的结果
+    // 才许发布。旧请求即使取消不掉（爬虫阻塞/HTTP 已回），回来也被丢弃，
+    // 不串新分类/新站源。cancel 同样作废当前令牌。
+    private final AtomicInteger sortSeq = new AtomicInteger();
+    private final AtomicInteger listSeq = new AtomicInteger();
+    private volatile int currentSortToken = 0;
+    private volatile int currentListToken = 0;
+
+    private int nextSortToken() {
+        int t = sortSeq.incrementAndGet();
+        currentSortToken = t;
+        return t;
+    }
+
+    private int nextListToken() {
+        int t = listSeq.incrementAndGet();
+        currentListToken = t;
+        return t;
+    }
+
+    private boolean isStaleList(MutableLiveData<AbsXml> result, String searchToken) {
+        return result == listResult
+                && !("list:" + currentListToken).equals(searchToken);
+    }
+
+    private void postListNull(int token) {
+        if (token == currentListToken) listResult.postValue(null);
+    }
 
     /** Cancel an in-flight homepage request when the user leaves loading or switches sites. */
     public void cancelSort(String sourceKey) {
+        currentSortToken = sortSeq.incrementAndGet(); // 作废在飞结果
         if (TextUtils.isEmpty(sourceKey)) return;
         OkGo.getInstance().cancelTag(sourceKey + "_sort");
         Future<?> task = sortTasks.remove(sourceKey);
@@ -186,21 +215,36 @@ public class SourceViewModel extends ViewModel {
 
     /** Category changes must not cancel the homepage that is refreshing behind its snapshot. */
     public void cancelList(String sourceKey) {
+        currentListToken = listSeq.incrementAndGet(); // 作废在飞结果
         if (TextUtils.isEmpty(sourceKey)) return;
         OkGo.getInstance().cancelTag(sourceKey + "_list");
+        OkGo.getInstance().cancelTag(sourceKey + "_folder");
         Future<?> task = listTasks.remove(sourceKey);
         if (task != null) task.cancel(true);
     }
 
-    //homeContent缓存，最多存储5个sourceKey的AbsSortXml对象
-    private static final Map<String, AbsSortXml> sortCache = new LinkedHashMap<String, AbsSortXml>(5, 0.75f, true) {
+    //homeContent缓存：键含接口地址+站源定义，切接口同名站源不串缓存；
+    // 切回来命中直接出分类，不再等 homeContent 网络往返。最多留 12 份。
+    // 值 = {AbsSortXml, 写入时刻}；访问全程 synchronized(sortCache)（旧版
+    // LinkedHashMap 无同步，多线程读写可坏结构/死循环），5 分钟 TTL 与
+    // listCache 一致，过期重拉不长期吃旧分类。
+    private static final long SORT_CACHE_TTL_MS = 5 * 60 * 1000L;
+    private static final Map<String, Object[]> sortCache = new LinkedHashMap<String, Object[]>(12, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Entry<String, AbsSortXml> eldest) {
-            return size() > 5;
+        protected boolean removeEldestEntry(Map.Entry<String, Object[]> eldest) {
+            return size() > 12;
         }
     };
 
-    private static void cacheSort(String sourceKey, AbsSortXml sortXml) {
+    private static String sortCacheKey(String sourceKey, SourceBean bean) {
+        String apiUrl = Hawk.get(HawkConfig.API_URL, "");
+        if (bean == null) return apiUrl + "|" + sourceKey;
+        return apiUrl + "|" + sourceKey + "|" + bean.getType() + "|" + bean.getApi()
+                + "|" + bean.getExt() + "|" + bean.getJar();
+    }
+
+    private void cacheSort(String sourceKey, int token, AbsSortXml sortXml) {
+        if (token != currentSortToken) return; // 旧请求不覆盖新缓存
         if (sortXml == null || sortXml.requestFailed || sortXml.recommendFailed) return;
         attachSortSource(sourceKey, sortXml);
         SourceBean sourceBean = ApiConfig.get().getSource(sourceKey);
@@ -208,17 +252,67 @@ public class SourceViewModel extends ViewModel {
             return;
         }
         if (!shouldBypassSortCache(sourceKey, sourceBean) && !hasActionSort(sortXml)) {
-            sortCache.put(sourceKey, sortXml);
+            synchronized (sortCache) {
+                sortCache.put(sortCacheKey(sourceKey, sourceBean),
+                        new Object[]{sortXml, System.currentTimeMillis()});
+            }
         }
     }
 
     public static void clearSortCache(String sourceKey) {
-        sortCache.remove(sourceKey);
+        synchronized (sortCache) {
+            sortCache.keySet().removeIf(k -> k.contains("|" + sourceKey + "|")
+                    || k.endsWith("|" + sourceKey));
+        }
+        synchronized (listCache) {
+            listCache.keySet().removeIf(k -> k.contains("|" + sourceKey + "|"));
+        }
     }
 
     public static void clearRuntimeCache() {
-        sortCache.clear();
+        synchronized (sortCache) { sortCache.clear(); }
+        synchronized (listCache) { listCache.clear(); }
         extendCache.clear();
+    }
+
+    // categoryContent 原始响应缓存：切换接口切回来时分类海报直接出，
+    // 不再等 homeContent 之后又一轮 categoryContent 网络往返。
+    // 键含接口地址+站源定义+分类+页码+筛选，5 分钟过期，最多 24 份。
+    private static final long LIST_CACHE_TTL_MS = 5 * 60 * 1000L;
+    private static final Map<String, Object[]> listCache =
+            new LinkedHashMap<String, Object[]>(24, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Object[]> eldest) {
+                    return size() > 24;
+                }
+            };
+
+    private static String listCacheKey(SourceBean bean, MovieSort.SortData sortData, int page) {
+        String apiUrl = Hawk.get(HawkConfig.API_URL, "");
+        String filters = sortData.filterSelect == null ? ""
+                : new JSONObject(sortData.filterSelect).toString();
+        return apiUrl + "|" + bean.getKey() + "|" + bean.getType() + "|" + bean.getApi()
+                + "|" + bean.getExt() + "|" + bean.getJar()
+                + "|" + sortData.id + "|" + page + "|" + filters;
+    }
+
+    private static String cachedList(String key) {
+        synchronized (listCache) {
+            Object[] hit = listCache.get(key);
+            if (hit == null) return null;
+            if (System.currentTimeMillis() - (Long) hit[1] > LIST_CACHE_TTL_MS) {
+                listCache.remove(key);
+                return null;
+            }
+            return (String) hit[0];
+        }
+    }
+
+    private static void cacheList(String key, String raw) {
+        if (key == null || TextUtils.isEmpty(raw)) return;
+        synchronized (listCache) {
+            listCache.put(key, new Object[]{raw, System.currentTimeMillis()});
+        }
     }
 
     private static AbsSortXml attachSortSource(String sourceKey, AbsSortXml sortXml) {
@@ -228,7 +322,8 @@ public class SourceViewModel extends ViewModel {
         return sortXml;
     }
 
-    private void postSortResult(String sourceKey, AbsSortXml sortXml) {
+    private void postSortResult(String sourceKey, int token, AbsSortXml sortXml) {
+        if (token != currentSortToken) return; // 旧站源/旧一轮结果丢弃
         if (sortXml == null) {
             sortXml = new AbsSortXml();
             // Keep the source-bearing result expected by observers, without
@@ -286,34 +381,46 @@ public class SourceViewModel extends ViewModel {
         LOG.trace("sort", sourceKey, null, "开始", "method=homeContent sourceKey=" + sourceKey);
         if (sourceKey == null) {
             LOG.trace("sort", null, null, "结束", "reason=sourceKey-null elapsedMs=" + (System.currentTimeMillis() - startedAt));
-            postSortResult(null, null);
+            postSortResult(null, nextSortToken(), null);
             return;
         }
 
         cancelSort(sourceKey);
+        final int sortToken = nextSortToken();
 
         // 优先检查缓存
         SourceBean sourceBean = ApiConfig.get().getSource(sourceKey);
         if (sourceBean == null) {
             LOG.i("echo--getSort-source-null--" + sourceKey);
-            postSortResult(sourceKey, null);
+            postSortResult(sourceKey, sortToken, null);
             trace("sort", null, "结束", "reason=source-null elapsedMs=" + (System.currentTimeMillis() - startedAt));
             return;
         }
         trace("sort", sourceBean, "开始", "type=" + sourceBean.getType() + " api=" + safe(sourceBean.getApi()));
         if(sourceBean.getName().length()<=3 && sourceBean.getName().endsWith("搜")){
-            postSortResult(sourceKey, null);
+            postSortResult(sourceKey, sortToken, null);
             return;
         }
 
         if (!shouldBypassSortCache(sourceKey, sourceBean)) {
-            AbsSortXml cached = sortCache.get(sourceKey);
+            AbsSortXml cached = null;
+            synchronized (sortCache) {
+                String cacheKey = sortCacheKey(sourceKey, sourceBean);
+                Object[] hit = sortCache.get(cacheKey);
+                if (hit != null) {
+                    if (System.currentTimeMillis() - (Long) hit[1] > SORT_CACHE_TTL_MS) {
+                        sortCache.remove(cacheKey);
+                    } else {
+                        cached = (AbsSortXml) hit[0];
+                    }
+                }
+            }
             if (cached != null) {
                 int homeRec = Hawk.get(HawkConfig.HOME_REC, HawkConfig.DEFAULT_HOME_REC);
                 boolean shouldUseCache = (homeRec != 1) || (cached.videoList != null && !cached.videoList.isEmpty());
                 if (shouldUseCache) {
                     attachSortSource(sourceKey, cached);
-                    postSortResult(sourceKey, cached);
+                    postSortResult(sourceKey, sortToken, cached);
                     trace("sort", sourceBean, "缓存", summarizeSort(cached) + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
                     return;
                 }
@@ -359,26 +466,26 @@ public class SourceViewModel extends ViewModel {
                                 AbsXml absXml = json(null, sortJson, sourceBean.getKey());
                                 if (absXml != null && absXml.movie != null && absXml.movie.videoList != null && absXml.movie.videoList.size() > 0) {
                                     sortXml.videoList = absXml.movie.videoList;
-                                    postSortResult(sourceKey, sortXml);
-                                    cacheSort(sourceKey, sortXml);
+                                    postSortResult(sourceKey, sortToken, sortXml);
+                                    cacheSort(sourceKey, sortToken, sortXml);
                                 } else {
                                     getHomeRecList(sourceBean, null, new HomeRecCallback() {
                                         @Override
                                         public void done(List<Movie.Video> videos) {
                                             sortXml.recommendFailed = videos == null;
                                             sortXml.videoList = videos;
-                                            postSortResult(sourceKey, sortXml);
-                                            cacheSort(sourceKey, sortXml);
+                                            postSortResult(sourceKey, sortToken, sortXml);
+                                            cacheSort(sourceKey, sortToken, sortXml);
                                         }
                                     });
                                 }
                             } else {
-                                postSortResult(sourceKey, sortXml);
-                                cacheSort(sourceKey, sortXml);
+                                postSortResult(sourceKey, sortToken, sortXml);
+                                cacheSort(sourceKey, sortToken, sortXml);
                             }
                         } else {
                             trace("sort", sourceBean, "结束", "result=null elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                            postSortResult(sourceKey, null);
+                            postSortResult(sourceKey, sortToken, null);
                         }
                         try {
                             executor.shutdownNow();
@@ -428,13 +535,13 @@ public class SourceViewModel extends ViewModel {
                                     public void done(List<Movie.Video> videos) {
                                         finalSortXml.recommendFailed = videos == null;
                                         finalSortXml.videoList = videos;
-                                        postSortResult(sourceKey, finalSortXml);
-                                        cacheSort(sourceKey, finalSortXml);
+                                        postSortResult(sourceKey, sortToken, finalSortXml);
+                                        cacheSort(sourceKey, sortToken, finalSortXml);
                                     }
                                 });
                             } else {
-                                postSortResult(sourceKey, sortXml);
-                                cacheSort(sourceKey, sortXml);
+                                postSortResult(sourceKey, sortToken, sortXml);
+                                cacheSort(sourceKey, sortToken, sortXml);
                             }
                         }
 
@@ -442,7 +549,7 @@ public class SourceViewModel extends ViewModel {
                         public void onError(Response<String> response) {
                             super.onError(response);
                             trace("sort", sourceBean, "异常", "http=" + response.code() + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                            postSortResult(sourceKey, null);
+                            postSortResult(sourceKey, sortToken, null);
                         }
                     });
         }else if (type == 4) {
@@ -482,10 +589,10 @@ public class SourceViewModel extends ViewModel {
                                     }
                                     // Type 4 has no separate homeVideoContent endpoint here.
                                     // An empty recommendation list in its home response is valid.
-                                    postSortResult(sourceKey, sortXml);
-                                    cacheSort(sourceKey, sortXml);
+                                    postSortResult(sourceKey, sortToken, sortXml);
+                                    cacheSort(sourceKey, sortToken, sortXml);
                                 } else {
-                                    postSortResult(sourceKey, null);
+                                    postSortResult(sourceKey, sortToken, null);
                                 }
                             }
 
@@ -493,7 +600,7 @@ public class SourceViewModel extends ViewModel {
                             public void onError(Response<String> response) {
                                 super.onError(response);
                                 trace("sort", sourceBean, "异常", "http=" + response.code() + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                                postSortResult(sourceKey, null);
+                                postSortResult(sourceKey, sortToken, null);
                             }
                         });
             }else {
@@ -506,7 +613,7 @@ public class SourceViewModel extends ViewModel {
                     RemoteTVBox.post(sourceBean.getApi(), params, new okhttp3.Callback() {
                         @Override
                         public void onFailure(@NonNull Call call, IOException e) {
-                            postSortResult(sourceKey, null);
+                            postSortResult(sourceKey, sortToken, null);
                         }
 
                         @Override
@@ -521,16 +628,16 @@ public class SourceViewModel extends ViewModel {
                                     sortXml.videoList = absXml.movie.videoList;
                                 }
                             }
-                            postSortResult(sourceKey, sortXml);
-                            cacheSort(sourceKey, sortXml);
+                            postSortResult(sourceKey, sortToken, sortXml);
+                            cacheSort(sourceKey, sortToken, sortXml);
                         }
                     });
                 } catch (Exception ignored) {
-                    postSortResult(sourceKey, null);
+                    postSortResult(sourceKey, sortToken, null);
                 }
             }
         } else {
-            postSortResult(sourceKey, null);
+            postSortResult(sourceKey, sortToken, null);
         }
     }
     // categoryContent
@@ -538,15 +645,31 @@ public class SourceViewModel extends ViewModel {
         final long startedAt = System.currentTimeMillis();
         if (sortData == null) {
             LOG.i("echo-getList-sortData-null");
-            listResult.postValue(null);
+            postListNull(nextListToken());
             return;
         }
         SourceBean homeSourceBean = ApiConfig.get().getHomeSourceBean();
         if (homeSourceBean != null) {
             cancelList(homeSourceBean.getKey());
         }
+        final int listToken = nextListToken();
+        final String listTag = "list:" + listToken;
+        if (homeSourceBean == null) { postListNull(listToken); return; }
         trace("list", homeSourceBean, "开始", "method=categoryContent id=" + safe(sortData.id) + " page=" + page + " filters=" + sortData.filterSelect);
         int type = homeSourceBean.getType();
+        final String listKey = listCacheKey(homeSourceBean, sortData, page);
+        String cachedRaw = cachedList(listKey);
+        if (cachedRaw != null) {
+            // 切回已用接口：分类海报直接用缓存响应解析，不等网络往返。
+            if (type == 0 && !usesSpider(homeSourceBean)) {
+                xml(listResult, cachedRaw, homeSourceBean.getKey(), listTag);
+            } else {
+                json(listResult, cachedRaw, homeSourceBean.getKey(), listTag);
+            }
+            trace("list", homeSourceBean, "缓存", "elapsedMs="
+                    + (System.currentTimeMillis() - startedAt));
+            return;
+        }
         if (usesSpider(homeSourceBean)) {
             Future<?> task = spThreadPool.submit(new Runnable() {
                 @Override
@@ -579,10 +702,11 @@ public class SourceViewModel extends ViewModel {
                             // The homepage request was canceled; do not publish a stale empty result.
                         } else if (json != null) {
                             trace("list", homeSourceBean, "原始返回 categoryContent", json);
-                            json(listResult, json,homeSourceBean.getKey());
+                            cacheList(listKey, json);
+                            json(listResult, json, homeSourceBean.getKey(), listTag);
                             trace("list", homeSourceBean, "解析完成", "elapsedMs=" + (System.currentTimeMillis() - startedAt));
                         } else {
-                            listResult.postValue(null);
+                            postListNull(listToken);
                         }
                     }
                 }
@@ -612,11 +736,13 @@ public class SourceViewModel extends ViewModel {
                             if (type == 0) {
                                 String xml = response.body();
                                 trace("list", homeSourceBean, "原始返回 categoryContent", xml);
-                                xml(listResult, xml, homeSourceBean.getKey());
+                                cacheList(listKey, xml);
+                                xml(listResult, xml, homeSourceBean.getKey(), listTag);
                             } else {
                                 String json = response.body();
                                 trace("list", homeSourceBean, "原始返回 categoryContent", json);
-                                json(listResult, json, homeSourceBean.getKey());
+                                cacheList(listKey, json);
+                                json(listResult, json, homeSourceBean.getKey(), listTag);
                             }
                             trace("list", homeSourceBean, "解析完成", "elapsedMs=" + (System.currentTimeMillis() - startedAt));
                         }
@@ -625,7 +751,7 @@ public class SourceViewModel extends ViewModel {
                         public void onError(Response<String> response) {
                             super.onError(response);
                             trace("list", homeSourceBean, "异常", "http=" + response.code() + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                            listResult.postValue(null);
+                            postListNull(listToken);
                         }
                     });
         }else if (type == 4) {
@@ -673,7 +799,8 @@ public class SourceViewModel extends ViewModel {
                         public void onSuccess(Response<String> response) {
                             String json = response.body();
                             trace("list", homeSourceBean, "原始返回 categoryContent", json);
-                            json(listResult, json, homeSourceBean.getKey());
+                            cacheList(listKey, json);
+                            json(listResult, json, homeSourceBean.getKey(), listTag);
                             trace("list", homeSourceBean, "解析完成", "elapsedMs=" + (System.currentTimeMillis() - startedAt));
                         }
 
@@ -681,12 +808,12 @@ public class SourceViewModel extends ViewModel {
                         public void onError(Response<String> response) {
                             super.onError(response);
                             trace("list", homeSourceBean, "异常", "http=" + response.code() + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                            listResult.postValue(null);
+                            postListNull(listToken);
                         }
                     });
 
         } else {
-            listResult.postValue(null);
+            postListNull(listToken);
         }
     }
 
@@ -700,9 +827,12 @@ public class SourceViewModel extends ViewModel {
         final long startedAt = System.currentTimeMillis();
         final SourceBean sourceBean = ApiConfig.get().getSource(sourceKey);
         if (sourceBean == null || TextUtils.isEmpty(id)) {
-            listResult.postValue(null);
+            postListNull(nextListToken());
             return;
         }
+        cancelList(sourceKey); // 同 VM 新请求顶掉旧分类/旧页
+        final int listToken = nextListToken();
+        final String listTag = "list:" + listToken;
         final int pg = Math.max(page, 1);
         final HashMap<String, String> extendParams = filters == null ? new HashMap<>() : new HashMap<>(filters);
         final int type = sourceBean.getType();
@@ -728,10 +858,10 @@ public class SourceViewModel extends ViewModel {
                         executor.shutdown();
                         if (json != null) {
                             trace("list", sourceBean, "原始返回 categoryContent", json);
-                            json(listResult, json, sourceBean.getKey());
+                            json(listResult, json, sourceBean.getKey(), listTag);
                             trace("list", sourceBean, "解析完成", "elapsedMs=" + (System.currentTimeMillis() - startedAt));
                         } else {
-                            listResult.postValue(null);
+                            postListNull(listToken);
                         }
                     }
                 }
@@ -756,8 +886,8 @@ public class SourceViewModel extends ViewModel {
                 @Override
                 public void onSuccess(Response<String> response) {
                     trace("list", sourceBean, "原始返回 categoryContent", response.body());
-                    if (type == 0) xml(listResult, response.body(), sourceBean.getKey());
-                    else json(listResult, response.body(), sourceBean.getKey());
+                    if (type == 0) xml(listResult, response.body(), sourceBean.getKey(), listTag);
+                    else json(listResult, response.body(), sourceBean.getKey(), listTag);
                     trace("list", sourceBean, "解析完成", "elapsedMs=" + (System.currentTimeMillis() - startedAt));
                 }
 
@@ -765,7 +895,7 @@ public class SourceViewModel extends ViewModel {
                 public void onError(Response<String> response) {
                     super.onError(response);
                     trace("list", sourceBean, "异常", "http=" + response.code() + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                    listResult.postValue(null);
+                    postListNull(listToken);
                 }
             });
         } else if (type == 4) {
@@ -796,7 +926,7 @@ public class SourceViewModel extends ViewModel {
                 @Override
                 public void onSuccess(Response<String> response) {
                     trace("list", sourceBean, "原始返回 categoryContent", response.body());
-                    json(listResult, response.body(), sourceBean.getKey());
+                    json(listResult, response.body(), sourceBean.getKey(), listTag);
                     trace("list", sourceBean, "解析完成", "elapsedMs=" + (System.currentTimeMillis() - startedAt));
                 }
 
@@ -804,11 +934,11 @@ public class SourceViewModel extends ViewModel {
                 public void onError(Response<String> response) {
                     super.onError(response);
                     trace("list", sourceBean, "异常", "http=" + response.code() + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
-                    listResult.postValue(null);
+                    postListNull(listToken);
                 }
             });
         } else {
-            listResult.postValue(null);
+            postListNull(listToken);
         }
     }
 
@@ -2114,7 +2244,7 @@ public class SourceViewModel extends ViewModel {
                 if (result == detailResult) {
                 	data = checkPush(data);
                     checkThunder(data,0);
-                }else {
+                }else if (!isStaleList(result, searchToken)) {
                     postSearchResult(result, data);
                 }
             }
@@ -2128,7 +2258,7 @@ public class SourceViewModel extends ViewModel {
                     AbsXml data = new AbsXml();
                     data.sourceKey = sourceKey;
                     result.postValue(data);
-                } else {
+                } else if (!isStaleList(result, searchToken)) {
                     result.postValue(null);
                 }
             }
@@ -2173,7 +2303,7 @@ public class SourceViewModel extends ViewModel {
                 if (result == detailResult) {
                 	data = checkPush(data);
                     checkThunder(data,0);
-                }else {
+                }else if (!isStaleList(result, searchToken)) {
                     postSearchResult(result, data);
                 }
             }
@@ -2187,7 +2317,7 @@ public class SourceViewModel extends ViewModel {
                     AbsXml data = new AbsXml();
                     data.sourceKey = sourceKey;
                     result.postValue(data);
-                } else {
+                } else if (!isStaleList(result, searchToken)) {
                     result.postValue(null);
                 }
             }

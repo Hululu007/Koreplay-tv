@@ -157,9 +157,18 @@ public class FileUtils {
         return timeDiff > oneWeekMillis;
     }
 
+    // contentNamed 备忘：源文件路径+大小+修改时间没变就不重算整包 MD5，
+    // 每次切接口都把几 MB jar 全读一遍算哈希纯属白等。
+    private static final java.util.concurrent.ConcurrentHashMap<String, File> CONTENT_NAMED_MEMO =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     /** 爬虫包按内容命名：换了内容就是另一个文件，不会命中旧的已编译产物 */
     public static File contentNamed(File source, File dir) {
         if (source == null || !source.exists() || source.length() <= 0) return source;
+        String memoKey = source.getAbsolutePath() + "|" + source.length()
+                + "|" + source.lastModified() + "|" + (dir == null ? "" : dir.getAbsolutePath());
+        File memo = CONTENT_NAMED_MEMO.get(memoKey);
+        if (memo != null && memo.exists() && memo.length() > 0) return memo;
         String md5 = MD5.getFileMd5(source);
         if (TextUtils.isEmpty(md5)) return source;
         File target = new File(dir, md5 + ".jar");
@@ -172,7 +181,9 @@ public class FileUtils {
                 return source;
             }
         }
-        return target.exists() ? target : source;
+        File result = target.exists() ? target : source;
+        if (result == target) CONTENT_NAMED_MEMO.put(memoKey, target);
+        return result;
     }
 
     /** 下载爬虫包：内容变了才替换，下载失败沿用旧文件 */
