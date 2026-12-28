@@ -109,8 +109,13 @@ public class MainActivity extends TvActivity {
     // 接口切换回滚：先落盘新地址再加载，失败切回原接口（不留坏地址重启还错）
     private String pendingApiSwitchFrom = "";
     private String pendingApiSwitchTo = "";
-    // 分类筛选栏：当前分类 filters 平铺胶囊，无筛选时整行 GONE 零占位
+    // 分类筛选栏：当前分类 filters 平铺胶囊，无筛选时整行 GONE 零占位。
+    // 照原版 A：分类行右端有筛选开关（CategoryBar FilterAlt 图标），
+    // 开关状态按站源存 t4ProShowFilters_<key>；C 版此前漏了开关，
+    // 筛选行一出现就关不掉，首页看着多出一行分类。默认收起，
+    // 点「筛选」才展开，展开/收起都记住（下次进同站源照旧）。
     private RecyclerView filterList;
+    private Button filterToggleBtn;
     private FilterAdapter filterAdapter;
     private final List<FilterChip> filterChips = new ArrayList<>();
 
@@ -145,11 +150,12 @@ public class MainActivity extends TvActivity {
     private List<SourceBean> pickerSources = new ArrayList<>();
     private Button lastNavBtn;
     private Button recommendBtn;
+    private LinearLayout homeClock;
     private TextView clockTime;
     private TextView clockDate;
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
-            updateClock();
+            try { updateClock(); } catch (Throwable ignored) {}
             if (!resumed) return;
             long now = System.currentTimeMillis();
             // 对齐到下一分钟整点再刷，不每秒跑、不整页重绘。
@@ -195,6 +201,8 @@ public class MainActivity extends TvActivity {
     private final TextView[] sideMetas = new TextView[3];
     private TextView sectionTitle;
     private String bannerItemKey = "";
+    // 刮削图加载失败记 3 分钟：期间直接用源封面，不反复打死图留蓝块
+    private final java.util.Map<String, Long> heroImgBad = new java.util.HashMap<>();
     private boolean bannerPicLandscape = false;
     private int heroIndex = 0;
     private boolean resumed = false;
@@ -204,11 +212,13 @@ public class MainActivity extends TvActivity {
             // 横幅滚出屏外（覆盖层已上移走）/面板或免责门盖着时不轮播：
             // 旧版只看 VISIBLE，海报墙深处每 12 秒还整横幅刷图。
             // 条件不满足也续排，横幅回来后轮播不死。
-            if (bannerOnScreen() && !bannerView.hasFocus() && !sideHasFocus()
-                    && posterAdapter.getItemCount() > 1) {
-                heroIndex = (heroIndex + 1) % heroPoolSize();
-                updateBanner();
-            }
+            try {
+                if (bannerOnScreen() && !bannerView.hasFocus() && !sideHasFocus()
+                        && posterAdapter.getItemCount() > 1) {
+                    heroIndex = (heroIndex + 1) % heroPoolSize();
+                    updateBanner();
+                }
+            } catch (Throwable ignored) {}
             main.postDelayed(this, 12000);
         }
     };
@@ -247,9 +257,49 @@ public class MainActivity extends TvActivity {
         shownApiUrl = Hawk.get(HawkConfig.API_URL, "");
         showHomeCache();
         if (!disclaimerAccepted()) showDisclaimerGate();
-        else maybeStartupRecommend();
+        else { maybeStartupRecommend(); scheduleUpdateCheck(); }
         // 首帧先画骨架，接口加载延后到首帧后，不挡画面出现。
         rootFrame.post(this::reloadConfig);
+        rootFrame.postDelayed(this::showLastCrashIfAny, 1500);
+    }
+
+    /** 上次崩溃日志弹窗：崩过一次下次进首页直接弹原因前几行，
+     *  拍照发回就能定点，不用去设置里翻日志。同一份只弹一次。 */
+    private void showLastCrashIfAny() {
+        try {
+            if (isFinishing() || isDestroyed()) return;
+            java.io.File dir = new java.io.File(
+                    getExternalFilesDir(null), "diagnostics");
+            java.io.File[] logs = dir.listFiles(
+                    (d, n) -> n.startsWith("crash_"));
+            if (logs == null || logs.length == 0) return;
+            java.util.Arrays.sort(logs, (a, b) ->
+                    Long.compare(b.lastModified(), a.lastModified()));
+            java.io.File latest = logs[0];
+            long seen = 0;
+            try {
+                Object v = Hawk.get("native_last_crash_shown", null);
+                if (v instanceof Number) seen = ((Number) v).longValue();
+            } catch (Throwable ignored) {}
+            if (latest.lastModified() <= seen) return;
+            Hawk.put("native_last_crash_shown", latest.lastModified());
+            StringBuilder sb = new StringBuilder();
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.FileReader(latest))) {
+                String line;
+                int n = 0;
+                while ((line = br.readLine()) != null && n < 8) {
+                    sb.append(line).append('\n');
+                    n++;
+                }
+            }
+            if (sb.length() == 0) return;
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("上次崩溃原因（拍照发回）")
+                    .setMessage(sb.toString())
+                    .setPositiveButton("知道了", null)
+                    .show();
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -295,11 +345,17 @@ public class MainActivity extends TvActivity {
         }
         if (backPos >= 0) {
             int pos = backPos;
+            // 回前台系统可能先把焦点恢复到「首页」导航，post 落焦
+            // 前闪一帧。焦点已在首页/丢失时同步停靠到海报墙，
+            // 下一帧直接落原海报；焦点本就在海报上不动它。
+            View cur = getCurrentFocus();
+            if (cur == null || cur == homeBtn) Ui.parkGridFocus(posterGrid);
             posterGrid.post(() -> focusPoster(pos));
         } else if (lastNavBtn != null && lastNavBtn != homeBtn) {
             Button target = lastNavBtn;
             lastNavBtn = null;
-            target.post(target::requestFocus);
+            // 同步落回原导航项，不 post 免得先在「首页」闪一帧
+            target.requestFocus();
         }
     }
 
@@ -326,7 +382,27 @@ public class MainActivity extends TvActivity {
         }
     }
 
+    /** 启动查更新（自愿）：延后几秒不抢首帧/首页焦点；有新版才弹窗，
+     *  可关闭/稍后，不点更新绝不下载。同一进程只查一次。 */
+    private boolean updateCheckScheduled = false;
+    private void scheduleUpdateCheck() {
+        if (updateCheckScheduled) return;
+        updateCheckScheduled = true;
+        rootFrame.postDelayed(() -> {
+            if (isFinishing() || !resumed) return;
+            if (disclaimerPanel != null
+                    && disclaimerPanel.getVisibility() == View.VISIBLE) return;
+            AppUpdater.check(this, false);
+        }, 3000);
+    }
+
     private void updateClock() {
+        // 首页时钟开关（设置-主题与外观，mobile_home_clock 默认开）
+        if (homeClock != null) {
+            int vis = Prefs.bool("mobile_home_clock", true)
+                    ? View.VISIBLE : View.GONE;
+            if (homeClock.getVisibility() != vis) homeClock.setVisibility(vis);
+        }
         if (clockTime == null || clockDate == null) return;
         java.util.Date now = new java.util.Date();
         clockTime.setText(new java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA).format(now));
@@ -389,6 +465,7 @@ public class MainActivity extends TvActivity {
         View spacer = new View(this);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
         LinearLayout clock = new LinearLayout(this);
+        homeClock = clock;
         clock.setOrientation(LinearLayout.HORIZONTAL);
         clock.setGravity(Gravity.CENTER);
         clock.setFocusable(false);
@@ -431,11 +508,10 @@ public class MainActivity extends TvActivity {
         apiLogoBtn.setContentDescription("切换接口，长按刷新");
         android.graphics.drawable.StateListDrawable logoBg =
                 new android.graphics.drawable.StateListDrawable();
-        android.graphics.drawable.GradientDrawable logoFocus =
-                new android.graphics.drawable.GradientDrawable();
+        android.graphics.drawable.GradientDrawable logoFocus = Ui.focusDrawable();
         logoFocus.setColor(Ui.PANEL);
         logoFocus.setCornerRadius(Ui.dp(this, 10));
-        logoFocus.setStroke(Ui.dp(this, 2), android.graphics.Color.WHITE);
+        logoFocus.setStroke(Ui.dp(this, 2), Ui.focusColor());
         android.graphics.drawable.GradientDrawable logoNormal =
                 new android.graphics.drawable.GradientDrawable();
         logoNormal.setColor(Ui.PANEL);
@@ -499,6 +575,15 @@ public class MainActivity extends TvActivity {
         // 不再 wrap 高度顶对齐导致「片单精选」与「热门电影」上下错位
         categoryRow.addView(categoryList, new LinearLayout.LayoutParams(
                 0, Ui.dp(this, 38), 1f));
+        // 筛选开关：照原版 A 在分类行右端，当前分类有筛选才出现。
+        filterToggleBtn = Ui.capsule(this, "筛选");
+        filterToggleBtn.setContentDescription("显示筛选");
+        filterToggleBtn.setVisibility(View.GONE);
+        filterToggleBtn.setOnClickListener(v -> toggleFilters());
+        LinearLayout.LayoutParams ftlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 38));
+        ftlp.leftMargin = Ui.dp(this, 10);
+        categoryRow.addView(filterToggleBtn, ftlp);
         LinearLayout.LayoutParams crlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 42));
         crlp.topMargin = Ui.dp(this, 6);
@@ -1044,8 +1129,88 @@ public class MainActivity extends TvActivity {
     }
 
     private void loadImg(ImageView iv, String raw, int wPx, int hPx) {
-        // 同图去重：横幅 12 秒轮播/onResume 重填时图没变不重发 Glide
-        Ui.loadPoster(this, iv, raw, wPx, hPx);
+        // 同图去重：横幅 12 秒轮播/onResume 重填时图没变不重发 Glide。
+        // 失败回调里退源图也走这里：页面已销毁/视图为空绝不崩
+        // （真机崩溃栈：Glide onLoadFailed→本页 lambda 里崩）。
+        try {
+            if (iv == null || isFinishing() || isDestroyed()) return;
+            Ui.loadPoster(this, iv, raw, wPx, hPx);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * 横幅/右小卡图：刮削图优先，加载失败退源封面，绝不留深蓝占位块。
+     * 旧版选了刮削横图就只打这一张（Glide/catvod 客户端打 TMDB 图床
+     * 本就易全灭），失败后占位 PANEL 深蓝块常挂，源封面明明有图也不用
+     * ——真机右小卡蓝屏块即此。TMDB 图改直连优先（与 API 同一条路，
+     * 照 Ui.loadDirectImage 口径），直连+代理+Glide 全灭才退源封面；
+     * 失败地址记 3 分钟，轮播重填直接走源封面，过期自动重试刮削图。
+     */
+    private void loadHeroImg(ImageView iv, String primary, String fallbackPic,
+                             int wPx, int hPx) {
+        try { loadHeroImgInner(iv, primary, fallbackPic, wPx, hPx); }
+        catch (Throwable ignored) {}
+    }
+
+    private void loadHeroImgInner(ImageView iv, String primary,
+                                  String fallbackPic, int wPx, int hPx) {
+        String fb = fallbackPic == null ? "" : fallbackPic;
+        if (primary == null || primary.isEmpty() || primary.equals(fb)) {
+            loadImg(iv, fb, wPx, hPx);
+            return;
+        }
+        Long badAt = heroImgBad.get(primary);
+        if (badAt != null && System.currentTimeMillis() - badAt < 180_000L) {
+            if (!fb.isEmpty()) { loadImg(iv, fb, wPx, hPx); return; }
+        }
+        if (primary.contains("/t/p/")) {
+            // 字是本地数据立刻画、刮削图要等下载：图没在内存里时先垫
+            // 源封面（海报墙同图多半已缓存），刮削图到了再换，不留
+            // 深蓝块干等。垫底走裸 Glide 不带失败回调，避免失败链
+            // 反过来抢直连标记；直连成功会取消垫底请求防后到覆盖。
+            if (!fb.isEmpty() && !Ui.hasDirectCached(primary, wPx, hPx)) {
+                Object fbModel = Ui.picModel(fb);
+                if (fbModel != null) {
+                    Glide.with(this).load(fbModel)
+                            .override(Math.max(1, wPx), Math.max(1, hPx))
+                            .dontAnimate().centerCrop()
+                            .placeholder(new android.graphics.drawable
+                                    .ColorDrawable(Ui.PANEL))
+                            .into(iv);
+                }
+            }
+            Ui.loadDirectImage(this, iv, primary, wPx, hPx, () -> {
+                try {
+                    heroImgBad.put(primary, System.currentTimeMillis());
+                    if (!fb.isEmpty() && !isFinishing() && !isDestroyed())
+                        loadImg(iv, fb, wPx, hPx);
+                } catch (Throwable ignored) {}
+            });
+        } else {
+            loadImg(iv, primary, wPx, hPx);
+        }
+    }
+
+    /** logo 加载失败退回文字标题，不留空标题区。 */
+    private void loadLogoOrTitle(ImageView logoIv, TextView titleIv,
+                                 String logo, int wPx, int hPx) {
+        try { loadLogoOrTitleInner(logoIv, titleIv, logo, wPx, hPx); }
+        catch (Throwable ignored) {}
+    }
+
+    private void loadLogoOrTitleInner(ImageView logoIv, TextView titleIv,
+                                      String logo, int wPx, int hPx) {
+        // logo 没到先显标题字垫底（调用方已把标题字设好），logo
+        // 出图再换掉；失败保留标题字。不留空标题区干等图。
+        Ui.loadDirectImage(this, logoIv, logo, wPx, hPx, () -> {
+            if (isFinishing() || isDestroyed()) return;
+            logoIv.setVisibility(View.GONE);
+            titleIv.setVisibility(View.VISIBLE);
+        }, () -> {
+            if (isFinishing() || isDestroyed()) return;
+            logoIv.setVisibility(View.VISIBLE);
+            titleIv.setVisibility(View.GONE);
+        });
     }
 
 
@@ -1092,6 +1257,11 @@ public class MainActivity extends TvActivity {
     }
 
     private void updateBanner() {
+        // 横幅刷新隔离：数据回调刷横幅异常只放弃这一帧，不崩首页
+        try { updateBannerInner(); } catch (Throwable ignored) {}
+    }
+
+    private void updateBannerInner() {
         if (bannerRow == null) return;
         if (!bannerAllowed()) {
             bannerRow.setVisibility(View.GONE);
@@ -1213,9 +1383,24 @@ public class MainActivity extends TvActivity {
         }
         // 刮削：横幅池 + 右侧卡（照 A，只查这些，下方海报行不跑网络）
         List<Movie.Video> heroItems = new ArrayList<>();
-        for (int i = 0; i < heroPoolSize() && i < heroIdx.size(); i++)
-            heroItems.add(posterAdapter.item(heroIdx.get(i)));
+        // 当前张排第一刮（旧版从池头刮，轮播到中间时当前张反而排
+        // 后面等），再按轮播顺序往后，右侧卡最后。
+        int pool = Math.min(heroPoolSize(), heroIdx.size());
+        for (int n = 0; n < pool; n++)
+            heroItems.add(posterAdapter.item(
+                    heroIdx.get((heroIndex + n) % pool)));
         for (int idx : sides) heroItems.add(posterAdapter.item(idx));
+        // 已刮到的下一张横图/logo 先预取进内存+落盘，12 秒轮播
+        // 轮到它时图字一起出，不再字先出图慢慢来。
+        for (int n = 1; n < pool; n++) {
+            HeroArt na = HeroArt.cached(this, sourceKey, heroItems.get(n));
+            if (na != null) {
+                if (!na.backdrop.isEmpty())
+                    Ui.prefetchDirectImage(this, na.backdrop, bwPrefetch(), bhPrefetch());
+                if (!na.logo.isEmpty())
+                    Ui.prefetchDirectImage(this, na.logo, 720, 200);
+            }
+        }
         HeroArt.load(this, sourceKey, heroItems, (k, a) -> {
             // 流畅：刮削逐部回来只刷对应那张卡，不整行重载图片
             if (isFinishing() || isDestroyed() || !bannerVisible()) return;
@@ -1225,6 +1410,18 @@ public class MainActivity extends TvActivity {
                         hi.get(Math.min(heroIndex, hi.size() - 1))), a);
                 return;
             }
+            // 池里非当前张刮到了先预取图，轮播轮到秒出（右侧卡
+            // 尺寸不同不预取，免得同图占两份内存）
+            java.util.List<Integer> poolIdx = heroIndices();
+            for (int n = 0; n < Math.min(heroPoolSize(), poolIdx.size()); n++) {
+                if (k.equals(HeroArt.keyOf(sourceKey,
+                        posterAdapter.item(poolIdx.get(n))))) {
+                    Ui.prefetchDirectImage(this, a.backdrop,
+                            bwPrefetch(), bhPrefetch());
+                    Ui.prefetchDirectImage(this, a.logo, 720, 200);
+                    break;
+                }
+            }
             int[] idx = sideIndices();
             for (int i = 0; i < idx.length; i++) {
                 if (k.equals(HeroArt.keyOf(sourceKey, posterAdapter.item(idx[i])))) {
@@ -1233,6 +1430,20 @@ public class MainActivity extends TvActivity {
                 }
             }
         });
+    }
+
+    private int bwPrefetch() {
+        float contentW = 1280f - Ui.EDGE_DP * 2;
+        float weight = homeLayout == Ui.HOME_TENCENT ? 1f
+                : homeLayout == Ui.HOME_EMBY ? 1.85f : 1.9f;
+        float bannerWDp = homeLayout == Ui.HOME_TENCENT
+                || sideIndices().length == 0
+                ? contentW : (contentW - 16f) * weight / (weight + 1f);
+        return Math.min(1600, Ui.dp(this, bannerWDp));
+    }
+
+    private int bhPrefetch() {
+        return Math.min(1600, Ui.dp(this, bannerHeightDp()));
     }
 
     private void fillBanner(Movie.Video v, HeroArt art) {
@@ -1251,14 +1462,16 @@ public class MainActivity extends TvActivity {
         if (fullBleed) {
             bannerDim.setVisibility(View.GONE);
             bannerPosterFit.setVisibility(View.GONE);
-            loadImg(bannerImg, !backdrop.isEmpty() ? backdrop : v.pic, bw, bh);
+            loadHeroImg(bannerImg, !backdrop.isEmpty() ? backdrop : v.pic,
+                    (v.pic != null && !v.pic.equals(backdrop)) ? v.pic
+                            : (art != null ? art.poster : ""), bw, bh);
         } else {
             // 只有竖海报：刮到的竖海报优先（照 A hero=backdrop 空退 poster），
             // 96px 小图拉满作柔底 + 压暗，右侧完整竖海报 Fit 不裁
             String poster = art != null && !art.poster.isEmpty() ? art.poster : v.pic;
             bannerDim.setVisibility(View.VISIBLE);
             bannerPosterFit.setVisibility(View.VISIBLE);
-            loadImg(bannerImg, poster, 96 * densityPx, 96 * densityPx);
+            loadHeroImg(bannerImg, poster, v.pic, 96 * densityPx, 96 * densityPx);
             Object model = Ui.picModel(poster);
             String fitKey = "fit|" + poster;
             if (model == null) {
@@ -1312,8 +1525,12 @@ public class MainActivity extends TvActivity {
         String logo = art == null ? "" : art.logo;
         if (!logo.isEmpty()) {
             bannerLogo.setVisibility(View.VISIBLE);
-            bannerTitle.setVisibility(View.GONE);
-            Ui.loadImageFit(this, bannerLogo, logo, 720, 200);
+            // 标题字先垫底，logo 出图再藏（内存命中时同帧藏，不闪）
+            bannerTitle.setText(name);
+            bannerTitle.setTextSize(name.length() > 22 ? 27
+                    : name.length() > 13 ? 32 : 39);
+            bannerTitle.setVisibility(View.VISIBLE);
+            loadLogoOrTitle(bannerLogo, bannerTitle, logo, 720, 200);
         } else {
             bannerLogo.setVisibility(View.GONE);
             bannerTitle.setVisibility(View.VISIBLE);
@@ -1348,21 +1565,37 @@ public class MainActivity extends TvActivity {
             // 小图柔底+右侧完整竖海报 Fit，与大横幅同规则
             sideDims[i].setVisibility(View.GONE);
             sidePosterFits[i].setVisibility(View.GONE);
-            loadImg(sideImgs[i], backdrop, 720, 280);
+            loadHeroImg(sideImgs[i], backdrop,
+                    (v.pic != null && !v.pic.equals(backdrop)) ? v.pic
+                            : (art != null ? art.poster : ""), 720, 280);
         } else {
             String poster = art != null && !art.poster.isEmpty() ? art.poster : v.pic;
             sideDims[i].setVisibility(View.VISIBLE);
             sidePosterFits[i].setVisibility(View.VISIBLE);
-            loadImg(sideImgs[i], poster, 96, 96);
-            Ui.loadImageFit(this, sidePosterFits[i], poster,
-                    Ui.dp(this, 82), Ui.dp(this, 122));
+            loadHeroImg(sideImgs[i], poster, v.pic, 96, 96);
+            // 竖海报 Fit 失败退源封面：刮削海报打不开不留蓝块
+            if (poster != null && !poster.equals(v.pic) && poster.contains("/t/p/")) {
+                final int fi = i;
+                Ui.loadDirectImage(this, sidePosterFits[i], poster,
+                        Ui.dp(this, 82), Ui.dp(this, 122), () -> {
+                            if (!isFinishing() && !isDestroyed())
+                                Ui.loadImageFit(this, sidePosterFits[fi], v.pic,
+                                        Ui.dp(this, 82), Ui.dp(this, 122));
+                        });
+            } else {
+                Ui.loadImageFit(this, sidePosterFits[i], poster,
+                        Ui.dp(this, 82), Ui.dp(this, 122));
+            }
         }
         String name = v.name == null ? "" : v.name;
         String logo = art == null ? "" : art.logo;
         if (!logo.isEmpty()) {
             sideLogos[i].setVisibility(View.VISIBLE);
-            sideTitles[i].setVisibility(View.GONE);
-            Ui.loadImageFit(this, sideLogos[i], logo, 480, 160);
+            sideTitles[i].setText(name);
+            sideTitles[i].setTextSize(name.length() > 18 ? 16
+                    : name.length() > 11 ? 18 : 21);
+            sideTitles[i].setVisibility(View.VISIBLE);
+            loadLogoOrTitle(sideLogos[i], sideTitles[i], logo, 480, 160);
         } else {
             sideLogos[i].setVisibility(View.GONE);
             sideTitles[i].setVisibility(View.VISIBLE);
@@ -1435,6 +1668,11 @@ public class MainActivity extends TvActivity {
         level.folderTitle = folderTitle;
         level.focusPos = pos; level.focusKey = lastPosterKey;
         folderStack.addLast(level);
+        // 进文件夹落首格：先记 0，列表回来停靠落焦直接落首格，
+        // 不先落回文件夹条目位置再跳首格。返回时 closeFolder 按
+        // level.focusPos 还原，不受影响。
+        lastPosterPos = 0;
+        lastPosterKey = "";
         folderId = v.id;
         folderSourceKey = TextUtils.isEmpty(v.sourceKey) ? sourceKey : v.sourceKey;
         folderTitle = TextUtils.isEmpty(v.name) ? "分类" : v.name;
@@ -1465,6 +1703,9 @@ public class MainActivity extends TvActivity {
         page = level.page; pageCount = level.pageCount;
         heroIndex = level.heroIndex;
         bannerItemKey = "";
+        // 焦点在「返回上一层」钮上时它马上被隐藏，焦点会先甩到
+        // 「首页」闪一下；先停靠海报墙，落回原海报时自动恢复。
+        if (getCurrentFocus() == folderBackBtn) Ui.parkGridFocus(posterGrid);
         categoryAdapter.notifyDataSetChanged();
         posterAdapter.setItems(level.items);
         setStatus("");
@@ -1558,6 +1799,7 @@ public class MainActivity extends TvActivity {
             homeBtn.requestFocus();
             if (categories.isEmpty()) reloadConfig();
             maybeStartupRecommend();
+            scheduleUpdateCheck();
         });
         LinearLayout.LayoutParams alp2 = new LinearLayout.LayoutParams(
                 Ui.dp(this, 260), Ui.dp(this, 48));
@@ -2118,7 +2360,24 @@ public class MainActivity extends TvActivity {
                 && !filterChips.isEmpty();
     }
 
-    /** 按当前分类 filters 重建筛选胶囊；无筛选/文件夹内整行隐藏。 */
+    /** 筛选行展开状态：按站源存（键名照原版 A），默认收起。 */
+    private boolean showFilters() {
+        return !sourceKey.isEmpty()
+                && Prefs.bool("t4ProShowFilters_" + sourceKey, false);
+    }
+
+    private void toggleFilters() {
+        if (sourceKey.isEmpty() || filterChips.isEmpty()) return;
+        Hawk.put("t4ProShowFilters_" + sourceKey, !showFilters());
+        updateFilterBar();
+        // 焦点留在开关上不跳走；展开后按↓进筛选行，收起后按↓去横幅/海报
+        if (filterToggleBtn != null
+                && filterToggleBtn.getVisibility() == View.VISIBLE)
+            filterToggleBtn.requestFocus();
+    }
+
+    /** 按当前分类 filters 重建筛选胶囊；无筛选/文件夹内整行隐藏，
+     *  有筛选但开关收起时只留分类行右端「筛选」钮，不多占一行。 */
     private void updateFilterBar() {
         if (filterList == null) return;
         filterChips.clear();
@@ -2157,7 +2416,15 @@ public class MainActivity extends TvActivity {
             }
         }
         filterAdapter.notifyDataSetChanged();
-        filterList.setVisibility(filterChips.isEmpty() ? View.GONE : View.VISIBLE);
+        boolean has = !filterChips.isEmpty();
+        filterList.setVisibility(has && showFilters() ? View.VISIBLE : View.GONE);
+        if (filterToggleBtn != null) {
+            filterToggleBtn.setVisibility(has ? View.VISIBLE : View.GONE);
+            filterToggleBtn.setTextColor(Ui.capsuleTextColor(
+                    showFilters() ? Ui.PINK : Ui.MUTED));
+            filterToggleBtn.setContentDescription(
+                    showFilters() ? "隐藏筛选" : "显示筛选");
+        }
     }
 
     private boolean chipSelected(FilterChip chip) {
@@ -2811,6 +3078,7 @@ public class MainActivity extends TvActivity {
         lastPosterKey = "";
         posterAdapter.setItems(new ArrayList<>());
         if (filterList != null) filterList.setVisibility(View.GONE);
+        if (filterToggleBtn != null) filterToggleBtn.setVisibility(View.GONE);
         loadSort();
         sourceBtn.requestFocus();
     }
@@ -3355,6 +3623,15 @@ public class MainActivity extends TvActivity {
                     return true;
                 }
             }
+            if (cur == filterToggleBtn) {
+                if (code == KeyEvent.KEYCODE_DPAD_LEFT) { focusFirstCategory(); return true; }
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
+                if (code == KeyEvent.KEYCODE_DPAD_UP) { homeBtn.requestFocus(); return true; }
+                if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    focusBelowCategoryRow();
+                    return true;
+                }
+            }
             if (cur == posterGrid && (code == KeyEvent.KEYCODE_DPAD_UP
                     || code == KeyEvent.KEYCODE_DPAD_DOWN
                     || code == KeyEvent.KEYCODE_DPAD_LEFT
@@ -3408,6 +3685,13 @@ public class MainActivity extends TvActivity {
                     else sourceBtn.requestFocus();
                     return true;
                 }
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT
+                        && pos >= categories.size() - 1
+                        && filterToggleBtn != null
+                        && filterToggleBtn.getVisibility() == View.VISIBLE) {
+                    filterToggleBtn.requestFocus();
+                    return true;
+                }
                 if (code == KeyEvent.KEYCODE_DPAD_UP) { homeBtn.requestFocus(); return true; }
                 if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
                     if (filterVisible()) focusFirstFilter();
@@ -3453,7 +3737,12 @@ public class MainActivity extends TvActivity {
                     focusFilterAt(pos + 1);
                     return true;
                 }
-                if (code == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
+                if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    if (filterToggleBtn != null
+                            && filterToggleBtn.getVisibility() == View.VISIBLE)
+                        filterToggleBtn.requestFocus();
+                    return true;
+                }
             }
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN
@@ -3473,7 +3762,8 @@ public class MainActivity extends TvActivity {
                 homeBtn.requestFocus();
                 return true;
             }
-            if (f == sourceBtn || f == apiLogoBtn || f == bannerView || sideIndexOf(f) >= 0) {
+            if (f == sourceBtn || f == apiLogoBtn || f == filterToggleBtn
+                    || f == bannerView || sideIndexOf(f) >= 0) {
                 homeBtn.requestFocus();
                 return true;
             }
@@ -3626,10 +3916,28 @@ public class MainActivity extends TvActivity {
     private class PosterAdapter extends RecyclerView.Adapter<PosterAdapter.Holder> {
         private final List<Movie.Video> items = new ArrayList<>();
         void setItems(List<Movie.Video> list) {
+            // 焦点在海报墙里时整表替换（确认进文件夹/返回上一层）：
+            // 焦点格被回收，系统先甩焦点到「首页」导航闪一下才回海报。
+            // 换表前先停靠到海报墙本身，换完落回原位/首格，不闪首页。
+            View cur = getCurrentFocus();
+            boolean park = cur != null && cur != posterGrid
+                    && isDescendant(posterGrid, cur);
+            if (park) Ui.parkGridFocus(posterGrid);
             items.clear();
             if (list != null) items.addAll(list);
             notifyDataSetChanged();
             updateBanner();
+            if (park) posterGrid.post(() -> {
+                // 期间焦点已被用户/其他落焦带走就不抢；还停靠着才落回。
+                if (getCurrentFocus() != posterGrid) return;
+                int count = getItemCount();
+                if (count > 0) focusPoster(lastPosterPos >= 0
+                        ? Math.min(lastPosterPos, count - 1) : 0);
+                else {
+                    Ui.releaseGridPark(posterGrid);
+                    sourceBtn.requestFocus();
+                }
+            });
         }
         void appendItems(List<Movie.Video> list) {
             int start = items.size();

@@ -25,6 +25,8 @@ import me.jessyan.autosize.AutoSizeCompat;
  */
 public abstract class TvActivity extends Activity {
     private int appliedW = -1, appliedH = -1;
+    private int builtTheme = -1; // 本页控件按哪套主题建的
+    private int builtFocus = 0; // 本页建时焦点色（白/粉）
     private float appliedDensity = -1f, appliedScaledDensity = -1f;
 
     @Override
@@ -85,9 +87,48 @@ public abstract class TvActivity extends Activity {
     @Override
     protected void onCreate(android.os.Bundle saved) {
         super.onCreate(saved);
+        // 主题应用绝不许拖崩启动：任何异常都退默认色继续进页
+        try { Ui.applyTheme(); } catch (Throwable ignored) {}
+        try { builtTheme = Ui.themeIndex(); } catch (Throwable ignored) { builtTheme = 0; }
+        try { builtFocus = Ui.focusColor(); } catch (Throwable ignored) { builtFocus = 0; }
         DisplayMetrics real = Ui.realMetrics(this);
         appliedW = real.widthPixels;
         appliedH = real.heightPixels;
+    }
+
+    /** 返回前台时主题变了就地换色（设置选完主题回首页/直播当场变，
+     *  不重建、不丢焦点滚动播放）；新开页面建时已是新主题色。 */
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 换色整段隔离：首页出来后退的嫌疑段之一，异常只放弃换色不崩页
+        try {
+        try { Ui.applyTheme(); } catch (Throwable ignored) {}
+        if (Ui.focusColor() != builtFocus) {
+            builtFocus = Ui.focusColor();
+            try {
+                if (getWindow() != null)
+                    Ui.invalidateTree(getWindow().getDecorView());
+            } catch (Throwable ignored) {}
+        }
+        int cur = Ui.themeIndex();
+        if (builtTheme >= 0 && cur != builtTheme) {
+            int old = builtTheme;
+            try { Ui.applyTheme(); } catch (Throwable ignored) {}
+            builtTheme = cur;
+            try {
+                android.view.Window w = getWindow();
+                if (w != null) {
+                    Ui.recolorTree(w.getDecorView(), old, cur);
+                    // 窗口底色无条件跟新主题（旧版 decor 无背景时不设，
+                    // 露边一圈旧色/系统底，看着像背景没变）
+                    w.setBackgroundDrawable(new android.graphics.drawable
+                            .ColorDrawable(Ui.BG));
+                    w.getDecorView().setBackgroundColor(Ui.BG);
+                }
+            } catch (Throwable ignored) {}
+        }
+        } catch (Throwable ignored) {}
     }
 
     // 全局无转场动画：搜索选剧进详情等页面切换直接完整界面，不闪卡

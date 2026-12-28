@@ -322,7 +322,7 @@ public class LiveActivity extends TvActivity {
     private void buildFallbackUi() {
         try {
             FrameLayout root = new FrameLayout(this);
-            root.setBackgroundColor(Color.parseColor("#0B1220"));
+            root.setBackgroundColor(Ui.BG);
             LinearLayout col = new LinearLayout(this);
             col.setOrientation(LinearLayout.VERTICAL);
             col.setGravity(Gravity.CENTER);
@@ -334,7 +334,7 @@ public class LiveActivity extends TvActivity {
             col.addView(title);
             TextView msg = new TextView(this);
             msg.setText("直播界面初始化失败，返回首页后重新进直播试试。");
-            msg.setTextColor(Color.parseColor("#A9B7CC"));
+            msg.setTextColor(Ui.MUTED);
             msg.setTextSize(15);
             msg.setGravity(Gravity.CENTER);
             col.addView(msg);
@@ -356,7 +356,8 @@ public class LiveActivity extends TvActivity {
 
     // ------------------------------------------------------------ UI 构建（照现版三栏）
     private GradientDrawable panelBg(int color, float radius, int stroke) {
-        GradientDrawable d = new GradientDrawable();
+        GradientDrawable d = (color == Ui.focusColor() || stroke == Ui.focusColor())
+                ? Ui.focusDrawable() : new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(Ui.dp(this, radius));
         if (stroke != 0) d.setStroke(Ui.dp(this, 1), stroke);
@@ -419,7 +420,7 @@ public class LiveActivity extends TvActivity {
 
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
-        left.setBackground(panelBg(Color.parseColor("#0D1524"), 20, Color.argb(70, 255, 255, 255)));
+        left.setBackground(panelBg(Ui.PANEL, 20, Color.argb(70, 255, 255, 255)));
         left.setPadding(0, 0, 0, Ui.dp(this, 12));
         playerSlot = new View(this);
         playerSlot.setBackgroundColor(Color.BLACK); // 播放器底纯黑
@@ -440,7 +441,7 @@ public class LiveActivity extends TvActivity {
         stripRow.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10));
         stripLogo = new ImageView(this);
         stripLogo.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        stripLogo.setBackground(panelBg(Color.parseColor("#1F2631"), 9, Color.parseColor("#333E4C")));
+        stripLogo.setBackground(panelBg(Ui.cardColor(), 9, Ui.lineColor()));
         stripRow.addView(stripLogo, new LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 34)));
         LinearLayout stripText = new LinearLayout(this);
         stripText.setOrientation(LinearLayout.VERTICAL);
@@ -635,10 +636,10 @@ public class LiveActivity extends TvActivity {
 
     /** 行焦点白框（圆角描边），选中底色与焦点框分离，同现版。 */
     private android.graphics.drawable.StateListDrawable rowFrame(float radius) {
-        GradientDrawable focused = new GradientDrawable();
+        GradientDrawable focused = Ui.focusDrawable();
         focused.setColor(Color.TRANSPARENT);
         focused.setCornerRadius(Ui.dp(this, radius));
-        focused.setStroke(Ui.dp(this, 2), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(Color.TRANSPARENT);
         normal.setCornerRadius(Ui.dp(this, radius));
@@ -1365,7 +1366,7 @@ public class LiveActivity extends TvActivity {
             h.text.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             h.bar.setVisibility(selected ? View.VISIBLE : View.GONE);
             h.itemView.setBackground(selected
-                    ? panelBg(Color.parseColor("#1A2947"), 12, 0) : null);
+                    ? panelBg(Ui.heroColor(), 12, 0) : null);
             h.itemView.setOnClickListener(v -> {
                 flushPendingGroup();
                 selectGroup(group);
@@ -1468,9 +1469,9 @@ public class LiveActivity extends TvActivity {
             String name = channelName(item, channel);
             boolean playing = group == playingGroup && channel == playingChannel;
             h.itemView.setBackground(playing
-                    ? panelBg(Color.parseColor("#1A2947"), 12, 0) : null);
+                    ? panelBg(Ui.heroColor(), 12, 0) : null);
             h.logoBox.setBackground(logoBoxBg());
-            h.initials.setTextColor(darkLogo ? Ui.MUTED : Color.parseColor("#5A6B80"));
+            h.initials.setTextColor(darkLogo ? Ui.MUTED : Ui.faintColor());
             h.number.setText(String.format(Locale.ROOT, "%03d", channel + 1));
             h.number.setTextColor(playing ? Ui.PINK : Ui.MUTED);
             h.name.setText(name);
@@ -1547,7 +1548,7 @@ public class LiveActivity extends TvActivity {
             android.graphics.drawable.StateListDrawable bg =
                     new android.graphics.drawable.StateListDrawable();
             bg.addState(new int[]{android.R.attr.state_focused},
-                    panelBg(Color.WHITE, 12, Color.WHITE));
+                    panelBg(Ui.focusColor(), 12, Ui.focusColor()));
             bg.addState(new int[]{},
                     panelBg(Color.argb(112, 0, 0, 0), 12, Color.argb(160, 255, 255, 255)));
             h.text.setBackground(bg);
@@ -3639,7 +3640,7 @@ public class LiveActivity extends TvActivity {
 
     private GradientDrawable logoBoxBg() {
         return darkLogo
-                ? panelBg(Color.parseColor("#1F2631"), 9, Color.parseColor("#333E4C"))
+                ? panelBg(Ui.cardColor(), 9, Ui.lineColor())
                 : panelBg(Color.parseColor("#F2F4F7"), 9, Color.parseColor("#C9D2DE"));
     }
 
@@ -4594,7 +4595,7 @@ public class LiveActivity extends TvActivity {
             h.text.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             h.bar.setVisibility(selected ? View.VISIBLE : View.GONE);
             h.itemView.setBackground(selected
-                    ? panelBg(Color.parseColor("#1A2947"), 12, 0) : null);
+                    ? panelBg(Ui.heroColor(), 12, 0) : null);
             h.itemView.setOnClickListener(v -> {
                 flushPendingGroup();
                 selectGroup(group);
@@ -4695,9 +4696,9 @@ public class LiveActivity extends TvActivity {
             String name = channelName(item, channel);
             boolean playing = group == playingGroup && channel == playingChannel;
             h.itemView.setBackground(playing
-                    ? panelBg(Color.parseColor("#1A2947"), 12, 0) : null);
+                    ? panelBg(Ui.heroColor(), 12, 0) : null);
             h.logoBox.setBackground(logoBoxBg());
-            h.initials.setTextColor(darkLogo ? Ui.MUTED : Color.parseColor("#5A6B80"));
+            h.initials.setTextColor(darkLogo ? Ui.MUTED : Ui.faintColor());
             h.number.setText(String.format(Locale.ROOT, "%03d", channel + 1));
             h.number.setTextColor(playing ? Ui.PINK : Ui.MUTED);
             h.name.setText(name);
@@ -4794,7 +4795,7 @@ public class LiveActivity extends TvActivity {
             h.title.setTextColor(current || upcoming || replaying ? Ui.TEXT : Ui.MUTED);
             h.title.setTypeface(current || replaying ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             h.itemView.setBackground(panelBg(current || replaying
-                    ? Color.parseColor("#1A2947") : Color.parseColor("#111C30"), 12, 0));
+                    ? Ui.heroColor() : Ui.cardColor(), 12, 0));
             h.itemView.setOnClickListener(v -> onProgramClicked(p));
         }
         @Override public int getItemCount() { return programs == null ? 0 : programs.size(); }

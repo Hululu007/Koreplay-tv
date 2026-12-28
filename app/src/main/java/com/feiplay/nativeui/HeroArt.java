@@ -172,7 +172,10 @@ final class HeroArt {
                 }
                 save();
                 final HeroArt done = art;
-                MAIN.post(() -> cb.onArt(key, done));
+                // 回调隔离：刮削回来刷卡异常绝不许拖崩首页
+                MAIN.post(() -> {
+                    try { cb.onArt(key, done); } catch (Throwable ignored) {}
+                });
             });
         }
     }
@@ -252,9 +255,12 @@ final class HeroArt {
             if (id <= 0) return null;
         }
         String mt = isMovie ? "movie" : "tv";
-        JSONObject d = new JSONObject(httpGet(base + "/" + mt + "/" + id
+        // 详情走响应缓存（旧版每次刮都现拉，搜索+详情两段串行等
+        // 网络，横幅字先出图后到有它一份）；搜索不缓存，防新剧
+        // 空结果被锁。appCtx 未就绪时缓存层自动退直连。
+        JSONObject d = new JSONObject(tmdbGetCachedFull("/" + mt + "/" + id
                 + "?language=zh-CN&append_to_response=images"
-                + "&include_image_language=zh,zh-CN,zh-HK,zh-TW,en,ja,ko,null", token));
+                + "&include_image_language=zh,zh-CN,zh-HK,zh-TW,en,ja,ko,null"));
         HeroArt art = new HeroArt();
         art.tmdbId = id;
         art.isMovie = isMovie;
@@ -317,20 +323,25 @@ final class HeroArt {
     }
 
     private static String bestBackdrop(JSONObject images, String fallback) {
-        String best = "";
-        double bestScore = -1;
+        String best = "", anyLang = "";
+        double bestScore = -1, anyScore = -1;
         JSONArray arr = images == null ? null : images.optJSONArray("backdrops");
         if (arr != null) for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
-            String lang = o.optString("iso_639_1", "");
-            if (!lang.isEmpty() && !"null".equals(lang)) continue; // 无字横图优先
             String path = o.optString("file_path", "");
             if (path.isEmpty() || path.toLowerCase(java.util.Locale.ROOT).endsWith(".svg")) continue;
             double score = o.optDouble("vote_average", 0) * 100 + o.optInt("width", 0) / 1000.0;
-            if (score > bestScore) { bestScore = score; best = path; }
+            String lang = o.optString("iso_639_1", "");
+            if (lang.isEmpty() || "null".equals(lang)) {
+                if (score > bestScore) { bestScore = score; best = path; }
+            } else if (score > anyScore) { anyScore = score; anyLang = path; }
         }
-        return img(best.isEmpty() ? fallback : best, "w1280");
+        // 无字横图优先；没有无字图时带字横图也比竖海报硬裁/蓝块强，
+        // 旧版只认无字图，个别剧横图全带字就判刮不到退竖海报。
+        String pick = !best.isEmpty() ? best
+                : (fallback != null && !fallback.isEmpty() ? fallback : anyLang);
+        return img(pick, "w1280");
     }
 
     private static String bestPoster(JSONObject images, String fallback) {

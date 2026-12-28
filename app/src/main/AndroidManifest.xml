@@ -16,7 +16,8 @@
     <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
     <uses-permission android:name="android.permission.GET_TASKS" tools:node="remove" />
     <uses-permission android:name="android.permission.MOUNT_UNMOUNT_FILESYSTEMS" tools:node="remove" />
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
+    <!-- 应用内更新：用户点更新下载完拉起系统安装（自愿，不自动装） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
@@ -24,7 +25,8 @@
         android:name=".NativeApp"
         android:label="FeiPlay"
         android:icon="@mipmap/ic_launcher"
-        android:banner="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:banner="@drawable/tv_banner"
         android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme"
         android:allowBackup="true"
@@ -37,6 +39,16 @@
             android:authorities="${applicationId}.com.squareup.picasso"
             android:exported="false"
             tools:node="remove" />
+        <!-- 应用内更新下载的安装包经 FileProvider 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
         <!-- AutoSize 按物理屏宽换算密度；设计稿 1280×720dp 与现版 A 同画布，占比一致（960 时元素大 4/3，Koh 真机说偏大） -->
         <meta-data android:name="design_width_in_dp" android:value="1280" />
         <meta-data android:name="design_height_in_dp" android:value="720" />

@@ -566,9 +566,9 @@ public class SearchActivity extends TvActivity {
 
     private GradientDrawable panelBg() {
         GradientDrawable d = new GradientDrawable();
-        d.setColor(Color.parseColor("#12161D"));
+        d.setColor(Ui.cardColor());
         d.setCornerRadius(Ui.dp(this, 18));
-        d.setStroke(Ui.dp(this, 1), Color.parseColor("#2C3542"));
+        d.setStroke(Ui.dp(this, 1), Ui.lineColor());
         return d;
     }
 
@@ -720,9 +720,9 @@ public class SearchActivity extends TvActivity {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#1B2436"));
+        bg.setColor(Ui.heroColor());
         bg.setCornerRadius(Ui.dp(this, 14));
-        bg.setStroke(Ui.dp(this, 1), Color.parseColor("#2C3542"));
+        bg.setStroke(Ui.dp(this, 1), Ui.lineColor());
         panel.setBackground(bg);
         panel.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8));
         TextView head = Ui.text(this, "联想", 13, Ui.MUTED);
@@ -2409,8 +2409,8 @@ public class SearchActivity extends TvActivity {
     private android.graphics.drawable.StateListDrawable railBg(boolean selected) {
         android.graphics.drawable.StateListDrawable s =
                 new android.graphics.drawable.StateListDrawable();
-        GradientDrawable focused = new GradientDrawable();
-        focused.setColor(Color.WHITE);
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(Ui.focusColor());
         focused.setCornerRadius(Ui.dp(this, 10));
         s.addState(new int[]{android.R.attr.state_focused}, focused);
         GradientDrawable normal = new GradientDrawable();

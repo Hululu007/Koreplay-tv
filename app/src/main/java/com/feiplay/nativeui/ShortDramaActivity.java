@@ -85,14 +85,24 @@ import java.util.Locale;
  */
 public class ShortDramaActivity extends TvActivity {
     private static final int COLUMNS = 8;
-    private static final int CHIP_FILL = Color.parseColor("#1C2F47");
-    private static final int CHIP_CYAN = Color.parseColor("#3EC6E0");
-    private static final int CHIP_TEXT = Color.parseColor("#D7E3F2");
+    // 短剧页色跟全局主题：胶囊底/强调/字/页底/栏底/弱字全主题派生，
+    // 品牌红渐变与金色保留。onCreate 建界面前刷新。
+    private static int CHIP_FILL = Color.parseColor("#1C2F47");
+    private static int CHIP_CYAN = Color.parseColor("#3EC6E0");
+    private static int CHIP_TEXT = Color.parseColor("#D7E3F2");
     private static final int DARK_TEXT = Color.parseColor("#0B1B2E");
     private static final int GOLD = Color.parseColor("#F2C879");
-    private static final int RAIL_BG = Color.parseColor("#121216");
-    private static final int PAGE_BG = Color.parseColor("#0E0E11");
-    private static final int TERTIARY = Color.parseColor("#6E6F79");
+    private static int RAIL_BG = Color.parseColor("#121216");
+    private static int PAGE_BG = Color.parseColor("#0E0E11");
+    private static int TERTIARY = Color.parseColor("#6E6F79");
+    private static void refreshShortPalette() {
+        CHIP_FILL = Ui.chipColor();
+        CHIP_CYAN = Ui.PINK;
+        CHIP_TEXT = Ui.text2Color();
+        RAIL_BG = Ui.PANEL;
+        PAGE_BG = Ui.BG;
+        TERTIARY = Ui.faintColor();
+    }
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private TextView status;
@@ -236,6 +246,7 @@ public class ShortDramaActivity extends TvActivity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        refreshShortPalette();
         // 进页全路径守卫：任何一步抛异常都落空状态中文提示，不许闪退回主页
         try {
             buildUi();
@@ -438,7 +449,7 @@ public class ShortDramaActivity extends TvActivity {
                 GradientDrawable gf = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                         Ui.brandGradient());
                 gf.setCornerRadius(Ui.dp(this, 999));
-                gf.setStroke(Ui.dp(this, 2), Color.WHITE);
+                gf.setStroke(Ui.dp(this, 2), Ui.focusColor());
                 GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                         Ui.brandGradient());
                 g.setCornerRadius(Ui.dp(this, 999));
@@ -451,7 +462,7 @@ public class ShortDramaActivity extends TvActivity {
                         new int[]{DARK_TEXT, selected ? DARK_TEXT : CHIP_TEXT}));
                 StateListDrawable s = new StateListDrawable();
                 s.addState(new int[]{android.R.attr.state_focused},
-                        round(Color.WHITE, CHIP_CYAN, Ui.dp(this, 2), 999));
+                        round(Ui.focusColor(), Ui.focusColor(), Ui.dp(this, 2), 999));
                 s.addState(new int[]{}, round(selected ? CHIP_CYAN : CHIP_FILL, 0, 0, 999));
                 b.setBackground(s);
             }
@@ -462,7 +473,7 @@ public class ShortDramaActivity extends TvActivity {
             nav.addView(b, lp);
             railBtns[i] = b;
             if (i == 2) {
-                railSourceTv = Ui.text(this, "换源", 12.5f, Color.parseColor("#A6A7B0"));
+                railSourceTv = Ui.text(this, "换源", 12.5f, Ui.MUTED);
                 railSourceTv.setSingleLine(true);
                 railSourceTv.setEllipsize(TextUtils.TruncateAt.END);
                 railSourceTv.setMaxWidth(Ui.dp(this, 160));
@@ -481,7 +492,7 @@ public class ShortDramaActivity extends TvActivity {
                 new int[][]{{android.R.attr.state_focused}, {}},
                 new int[]{DARK_TEXT, Color.WHITE}));
         StateListDrawable searchBg = new StateListDrawable();
-        searchBg.addState(new int[]{android.R.attr.state_focused}, round(Color.WHITE, CHIP_CYAN, Ui.dp(this, 2), 999));
+        searchBg.addState(new int[]{android.R.attr.state_focused}, round(Ui.focusColor(), Ui.focusColor(), Ui.dp(this, 2), 999));
         searchBg.addState(new int[]{}, round(CHIP_FILL, 0, 0, 999));
         searchBtn.setBackground(searchBg);
         searchBtn.setStateListAnimator(null);
@@ -602,7 +613,8 @@ public class ShortDramaActivity extends TvActivity {
     }
 
     private GradientDrawable round(int fill, int stroke, int strokeW, float radiusDp) {
-        GradientDrawable d = new GradientDrawable();
+        GradientDrawable d = (fill == Ui.focusColor() || stroke == Ui.focusColor())
+                ? Ui.focusDrawable() : new GradientDrawable();
         d.setColor(fill);
         d.setCornerRadius(Ui.dp(this, radiusDp));
         if (strokeW > 0) d.setStroke(strokeW, stroke);
@@ -629,7 +641,7 @@ public class ShortDramaActivity extends TvActivity {
                 new int[]{DARK_TEXT, selected ? DARK_TEXT : CHIP_TEXT}));
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused},
-                round(Color.WHITE, CHIP_CYAN, Ui.dp(this, 2), 999));
+                round(Ui.focusColor(), Ui.focusColor(), Ui.dp(this, 2), 999));
         s.addState(new int[]{}, round(selected ? (sort ? Color.WHITE : CHIP_CYAN) : CHIP_FILL, 0, 0, 999));
         b.setBackground(s);
         b.setStateListAnimator(null);
@@ -1822,7 +1834,7 @@ public class ShortDramaActivity extends TvActivity {
 
         // ---------- 左舞台 ----------
         feedStage = new FrameLayout(this);
-        feedStage.setBackgroundColor(Color.parseColor("#0A1836"));
+        feedStage.setBackgroundColor(Ui.BG);
         feedStage.setClipToPadding(true);
         row.addView(feedStage, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.MATCH_PARENT, 1f));
@@ -1878,7 +1890,7 @@ public class ShortDramaActivity extends TvActivity {
         // ---------- 右信息面板 380dp（照 A：内边距 24/20、底 #0E0F12） ----------
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackgroundColor(Color.parseColor("#0E0F12"));
+        panel.setBackgroundColor(Ui.PANEL);
         panel.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), Ui.dp(this, 20));
         row.addView(panel, new LinearLayout.LayoutParams(Ui.dp(this, 380),
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1887,7 +1899,7 @@ public class ShortDramaActivity extends TvActivity {
         headRow.setOrientation(LinearLayout.HORIZONTAL);
         feedCover = new ImageView(this);
         feedCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        feedCover.setBackgroundColor(Color.parseColor("#222228"));
+        feedCover.setBackgroundColor(Ui.PANEL);
         headRow.addView(feedCover, new LinearLayout.LayoutParams(
                 Ui.dp(this, 84), Ui.dp(this, 117)));
         LinearLayout titleCol = new LinearLayout(this);
@@ -1944,7 +1956,7 @@ public class ShortDramaActivity extends TvActivity {
                 new int[]{Color.WHITE, Color.argb(140, 255, 255, 255)}));
         StateListDrawable allBg = new StateListDrawable();
         allBg.addState(new int[]{android.R.attr.state_focused},
-                round(Color.argb(46, 255, 255, 255), Color.WHITE, Ui.dp(this, 1), 8));
+                round(Color.argb(46, 255, 255, 255), Ui.focusColor(), Ui.dp(this, 1), 8));
         allBg.addState(new int[]{}, round(Color.TRANSPARENT, 0, 0, 8));
         feedAllBtn.setBackground(allBg);
         feedAllBtn.setStateListAnimator(null);
@@ -1992,11 +2004,9 @@ public class ShortDramaActivity extends TvActivity {
         feedWatchBtn.setTypeface(Typeface.DEFAULT_BOLD);
         feedWatchBtn.setTextColor(Color.WHITE);
         StateListDrawable watchBg = new StateListDrawable();
-        GradientDrawable watchFocus = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                Ui.brandGradient());
+        GradientDrawable watchFocus = Ui.focusGradient(Ui.brandGradient());
         watchFocus.setCornerRadius(Ui.dp(this, 999));
-        watchFocus.setStroke(Ui.dp(this, 2), Color.WHITE);
+        watchFocus.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable watchNormal = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 Ui.brandGradient());
@@ -2017,7 +2027,7 @@ public class ShortDramaActivity extends TvActivity {
         // 右侧抽屉面板（选集全量/线路/清晰度/评论共用，盖右面板同宽 380）
         feedPanel = new LinearLayout(this);
         feedPanel.setOrientation(LinearLayout.VERTICAL);
-        feedPanel.setBackgroundColor(Color.parseColor("#14161C"));
+        feedPanel.setBackgroundColor(Ui.cardColor());
         feedPanel.setPadding(Ui.dp(this, 18), Ui.dp(this, 18), Ui.dp(this, 18), Ui.dp(this, 18));
         feedPanel.setVisibility(View.GONE);
         feedPanelTitle = Ui.text(this, "", 18, Color.WHITE);
@@ -2062,7 +2072,7 @@ public class ShortDramaActivity extends TvActivity {
                 new int[]{DARK_TEXT, Color.WHITE}));
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused},
-                round(Color.WHITE, Color.WHITE, Ui.dp(this, 1), 999));
+                round(Ui.focusColor(), Ui.focusColor(), Ui.dp(this, 1), 999));
         s.addState(new int[]{}, round(Color.argb(20, 255, 255, 255),
                 Color.argb(160, 255, 255, 255), Ui.dp(this, 1), 999));
         b.setBackground(s);
@@ -2211,7 +2221,7 @@ public class ShortDramaActivity extends TvActivity {
                     new int[]{DARK_TEXT, current ? CHIP_CYAN : Color.argb(230, 255, 255, 255)}));
             StateListDrawable s = new StateListDrawable();
             s.addState(new int[]{android.R.attr.state_focused},
-                    round(Color.WHITE, Color.WHITE, Ui.dp(ShortDramaActivity.this, 1), 999));
+                    round(Ui.focusColor(), Ui.focusColor(), Ui.dp(ShortDramaActivity.this, 1), 999));
             s.addState(new int[]{}, round(Color.TRANSPARENT,
                     Color.argb(current ? 255 : 150, 255, 255, 255),
                     Ui.dp(ShortDramaActivity.this, 1), 999));
@@ -2989,7 +2999,7 @@ public class ShortDramaActivity extends TvActivity {
             h.sub.setText(sub);
             h.sub.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
             h.itemView.setBackground(round(current
-                    ? Color.parseColor("#1A2947") : Color.argb(90, 255, 255, 255), 0, 0, 12));
+                    ? Ui.heroColor() : Color.argb(90, 255, 255, 255), 0, 0, 12));
             h.itemView.setOnClickListener(v -> onFeedPanelRow(pos));
         }
         @Override public int getItemCount() {
@@ -3005,10 +3015,10 @@ public class ShortDramaActivity extends TvActivity {
     }
 
     private android.graphics.drawable.StateListDrawable rowFrameDrama(float radius) {
-        GradientDrawable focused = new GradientDrawable();
+        GradientDrawable focused = Ui.focusDrawable();
         focused.setColor(Color.TRANSPARENT);
         focused.setCornerRadius(Ui.dp(this, radius));
-        focused.setStroke(Ui.dp(this, 2), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(Color.TRANSPARENT);
         normal.setCornerRadius(Ui.dp(this, radius));
@@ -3439,7 +3449,7 @@ public class ShortDramaActivity extends TvActivity {
             frame.setDuplicateParentStateEnabled(true);
             ImageView img = new ImageView(ShortDramaActivity.this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            img.setBackgroundColor(Color.parseColor("#222228"));
+            img.setBackgroundColor(Ui.PANEL);
             frame.addView(img, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(ShortDramaActivity.this, 220)));
             View ring = new View(ShortDramaActivity.this);
@@ -3721,7 +3731,7 @@ public class ShortDramaActivity extends TvActivity {
             frame.setDuplicateParentStateEnabled(true);
             ImageView img = new ImageView(ShortDramaActivity.this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            img.setBackgroundColor(Color.parseColor("#222228"));
+            img.setBackgroundColor(Ui.PANEL);
             frame.addView(img, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, cardHeight()));
             // 集数压图底：静态渐变，不做实时模糊
@@ -3768,7 +3778,7 @@ public class ShortDramaActivity extends TvActivity {
         private View buildBanner() {
             // Koh 定：横海报铺满整幅，右小竖海报删掉，不再竖图+小图叠两层。
             FrameLayout banner = new FrameLayout(ShortDramaActivity.this);
-            banner.setBackground(round(Color.parseColor("#14161C"), 0, 0, 16));
+            banner.setBackground(round(Ui.cardColor(), 0, 0, 16));
             banner.setClipToOutline(true);
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(ShortDramaActivity.this, 292));
@@ -3891,10 +3901,10 @@ public class ShortDramaActivity extends TvActivity {
                     new int[]{DARK_TEXT, Color.WHITE}));
             StateListDrawable s = new StateListDrawable();
             s.addState(new int[]{android.R.attr.state_focused},
-                    round(Color.WHITE, CHIP_CYAN, Ui.dp(ShortDramaActivity.this, 2), 999));
+                    round(Ui.focusColor(), Ui.focusColor(), Ui.dp(ShortDramaActivity.this, 2), 999));
             // 立即播放未聚焦绝不白底/浅青底：深海军底+青边+白字，
             // 白底只代表真焦点，焦点在选集时一眼能分清。
-            s.addState(new int[]{}, round(primary ? Color.parseColor("#0E3A52")
+            s.addState(new int[]{}, round(primary ? Ui.heroColor()
                             : Color.argb(179, 28, 47, 71),
                     primary ? CHIP_CYAN : Color.argb(140, 255, 255, 255),
                     Ui.dp(ShortDramaActivity.this, primary ? 2 : 1), 999));
@@ -4011,9 +4021,9 @@ public class ShortDramaActivity extends TvActivity {
                         .override(Ui.dp(ShortDramaActivity.this, 96),
                                 Ui.dp(ShortDramaActivity.this, 96))
                         .placeholder(new android.graphics.drawable.ColorDrawable(
-                                Color.parseColor("#14161C")))
+                                Ui.cardColor()))
                         .error(new android.graphics.drawable.ColorDrawable(
-                                Color.parseColor("#14161C")))
+                                Ui.cardColor()))
                         .dontAnimate().centerCrop().into(bg);
                 // 前景：横图宽 519、竖图宽 210，先按已知类型定宽，
                 // pic 本身是横图时解码回调里再放宽到 519。
@@ -4028,9 +4038,9 @@ public class ShortDramaActivity extends TvActivity {
                 Glide.with(ShortDramaActivity.this).load(model)
                         .override(Ui.dp(ShortDramaActivity.this, 519), bh)
                         .placeholder(new android.graphics.drawable.ColorDrawable(
-                                Color.parseColor("#14161C")))
+                                Ui.cardColor()))
                         .error(new android.graphics.drawable.ColorDrawable(
-                                Color.parseColor("#14161C")))
+                                Ui.cardColor()))
                         .dontAnimate().fitCenter()
                         .listener(new com.bumptech.glide.request.RequestListener<
                                 android.graphics.drawable.Drawable>() {

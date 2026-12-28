@@ -7,7 +7,7 @@ import com.github.tvbox.osc.server.ControlManager;
 public class NativeApp extends App {
     @Override
     protected void onClientCreate() {
-        Ui.applyTheme();
+        try { Ui.applyTheme(); } catch (Throwable ignored) {}
         // 崩溃日志（设置-日志与诊断真显示）：写 externalFiles/diagnostics/crash_*.log，保留最近 20 份
         final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, e) -> {

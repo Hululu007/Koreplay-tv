@@ -21,6 +21,20 @@ final class SettingsDetailViews {
     /** 绘制复用 Path（主线程绘制，无嵌套），免每帧分配。 */
     private static final Path TMP_PATH = new Path();
 
+    /** 控件本身拿焦点时画焦点圈（直接调行：焦点落开关/勾选本身，不整行白底）。 */
+    static void drawFocusRing(View v, Canvas cv, Paint paint) {
+        if (!v.isFocused()) return;
+        // 焦点圈画在控件外圈留白里，一眼看清落哪行；细圈不粗框
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(2f, Ui.dp(v.getContext(), 2.5f)));
+        paint.setColor(Ui.focusColor());
+        float inset = paint.getStrokeWidth() / 2f + Ui.dp(v.getContext(), 0.5f);
+        float r = Math.min(v.getWidth(), v.getHeight()) / 2f;
+        cv.drawRoundRect(inset, inset, v.getWidth() - inset,
+                v.getHeight() - inset, r, r, paint);
+        paint.setStyle(Paint.Style.FILL);
+    }
+
     static boolean parentFocused(View v) {
         for (int s : v.getDrawableState()) {
             if (s == android.R.attr.state_focused) return true;
@@ -49,14 +63,19 @@ final class SettingsDetailViews {
         }
 
         @Override protected void onMeasure(int w, int h) {
-            setMeasuredDimension(Ui.dp(getContext(), 52), Ui.dp(getContext(), 32));
+            setMeasuredDimension(Ui.dp(getContext(), 58), Ui.dp(getContext(), 34));
         }
 
         @Override protected void onDraw(Canvas cv) {
-            float width = getWidth(), height = getHeight(), r = height / 2f;
-            boolean focused = parentFocused(this);
+            // 轨道 48x25 居中，四周留 5dp 给焦点圈，不贴边不被剪
+            float padX = Ui.dp(getContext(), 5), padY = Ui.dp(getContext(), 4.5f);
+            float width = getWidth() - padX * 2, height = getHeight() - padY * 2;
+            float r = height / 2f;
+            cv.save();
+            cv.translate(padX, padY);
+            boolean focused = parentFocused(this) && !isFocused();
             paint.setStyle(Paint.Style.FILL);
-            if (checked) paint.setColor(accent);
+            if (checked) paint.setColor(Ui.PINK);
             else paint.setColor(focused ? Color.argb(46, 20, 20, 51)
                     : Color.argb(38, 255, 255, 255));
             cv.drawRoundRect(0, 0, width, height, r, r, paint);
@@ -75,6 +94,14 @@ final class SettingsDetailViews {
             paint.setColor(checked ? Color.WHITE
                     : (focused ? Color.argb(160, 20, 20, 51) : Color.argb(190, 255, 255, 255)));
             cv.drawCircle(cx, r, thumbR, paint);
+            cv.restore();
+            drawFocusRing(this, cv, paint);
+        }
+
+        @Override protected void onFocusChanged(boolean gain, int dir,
+                android.graphics.Rect prev) {
+            super.onFocusChanged(gain, dir, prev);
+            invalidate();
         }
     }
 
@@ -108,10 +135,10 @@ final class SettingsDetailViews {
             float box = Ui.dp(getContext(), 20);
             float l = (s - box) / 2f, t = (getHeight() - box) / 2f;
             float rad = Ui.dp(getContext(), 4);
-            boolean focused = parentFocused(this);
+            boolean focused = parentFocused(this) && !isFocused();
             paint.setStyle(Paint.Style.FILL);
             if (checked) {
-                paint.setColor(accent);
+                paint.setColor(Ui.PINK);
                 cv.drawRoundRect(l, t, l + box, t + box, rad, rad, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeCap(Paint.Cap.ROUND);
@@ -132,6 +159,13 @@ final class SettingsDetailViews {
                 cv.drawRoundRect(l + inset, t + inset,
                         l + box - inset, t + box - inset, rad, rad, paint);
             }
+            drawFocusRing(this, cv, paint);
+        }
+
+        @Override protected void onFocusChanged(boolean gain, int dir,
+                android.graphics.Rect prev) {
+            super.onFocusChanged(gain, dir, prev);
+            invalidate();
         }
     }
 
@@ -165,10 +199,10 @@ final class SettingsDetailViews {
         @Override protected void onDraw(Canvas cv) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
             float r = Ui.dp(getContext(), 9);
-            boolean focused = parentFocused(this);
+            boolean focused = parentFocused(this) && !isFocused();
             if (checked) {
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(accent);
+                paint.setColor(Ui.PINK);
                 cv.drawCircle(cx, cy, r, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeCap(Paint.Cap.ROUND);
@@ -187,6 +221,13 @@ final class SettingsDetailViews {
                         : Color.argb(150, 255, 255, 255));
                 cv.drawCircle(cx, cy, r - paint.getStrokeWidth() / 2f, paint);
             }
+            drawFocusRing(this, cv, paint);
+        }
+
+        @Override protected void onFocusChanged(boolean gain, int dir,
+                android.graphics.Rect prev) {
+            super.onFocusChanged(gain, dir, prev);
+            invalidate();
         }
     }
 
@@ -207,6 +248,8 @@ final class SettingsDetailViews {
             setElevation(0);
             setStateListAnimator(null);
         }
+
+        void setShare(float f) { fraction = Math.max(0f, Math.min(1f, f)); invalidate(); }
 
         @Override protected void onMeasure(int w, int h) {
             setMeasuredDimension(MeasureSpec.getSize(w), Ui.dp(getContext(), heightDp));

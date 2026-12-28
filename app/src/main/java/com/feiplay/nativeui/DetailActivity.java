@@ -365,8 +365,6 @@ public class DetailActivity extends TvActivity {
     private float brightnessLevel = 1f; // C 版默认全亮（A 基准 50% 带 15% 黑遮罩，不照搬免变暗）
     private View dimOverlay;
     private LinearLayout chromeBottom;
-    private LinearLayout cinemaCenter;
-    private final Button[] cinemaBtns = new Button[3];
     private FrameLayout.LayoutParams chromeBottomLp;
     private LinearLayout chromeTimeRow, chromeDockRow;
     private long subtitleDelayMs = 0;
@@ -419,7 +417,8 @@ public class DetailActivity extends TvActivity {
         wantEpisode = getIntent().getIntExtra("episodeNumber", -1);
         resumeLine = getIntent().getIntExtra("lineIndex", -1);
         // 切布局重建保留弹幕开关（Koh：关着切完自动打开）：关着还关
-        danmakuUserOff = getIntent().getBooleanExtra("danmakuUserOff", false);
+        danmakuUserOff = getIntent().getBooleanExtra("danmakuUserOff", false)
+                || !DanmuHelper.isOpen();
         resumeFlag = getIntent().getStringExtra("playFlag");
         resumePos = Hawk.get("mobile_resume_progress", true) ? getIntent().getLongExtra("resumePos", 0) : 0;
         resumeForEpisode = resumeEpisode;
@@ -642,7 +641,7 @@ public class DetailActivity extends TvActivity {
         leftTitleTv.setMaxLines(2);
         leftTitleTv.setEllipsize(TextUtils.TruncateAt.END);
         leftTexts.addView(leftTitleTv);
-        playingLineTv = Ui.text(this, "正在加载…", 14, Color.parseColor("#35C4DC"));
+        playingLineTv = Ui.text(this, "正在加载…", 14, Ui.PINK);
         LinearLayout.LayoutParams plLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         plLp.topMargin = Ui.dp(this, 10);
@@ -657,7 +656,7 @@ public class DetailActivity extends TvActivity {
         leftTexts.addView(remarkTv, rmLp);
         // 简介挪左下（照预览）：「正在播放」下方、片段跳过提示上方；
         // 右上信息卡只留标题/站源/评分/主演，卡变矮合集多露。
-        descTv = Ui.text(this, "正在加载详情…", 13.5f, Color.parseColor("#D6E0EE"));
+        descTv = Ui.text(this, "正在加载详情…", 13.5f, Ui.text2Color());
         descTv.setMaxLines(7);
         descTv.setEllipsize(TextUtils.TruncateAt.END);
         descTv.setGravity(Gravity.TOP);
@@ -789,7 +788,7 @@ public class DetailActivity extends TvActivity {
         srcRow.setOrientation(LinearLayout.HORIZONTAL);
         srcRow.setGravity(Gravity.CENTER_VERTICAL);
         sourceCapsuleTv = Ui.text(this, cleanDisplayName(sourceName()), 12, Color.WHITE);
-        sourceCapsuleTv.setBackground(cardBg(Color.parseColor("#2A5A8A"), 0));
+        sourceCapsuleTv.setBackground(cardBg(Ui.chipColor(), 0));
         sourceCapsuleTv.setPadding(Ui.dp(this, 10), Ui.dp(this, 3), Ui.dp(this, 10), Ui.dp(this, 3));
         srcRow.addView(sourceCapsuleTv);
         metaTv = Ui.text(this, "", 13, Ui.MUTED);
@@ -989,7 +988,7 @@ public class DetailActivity extends TvActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // 布局切换钮：两个版式都在操作行，试了不行当场退回，不用去设置里找
-        layoutBtn = Ui.capsule(this, cinemaLayout ? "经典版" : "上下影院");
+        layoutBtn = Ui.capsule(this, cinemaLayout ? "经典版" : "剧场版");
         layoutBtn.setContentDescription("切换详情布局");
         layoutBtn.setOnClickListener(v -> switchDetailLayout());
         danmakuBtn = Ui.capsule(this, "弹幕");
@@ -1010,7 +1009,7 @@ public class DetailActivity extends TvActivity {
                             if (c != continueBtn && c != collectBtn && c != layoutBtn)
                                 actionRow.removeViewAt(i);
                         }
-                        layoutBtn.setText("上下影院");
+                        layoutBtn.setText("剧场版");
                     }
                 }
                 return true;
@@ -1284,7 +1283,7 @@ public class DetailActivity extends TvActivity {
         if (!TextUtils.isEmpty(vodName)) it.putExtra("name", vodName);
         it.putExtra("danmakuUserOff", danmakuUserOff
                 || (danmaku != null && !danmaku.isEnabled2() && danmaku.hasData()));
-        Toast.makeText(this, cinemaLayout ? "已切回经典版" : "已切上下影院",
+        Toast.makeText(this, cinemaLayout ? "已切回经典版" : "已切剧场版",
                 Toast.LENGTH_SHORT).show();
         recreate();
     }
@@ -1839,10 +1838,10 @@ public class DetailActivity extends TvActivity {
                 box.setPadding(pad, pad, pad, pad);
                 android.graphics.drawable.StateListDrawable bg =
                         new android.graphics.drawable.StateListDrawable();
-                GradientDrawable focused = new GradientDrawable();
+                GradientDrawable focused = Ui.focusDrawable();
                 focused.setColor(Color.argb(82, 255, 255, 255));
                 focused.setCornerRadius(Ui.dp(DetailActivity.this, 10));
-                focused.setStroke(Math.max(1, Ui.dp(DetailActivity.this, 1.5f)), Color.WHITE);
+                focused.setStroke(Math.max(1, Ui.dp(DetailActivity.this, 1.5f)), Ui.focusColor());
                 GradientDrawable normal = new GradientDrawable();
                 normal.setColor(Color.argb(77, 35, 43, 56));
                 normal.setCornerRadius(Ui.dp(DetailActivity.this, 10));
@@ -2001,7 +2000,7 @@ public class DetailActivity extends TvActivity {
 
         LinearLayout panelCol = new LinearLayout(this);
         panelCol.setOrientation(LinearLayout.VERTICAL);
-        panelCol.setBackgroundColor(Color.parseColor("#0E0F12"));
+        panelCol.setBackgroundColor(Ui.PANEL);
         panelCol.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), Ui.dp(this, 20));
 
         ScrollView scroll = new ScrollView(this);
@@ -2013,7 +2012,7 @@ public class DetailActivity extends TvActivity {
         headRow.setOrientation(LinearLayout.HORIZONTAL);
         dramaCover = new ImageView(this);
         dramaCover.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        dramaCover.setBackgroundColor(Color.parseColor("#222228"));
+        dramaCover.setBackgroundColor(Ui.PANEL);
         headRow.addView(dramaCover, new LinearLayout.LayoutParams(Ui.dp(this, 84), Ui.dp(this, 117)));
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
@@ -2114,11 +2113,10 @@ public class DetailActivity extends TvActivity {
         dramaWatchBtn.setTextColor(Ui.capsuleTextColor(Color.WHITE));
         android.graphics.drawable.StateListDrawable watchBg =
                 new android.graphics.drawable.StateListDrawable();
-        GradientDrawable watchFocus = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
+        GradientDrawable watchFocus = Ui.focusGradient(
                 new int[]{Color.parseColor("#FF7A45"), Color.parseColor("#FF3B4E")});
         watchFocus.setCornerRadius(Ui.dp(this, 12));
-        watchFocus.setStroke(Ui.dp(this, 2), Color.WHITE);
+        watchFocus.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable watchNormal = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 new int[]{Color.parseColor("#FF7A45"), Color.parseColor("#FF3B4E")});
@@ -2224,9 +2222,14 @@ public class DetailActivity extends TvActivity {
                 : !TextUtils.isEmpty(vodPic) ? vodPic : tmdbPoster;
         if (TextUtils.isEmpty(pic) || pic.equals(appliedPlayerBg)) return;
         appliedPlayerBg = pic;
-        Object m = Ui.picModel(pic);
-        if (m != null) com.bumptech.glide.Glide.with(this).load(m)
-                .dontAnimate().centerCrop().into(playerBgIv);
+        // TMDB 横图走直连（Glide 打图床真机全灭，垫底背景出不来）
+        if (pic.contains("/t/p/")) {
+            Ui.loadDirectImage(this, playerBgIv, pic, 1280, 720, null);
+        } else {
+            Object m = Ui.picModel(pic);
+            if (m != null) com.bumptech.glide.Glide.with(this).load(m)
+                    .dontAnimate().centerCrop().into(playerBgIv);
+        }
     }
 
     private View slotRef;
@@ -2332,33 +2335,6 @@ public class DetailActivity extends TvActivity {
         botLp.gravity = Gravity.BOTTOM;
         botLp.setMargins(Ui.dp(this, 44), 0, Ui.dp(this, 44), Ui.dp(this, 24));
         chrome.addView(bottom, botLp);
-
-        // 影院控件中央簇：上一集 / 中央大播放键 / 下一集（设置「播放器界面」
-        // 影院样式真消费；经典样式整簇隐藏，焦点不进）
-        cinemaCenter = new LinearLayout(this);
-        cinemaCenter.setOrientation(LinearLayout.HORIZONTAL);
-        cinemaCenter.setGravity(Gravity.CENTER);
-        String[] cinemaLabels = {"上一集", "暂停", "下一集"};
-        int[] cinemaDock = {2, 0, 3};
-        for (int i = 0; i < 3; i++) {
-            final int dockIdx = cinemaDock[i];
-            Button b = Ui.capsule(this, cinemaLabels[i]);
-            b.setSingleLine(true);
-            b.setTextSize(Ui.sp(this, i == 1 ? 20 : 16));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    Ui.dp(this, i == 1 ? 148 : 112), Ui.dp(this, i == 1 ? 64 : 52));
-            if (i > 0) lp.leftMargin = Ui.dp(this, 28);
-            cinemaCenter.addView(b, lp);
-            cinemaBtns[i] = b;
-            b.setOnClickListener(v -> onDock(dockIdx));
-            b.setOnFocusChangeListener((v, f) -> { if (f) pokeControls(); });
-        }
-        FrameLayout.LayoutParams centerLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        centerLp.gravity = Gravity.CENTER;
-        cinemaCenter.setVisibility(View.GONE);
-        chrome.addView(cinemaCenter, centerLp);
 
         // 面板：悬浮胶囊行，无标题，右下 dock 上方（设置面板位置照现版）
         panel = new LinearLayout(this);
@@ -2555,15 +2531,6 @@ public class DetailActivity extends TvActivity {
             dock[i].setOnFocusChangeListener((v, f) -> {
                 if (f) pokeControls();
             });
-        }
-        if (cinemaBtns[1] != null) {
-            cinemaBtns[1].setText(playing ? "暂停" : "播放");
-            cinemaBtns[0].setTextColor(Ui.capsuleTextColor(
-                    episodeIndex <= 0
-                            ? Color.argb(140, 255, 255, 255) : Color.WHITE));
-            cinemaBtns[2].setTextColor(Ui.capsuleTextColor(
-                    episodeIndex >= episodes().size() - 1
-                            ? Color.argb(140, 255, 255, 255) : Color.WHITE));
         }
         syncPlayingLabels();
         syncChromeTitle();
@@ -2875,7 +2842,7 @@ public class DetailActivity extends TvActivity {
     }
 
     /** 控件样式真消费：经典=底部整条深底+内缩进度；影院=无底框悬浮胶囊
-     *  + 中央大播放键/上下集簇 + 全宽进度条（时间/胶囊行仍内缩对齐）。 */
+     *  + 全宽进度条（时间/胶囊行仍内缩对齐）。中央不放控件，电视只用底栏。 */
     private void applyControlStyle() {
         if (chromeBottom == null) return;
         boolean cinema = Prefs.integer("mobile_player_style", 0) == 1;
@@ -2899,11 +2866,6 @@ public class DetailActivity extends TvActivity {
             chromeTimeRow.setPadding(rowPad, 0, rowPad, 0);
         if (chromeDockRow != null)
             chromeDockRow.setPadding(rowPad, 0, rowPad, 0);
-        if (cinemaCenter != null) {
-            if (!cinema && cinemaCenter.hasFocus() && dock[0] != null)
-                dock[0].requestFocus();
-            cinemaCenter.setVisibility(cinema ? View.VISIBLE : View.GONE);
-        }
     }
 
     private void applyFlip() {
@@ -3950,7 +3912,7 @@ public class DetailActivity extends TvActivity {
             if (focused) {
                 d.setColor(Color.WHITE);
                 t1.setTextColor(Color.BLACK);
-                t2.setTextColor(Color.parseColor("#5A6B80"));
+                t2.setTextColor(Ui.faintColor());
             } else {
                 d.setColor(Color.argb(205, 38, 44, 54));
                 d.setStroke(Ui.dp(this, current ? 2 : 1),
@@ -4435,8 +4397,23 @@ public class DetailActivity extends TvActivity {
         } catch (Throwable ignored) {}
     }
 
+    /** 星河共影等直播/工具源：房名是游戏/主播名，TMDB/豆瓣按名刮削
+     *  必然串片（王者荣耀刮成剧、评分演职全错），整类不刮。 */
+    private boolean utilityLiveSource() {
+        try {
+            com.github.tvbox.osc.bean.SourceBean bean =
+                    com.github.tvbox.osc.api.ApiConfig.get().getSource(sourceKey);
+            String n = bean == null || bean.getName() == null ? "" : bean.getName();
+            if (n.contains("星河") || n.contains("共影") || n.contains("设置中心"))
+                return true;
+        } catch (Throwable ignored) {}
+        String t = detail == null || detail.type == null ? "" : detail.type;
+        return t.contains("直播");
+    }
+
     private void fetchTmdbMeta() {
         if (tmdbFetchStarted || dramaMode) return;
+        if (utilityLiveSource()) return;
         // 刮削与详情并行（种子片名先查，不等详情回来才开始，省进页等待）
         if (vodName == null || vodName.isEmpty()) return;
         if (!Prefs.bool("tmdbIntegrationEnabled", true)
@@ -4876,7 +4853,7 @@ public class DetailActivity extends TvActivity {
 
     /** 豆瓣剧评：进剧评页签才拉（不挡起播），片名/年份/类型同豆瓣评分口径。 */
     private void fetchDoubanReviews() {
-        if (doubanReviewsStarted) return;
+        if (doubanReviewsStarted || utilityLiveSource()) return;
         if (detail == null || vodName == null || cleanDisplayName(vodName).isEmpty()) {
             doubanReviewsDone = true;
             return;
@@ -4902,7 +4879,8 @@ public class DetailActivity extends TvActivity {
 
     /** TMDB 没匹配/没填 Token 时，豆瓣评分用详情片名/年份走同一本地引擎检索。 */
     private void fetchDoubanOnly() {
-        if (doubanFetchStarted || detail == null || vodName == null || vodName.isEmpty()) return;
+        if (doubanFetchStarted || utilityLiveSource()
+                || detail == null || vodName == null || vodName.isEmpty()) return;
         doubanFetchStarted = true;
         String type = detail.type == null ? "" : detail.type;
         boolean isMovie = !(episodes().size() > 1 || type.contains("剧") || type.contains("动漫")
@@ -4961,10 +4939,8 @@ public class DetailActivity extends TvActivity {
         descTv.setText(tmdbOverview);
         if (TextUtils.isEmpty(detail.pic) && TextUtils.isEmpty(vodPic)
         &&!tmdbPoster.isEmpty() && posterIv!= null) {
-            Object m = Ui.picModel(tmdbPoster);
-            if (m!= null) com.bumptech.glide.Glide.with(this).load(m)
-            .override(Ui.dp(this, 460), Ui.dp(this, 690))
-            .dontAnimate().centerCrop().into(posterIv);
+            Ui.loadDirectImage(this, posterIv, tmdbPoster,
+                    Ui.dp(this, 460), Ui.dp(this, 690), null);
         }
         if (peopleTv!= null && TextUtils.isEmpty(detail.actor) &&!tmdbCast.isEmpty()) {
             StringBuilder sb = new StringBuilder("主演 ");
@@ -4986,9 +4962,8 @@ public class DetailActivity extends TvActivity {
             if (dim!= null) dim.setVisibility(on? View.VISIBLE: View.GONE);
             if (on && !tmdbBackdrop.equals(appliedBackdrop)) {
                 appliedBackdrop = tmdbBackdrop;
-                Object m = Ui.picModel(tmdbBackdrop);
-                if (m!= null) com.bumptech.glide.Glide.with(this).load(m)
-                .dontAnimate().centerCrop().into(style2BackdropIv);
+                Ui.loadDirectImage(this, style2BackdropIv, tmdbBackdrop,
+                        1280, 720, null);
             }
         }
         // 艺术字左右一致：刮到 Logo 就显（不再要求样式二开关），
@@ -5009,13 +4984,10 @@ public class DetailActivity extends TvActivity {
         }
         if (showLogo && !tmdbLogoUrl.equals(appliedLogoUrl)) {
             appliedLogoUrl = tmdbLogoUrl;
-            Object m = Ui.picModel(tmdbLogoUrl);
-            if (m!= null) {
-                if (logoIv!= null) com.bumptech.glide.Glide.with(this).load(m)
-                .dontAnimate().into(logoIv);
-                if (titleLogoIv!= null) com.bumptech.glide.Glide.with(this).load(m)
-                .dontAnimate().into(titleLogoIv);
-            }
+            if (logoIv!= null) Ui.loadDirectImage(this, logoIv,
+                    tmdbLogoUrl, 720, 200, null);
+            if (titleLogoIv!= null) Ui.loadDirectImage(this, titleLogoIv,
+                    tmdbLogoUrl, 720, 200, null);
         }
     }
 
@@ -5399,9 +5371,7 @@ public class DetailActivity extends TvActivity {
 
     private void loadWatermarkLogo() {
         if (watermarkIv == null || tmdbLogoUrl.isEmpty()) return;
-        Object m = Ui.picModel(tmdbLogoUrl);
-        if (m!= null) com.bumptech.glide.Glide.with(this).load(m)
-        .dontAnimate().fitCenter().into(watermarkIv);
+        Ui.loadDirectImage(this, watermarkIv, tmdbLogoUrl, 480, 160, null);
         updateWatermark();
     }
 
@@ -6122,14 +6092,21 @@ public class DetailActivity extends TvActivity {
 
     private void toggleDanmaku(boolean quiet) {
         if (danmaku.isEnabled2()) {
-            // 手动关掉后本页内换集不再自动打开（自动加载看 danmakuUserOff）。
-            if (!quiet) danmakuUserOff = true;
+            // 手动关掉必须落全局开关：只记本页 danmakuUserOff 的话，退出重进/
+            // 换房重连时 DANMU_OPEN 还是开，WS 一连上就自己打开（Koh 真机报）。
+            // 手动开写 setOpen(true)，手动关对称写 setOpen(false)。
+            if (!quiet) {
+                danmakuUserOff = true;
+                DanmuHelper.setOpen(false);
+            }
             if (wsDanmaku != null) wsDanmaku.close();
             danmaku.setLiveActive(false);
             danmaku.setEnabled2(false);
             syncDock();
             return;
         }
+        // 自动路径（quiet）开关关着绝不连不显，只有手动开才连
+        if (quiet && (danmakuUserOff || !DanmuHelper.isOpen())) return;
         if (!quiet) {
             danmakuUserOff = false;
             // 手动开弹幕即视为打开总开关，别因 danmu_open 关着误报未配置
@@ -6180,10 +6157,19 @@ public class DetailActivity extends TvActivity {
         // WS 实时弹幕（星河共影等源自带 ws://）：连上持续收，逐条推入弹幕层，
         // 不走 http 拉取（旧版拿 ws 地址当 http 拉必失败，弹幕永远出不来）
         if (WsDanmakuService.normalizeWsUrl(url) != null) {
+            // 关着就不连：连接动作本身不许把开关打开（旧版无条件 connect+
+            // setEnabled2(true)，自动路径漏进来就会自己亮）
+            if (danmakuUserOff || (quiet && !DanmuHelper.isOpen())) {
+                if (wsDanmaku != null) wsDanmaku.close();
+                danmaku.setLiveActive(false);
+                danmaku.setEnabled2(false);
+                syncDock();
+                return;
+            }
             if (wsDanmaku == null) {
                 wsDanmaku = new WsDanmakuService(new WsDanmakuService.Listener() {
                     @Override public void onDanmaku(String content, int mode, int colorRgb) {
-                        if (destroyed || danmakuUserOff) return;
+                        if (destroyed || danmakuUserOff || !danmaku.isEnabled2()) return;
                         danmaku.addLiveDanmaku(content, mode, colorRgb);
                     }
                     @Override public void onState(String msg) {
@@ -6323,7 +6309,10 @@ public class DetailActivity extends TvActivity {
         }
         int seconds = Math.max(1, (int) ((pos + 500) / 1000));
         setSkip(seconds, skipOutro);
-        Toast.makeText(this, "已设置跳过片头 " + fmt(seconds * 1000L) + "，下一集自动跳过",
+        Toast.makeText(this, "已设置跳过片头 " + fmt(seconds * 1000L)
+                        + (Prefs.bool("tmdbSegmentMatchEnabled", false)
+                                ? "，下一集自动跳过"
+                                : "，开「自动跳片头片尾」后下一集自动跳"),
                 Toast.LENGTH_SHORT).show();
     }
 
@@ -6345,7 +6334,10 @@ public class DetailActivity extends TvActivity {
         setSkip(skipIntro, seconds);
         outroStopped = true; // 防截取后、跳集前 tick 的自动跳重复触发
         Toast.makeText(this, "已设置跳过片尾 " + fmt(seconds * 1000L)
-                + (jumpAfter ? "，直接下一集" : "，以后到点自动跳"),
+                + (jumpAfter ? "，直接下一集"
+                        : Prefs.bool("tmdbSegmentMatchEnabled", false)
+                                ? "，以后到点自动跳"
+                                : "，开「自动跳片头片尾」后到点自动跳"),
                 Toast.LENGTH_SHORT).show();
     }
 
@@ -6380,6 +6372,10 @@ public class DetailActivity extends TvActivity {
 
     /** 到点自动跳：片头起播后跳过去（已播过不回跳）；片尾进区间续下一集，无下一集暂停。 */
     private void autoSkip(long pos, long dur) {
+        // 自动跳总开关：与设置「自动跳片头片尾」/TMDB「智能匹配片头片尾」
+        // 同一个键 tmdbSegmentMatchEnabled，关了手动设的也不到点自动跳
+        // （手动点片头/片尾胶囊仍可跳），开了才跳。
+        if (!Prefs.bool("tmdbSegmentMatchEnabled", false)) return;
         // 暂停/后台绝不自动跳：片尾区暂停时旧逻辑会自己起播下一集
         if (episodeIndex < 0 || trailerMode || !resumed || destroyed
                 || player == null || !player.isPlaying()) return;
@@ -6517,7 +6513,10 @@ public class DetailActivity extends TvActivity {
                     fetchSmartSegments(player.getDuration());
                 if (state == Player.STATE_READY && resumePos > 0) {
                     // 续播位置只对设置它的那一集有效，刷新失败后换集不许串位置。
-                    if (episodeIndex == resumeForEpisode) player.seekTo(resumePos);
+                    // 直播流不 seek：历史位置 seek 进去会重开连接/卡死。
+                    if (episodeIndex == resumeForEpisode
+                            && !player.isCurrentMediaItemLive())
+                        player.seekTo(resumePos);
                     resumePos = 0;
                     resumeForEpisode = -1;
                 }
@@ -8124,25 +8123,6 @@ public class DetailActivity extends TvActivity {
                                 || code == KeyEvent.KEYCODE_DPAD_LEFT
                                 || code == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
                     }
-                    int cinemaIdx = -1;
-                    for (int i = 0; i < 3; i++)
-                        if (getCurrentFocus() == cinemaBtns[i]) cinemaIdx = i;
-                    if (cinemaIdx >= 0) {
-                        pokeControls();
-                        if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
-                            cinemaBtns[(cinemaIdx + 2) % 3].requestFocus();
-                            return true;
-                        }
-                        if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                            cinemaBtns[(cinemaIdx + 1) % 3].requestFocus();
-                            return true;
-                        }
-                        if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
-                            dock[0].requestFocus();
-                            return true;
-                        }
-                        if (code == KeyEvent.KEYCODE_DPAD_UP) return true;
-                    }
                     int di = dockIndexOf(getCurrentFocus());
                     if (di >= 0) {
                         pokeControls();
@@ -8159,12 +8139,6 @@ public class DetailActivity extends TvActivity {
                                 && segmentRow != null
                                 && segmentRow.getVisibility() == View.VISIBLE) {
                             segmentBtn.requestFocus();
-                            return true;
-                        }
-                        if (code == KeyEvent.KEYCODE_DPAD_UP && di != 9 && di != 10
-                                && cinemaCenter != null
-                                && cinemaCenter.getVisibility() == View.VISIBLE) {
-                            cinemaBtns[1].requestFocus();
                             return true;
                         }
                         if (code == KeyEvent.KEYCODE_DPAD_UP
@@ -8711,7 +8685,8 @@ public class DetailActivity extends TvActivity {
 
     /** 普通选集格底（照 A 经典 EpisodeCell：圆角8）。 */
     private GradientDrawable epCellBg(int fill) {
-        GradientDrawable g = new GradientDrawable();
+        GradientDrawable g = fill == Ui.focusColor()
+                ? Ui.focusDrawable() : new GradientDrawable();
         g.setColor(fill);
         g.setCornerRadius(Ui.dp(this, 8));
         return g;
@@ -8771,7 +8746,7 @@ public class DetailActivity extends TvActivity {
                 });
                 ImageView thumb = new ImageView(DetailActivity.this);
                 thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                thumb.setBackgroundColor(0xFF232B38);
+                thumb.setBackgroundColor(Ui.cardColor());
                 thumbBox.addView(thumb, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 TextView playBtn = Ui.text(DetailActivity.this, "▶", 16, Color.WHITE);
@@ -8830,7 +8805,7 @@ public class DetailActivity extends TvActivity {
                 });
                 ImageView thumb = new ImageView(DetailActivity.this);
                 thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                thumb.setBackgroundColor(0xFF232B38);
+                thumb.setBackgroundColor(Ui.cardColor());
                 thumbBox.addView(thumb, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 card.addView(thumbBox, new LinearLayout.LayoutParams(
@@ -8879,7 +8854,7 @@ public class DetailActivity extends TvActivity {
                 // 未选 surfaceContainerHighest 45% 透明、选中 primaryContainer
                 // 实心+1.2dp强调边框、聚焦玻璃胶囊半透明白+1.5dp细白边。
                 h.bgNormal = epCardBg(Color.argb(115, 35, 43, 56), 0);
-                h.bgPlaying = epCardBg(0xFF17394A, Ui.PINK);
+                h.bgPlaying = epCardBg(Ui.heroColor(), Ui.PINK);
                 h.bgFocused = epCardBg(Color.argb(82, 255, 255, 255), Color.WHITE, 1.5f);
                 card.setBackground(h.bgNormal);
                 card.setOnFocusChangeListener((v, has) -> applyEpCardStyle(h, has));
@@ -8901,8 +8876,8 @@ public class DetailActivity extends TvActivity {
             android.graphics.drawable.StateListDrawable bg =
                     new android.graphics.drawable.StateListDrawable();
             bg.addState(new int[]{android.R.attr.state_focused},
-                    epCellBg(Color.WHITE));
-            bg.addState(new int[]{}, epCellBg(0xFF1F2631));
+                    epCellBg(Ui.focusColor()));
+            bg.addState(new int[]{}, epCellBg(Ui.cardColor()));
             b.setBackground(bg);
             b.setTextColor(Ui.capsuleTextColor(Ui.TEXT));
             int few = episodes().size() >= 1 && episodes().size() <= 12 && !dramaMode ? 72 : 54;

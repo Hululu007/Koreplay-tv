@@ -274,13 +274,11 @@ final class TmdbPrefetch {
 
     private static void preload(Context app, String url, int w, int h) {
         if (url == null || url.isEmpty()) return;
+        // TMDB 图预取走直连落盘（旧版 Glide 预载打图床真机全灭，
+        // 预取等于没预，进详情还是现下载）
         try {
-            Object model = Ui.picModel(url);
-            if (model == null) return;
-            com.bumptech.glide.RequestBuilder<android.graphics.drawable.Drawable> req =
-                    Glide.with(app).load(model).dontAnimate();
-            if (w > 0 && h > 0) req = req.override(w, h).centerCrop();
-            req.preload();
+            Ui.prefetchDirectImage(app, url,
+                    w > 0 ? w : 720, h > 0 ? h : 200);
         } catch (Throwable ignored) {}
     }
 

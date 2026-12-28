@@ -72,7 +72,7 @@ public class TmdbDetailActivity extends TvActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newFixedThreadPool(4);
 
-    private static final int CANVAS = 0xFF07080A; // 照 A Canvas
+    // 页底跟全局主题（样式二固定主题底不取色换底，取色只压暗）
     private static final int GUTTER = 56;         // 照 A Gutter
     private static final int ROW_HERO = 0, ROW_NOTICE = 1, ROW_EPISODES = 2,
             ROW_CAST = 3, ROW_CREW = 4, ROW_SEASONS = 5, ROW_TRAILERS = 6,
@@ -80,7 +80,7 @@ public class TmdbDetailActivity extends TvActivity {
             ROW_TEAM = 11, ROW_GUIDE = 12, ROW_GENRES = 13, ROW_GALLERY = 14,
             ROW_STUDIO = 15;
     // 样式二照 A TmdbStyle2Page/Layout 横屏数值（1280×720dp 画布）
-    private static final int S2_BG = 0xFF10151A, S2_PAGE = 0xFF11161B;
+    
     private static final int S2_HERO_H = 587; // 720×0.76+40
     private boolean style2 = false;
     private static final int KIND_CARD = 0, KIND_CHIP = 1, KIND_HERO = 2;
@@ -290,8 +290,8 @@ public class TmdbDetailActivity extends TvActivity {
 
     // ---------------------------------------------------------------- 界面骨架
     private void buildUi() {
-        pageColor = style2 ? S2_PAGE : CANVAS;
-        // 窗口背景与根布局同色：旧版窗口 #060B14、样式二根 #11161B，
+        pageColor = Ui.BG;
+        // 窗口背景与根布局同色（主题底），
         // 进页/滚动露边就是一圈蓝空。
         getWindow().setBackgroundDrawable(
                 new android.graphics.drawable.ColorDrawable(pageColor));
@@ -377,7 +377,7 @@ public class TmdbDetailActivity extends TvActivity {
         backBtn.setTextColor(Ui.capsuleTextColor(Color.WHITE));
         StateListDrawable round = new StateListDrawable();
         round.addState(new int[]{android.R.attr.state_focused},
-                circleBg(Color.WHITE, Color.WHITE));
+                circleBg(Ui.focusColor(), Ui.focusColor()));
         round.addState(new int[]{},
                 circleBg(Color.argb(56, 0, 0, 0), Color.argb(41, 255, 255, 255)));
         backBtn.setBackground(round);
@@ -431,7 +431,7 @@ public class TmdbDetailActivity extends TvActivity {
             trailerBtn.setTextColor(Ui.capsuleTextColor(Color.WHITE));
             StateListDrawable trBg = new StateListDrawable();
             trBg.addState(new int[]{android.R.attr.state_focused},
-                    circleBg(Color.WHITE, Color.WHITE));
+                    circleBg(Ui.focusColor(), Ui.focusColor()));
             trBg.addState(new int[]{}, circleBg(Color.argb(36, 255, 255, 255),
                     Color.argb(82, 255, 255, 255)));
             trailerBtn.setBackground(trBg);
@@ -481,7 +481,8 @@ public class TmdbDetailActivity extends TvActivity {
     }
 
     private GradientDrawable circleBg(int fill, int stroke) {
-        GradientDrawable d = new GradientDrawable();
+        GradientDrawable d = (fill == Ui.focusColor() || stroke == Ui.focusColor())
+                ? Ui.focusDrawable() : new GradientDrawable();
         d.setShape(GradientDrawable.OVAL);
         d.setColor(fill);
         d.setStroke(Math.max(1, Ui.dp(this, 0.5f)), stroke);
@@ -492,7 +493,7 @@ public class TmdbDetailActivity extends TvActivity {
 
     private void applyBackdrop() {
         // 样式二绝不拿竖海报铺底：竖图 centerCrop 铺满再换横图必跳变，
-        // 无横图就清空留 S2_PAGE 纯底（与窗口/根同色，不蓝空）。
+        // 无横图就清空留主题纯底（与窗口/根同色，不蓝空）。
         // 样式一保留种子海报铺底（搜索入口无横图时进页即有图）。
         String url = backdrop == null || backdrop.isEmpty()
                 ? (style2 ? "" : poster) : backdrop;
@@ -509,7 +510,7 @@ public class TmdbDetailActivity extends TvActivity {
         Ui.loadDirectImage(this, backdropIv, url,
                 Ui.dp(this, 960), Ui.dp(this, 540),
                 () -> appliedBackdrop = null);
-        // 样式二页底固定 S2_PAGE，不取色换底（取色把底换成图色，
+        // 样式二页底固定主题底，不取色换底（取色把底换成图色，
         // 与窗口/渐变对不上就是蓝空）；取色只样式一。
         if (!style2) samplePageColor(url);
     }
@@ -536,7 +537,7 @@ public class TmdbDetailActivity extends TvActivity {
     }
 
     private void applyPageColor(int color) {
-        if (style2) return; // 样式二固定 S2_PAGE，取色不换底
+        if (style2) return; // 样式二固定主题底，取色不换底
         if (color == pageColor) return;
         pageColor = color;
         getWindow().setBackgroundDrawable(
@@ -1839,7 +1840,8 @@ public class TmdbDetailActivity extends TvActivity {
     }
 
     private GradientDrawable roundBg(int fill, int stroke, float radiusDp) {
-        GradientDrawable d = new GradientDrawable();
+        GradientDrawable d = (fill == Ui.focusColor() || stroke == Ui.focusColor())
+                ? Ui.focusDrawable() : new GradientDrawable();
         d.setColor(fill);
         d.setCornerRadius(Ui.dp(this, radiusDp));
         if (stroke != 0) d.setStroke(Math.max(1, Ui.dp(this, 1)), stroke);
@@ -1955,8 +1957,8 @@ public class TmdbDetailActivity extends TvActivity {
         play.setElevation(0);
         play.setTextColor(Color.rgb(7, 8, 10));
         StateListDrawable playBg = new StateListDrawable();
-        GradientDrawable focused = roundBg(Color.WHITE, Ui.PINK, 23);
-        focused.setStroke(Ui.dp(this, 3), Ui.PINK);
+        GradientDrawable focused = roundBg(Ui.focusColor(), Ui.focusColor(), 23);
+        focused.setStroke(Ui.dp(this, 3), Ui.focusColor());
         playBg.addState(new int[]{android.R.attr.state_focused}, focused);
         playBg.addState(new int[]{}, roundBg(Color.WHITE, 0, 23));
         play.setBackground(playBg);
@@ -2114,7 +2116,7 @@ public class TmdbDetailActivity extends TvActivity {
         hero2PlayBtn.setTextColor(s2CapsuleText());
         StateListDrawable playBg = new StateListDrawable();
         playBg.addState(new int[]{android.R.attr.state_focused},
-                roundBg(Color.WHITE, Color.WHITE, 22));
+                roundBg(Ui.focusColor(), Ui.focusColor(), 22));
         playBg.addState(new int[]{}, roundBg(Color.argb(32, 255, 255, 255),
                 Color.argb(32, 255, 255, 255), 22));
         hero2PlayBtn.setBackground(playBg);
@@ -2139,7 +2141,7 @@ public class TmdbDetailActivity extends TvActivity {
         hero2CycleBtn.setTextColor(s2CapsuleText());
         StateListDrawable cycleBg = new StateListDrawable();
         cycleBg.addState(new int[]{android.R.attr.state_focused},
-                roundBg(Color.WHITE, Color.WHITE, 22));
+                roundBg(Ui.focusColor(), Ui.focusColor(), 22));
         cycleBg.addState(new int[]{}, roundBg(Color.TRANSPARENT, 0, 22));
         hero2CycleBtn.setBackground(cycleBg);
         hero2CycleBtn.setContentDescription("切换剧照");
@@ -2174,7 +2176,7 @@ public class TmdbDetailActivity extends TvActivity {
         hero2Dots.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
         StateListDrawable dotsBg = new StateListDrawable();
         dotsBg.addState(new int[]{android.R.attr.state_focused},
-                roundBg(Color.argb(90, 255, 255, 255), Color.WHITE, 12));
+                roundBg(Color.argb(90, 255, 255, 255), Ui.focusColor(), 12));
         dotsBg.addState(new int[]{}, roundBg(Color.argb(36, 255, 255, 255),
                 Color.argb(82, 255, 255, 255), 12));
         hero2Dots.setBackground(dotsBg);
@@ -2307,7 +2309,7 @@ public class TmdbDetailActivity extends TvActivity {
         b.setTextColor(s2CapsuleText());
         StateListDrawable bg = new StateListDrawable();
         bg.addState(new int[]{android.R.attr.state_focused},
-                roundBg(Color.WHITE, Color.WHITE, 22));
+                roundBg(Ui.focusColor(), Ui.focusColor(), 22));
         bg.addState(new int[]{}, roundBg(Color.TRANSPARENT, 0, 22));
         b.setBackground(bg);
         b.setContentDescription(desc);
@@ -2322,9 +2324,9 @@ public class TmdbDetailActivity extends TvActivity {
 
     private StateListDrawable focusRingBg(float radiusDp) {
         StateListDrawable bg = new StateListDrawable();
-        GradientDrawable f = roundBg(Color.argb(26, 255, 255, 255), Color.WHITE,
+        GradientDrawable f = roundBg(Color.argb(26, 255, 255, 255), Ui.focusColor(),
                 radiusDp);
-        f.setStroke(Ui.dp(this, 2), Color.WHITE);
+        f.setStroke(Ui.dp(this, 2), Ui.focusColor());
         bg.addState(new int[]{android.R.attr.state_focused}, f);
         bg.addState(new int[]{}, roundBg(Color.TRANSPARENT, 0, radiusDp));
         return bg;
@@ -2635,8 +2637,8 @@ public class TmdbDetailActivity extends TvActivity {
                             : Color.argb(140, 255, 255, 255)}));
             StateListDrawable bg = new StateListDrawable();
             GradientDrawable f = roundBg(Color.argb(70, 255, 255, 255),
-                    Color.WHITE, 999);
-            f.setStroke(Ui.dp(this, 2), Color.WHITE);
+                    Ui.focusColor(), 999);
+            f.setStroke(Ui.dp(this, 2), Ui.focusColor());
             bg.addState(new int[]{android.R.attr.state_focused}, f);
             bg.addState(new int[]{}, roundBg(selected
                     ? Color.argb(46, 255, 255, 255) : Color.TRANSPARENT, 0, 999));
@@ -3010,11 +3012,13 @@ public class TmdbDetailActivity extends TvActivity {
                 chip.setMinimumWidth(0); chip.setMinimumHeight(0);
                 chip.setStateListAnimator(null);
                 chip.setElevation(0);
-                chip.setTextColor(selected ? Color.rgb(7, 8, 10) : Color.WHITE);
+                chip.setTextColor(new android.content.res.ColorStateList(
+                        new int[][]{{android.R.attr.state_focused}, {}},
+                        new int[]{Color.rgb(7, 8, 10),
+                                selected ? Color.rgb(7, 8, 10) : Color.WHITE}));
                 StateListDrawable bg = new StateListDrawable();
-                GradientDrawable f = roundBg(selected ? Color.WHITE : Ui.PANEL,
-                        Ui.PINK, 18);
-                f.setStroke(Ui.dp(this, 2), Ui.PINK);
+                GradientDrawable f = roundBg(Ui.focusColor(), Ui.focusColor(), 18);
+                f.setStroke(Ui.dp(this, 2), Ui.focusColor());
                 bg.addState(new int[]{android.R.attr.state_focused}, f);
                 bg.addState(new int[]{}, roundBg(selected ? Color.WHITE
                         : Color.argb(26, 255, 255, 255), 0, 18));
@@ -3117,7 +3121,7 @@ public class TmdbDetailActivity extends TvActivity {
             seasonBtn.setTextColor(s2CapsuleText());
             StateListDrawable bg = new StateListDrawable();
             bg.addState(new int[]{android.R.attr.state_focused},
-                    roundBg(Color.WHITE, Color.WHITE, 14));
+                    roundBg(Ui.focusColor(), Ui.focusColor(), 14));
             bg.addState(new int[]{}, roundBg(Color.TRANSPARENT, 0, 14));
             seasonBtn.setBackground(bg);
             seasonBtn.setTag(new int[]{rowIdx, chipPos++, KIND_CHIP});
@@ -3152,7 +3156,7 @@ public class TmdbDetailActivity extends TvActivity {
                 range.setTextColor(s2CapsuleText());
                 StateListDrawable bg = new StateListDrawable();
                 bg.addState(new int[]{android.R.attr.state_focused},
-                        roundBg(Color.WHITE, Color.WHITE, 999));
+                        roundBg(Ui.focusColor(), Ui.focusColor(), 999));
                 bg.addState(new int[]{}, roundBg(
                         Color.argb(18, 255, 255, 255), 0, 999));
                 range.setBackground(bg);
@@ -3816,7 +3820,7 @@ public class TmdbDetailActivity extends TvActivity {
             row.setFocusableInTouchMode(true);
             StateListDrawable bg = new StateListDrawable();
             bg.addState(new int[]{android.R.attr.state_focused},
-                    roundBg(Color.argb(56, 255, 255, 255), Color.WHITE, 12));
+                    roundBg(Color.argb(56, 255, 255, 255), Ui.focusColor(), 12));
             bg.addState(new int[]{},
                     roundBg(Color.argb(20, 255, 255, 255), 0, 12));
             row.setBackground(bg);

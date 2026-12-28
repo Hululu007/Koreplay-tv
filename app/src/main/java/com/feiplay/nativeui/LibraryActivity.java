@@ -464,7 +464,7 @@ public class LibraryActivity extends TvActivity {
     private Drawable glassBg(float radiusDp) {
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused},
-                roundBg(Color.argb(33, 255, 255, 255), Color.WHITE, 3, radiusDp));
+                roundBg(Color.argb(33, 255, 255, 255), Ui.focusColor(), 3, radiusDp));
         s.addState(new int[]{},
                 roundBg(Color.argb(33, 255, 255, 255),
                         Color.argb(23, 255, 255, 255), 1, radiusDp));
@@ -472,7 +472,8 @@ public class LibraryActivity extends TvActivity {
     }
 
     private GradientDrawable roundBg(int fill, int stroke, float strokeDp, float radiusDp) {
-        GradientDrawable d = new GradientDrawable();
+        GradientDrawable d = (fill == Ui.focusColor() || stroke == Ui.focusColor())
+                ? Ui.focusDrawable() : new GradientDrawable();
         d.setColor(fill);
         d.setCornerRadius(dp(Ui.cornerDp(radiusDp)));
         if (strokeDp > 0) d.setStroke(dp(strokeDp), stroke);
@@ -489,7 +490,7 @@ public class LibraryActivity extends TvActivity {
 
     private Drawable ringBg(float radiusDp) {
         GradientDrawable outer = roundBg(Color.TRANSPARENT, Color.BLACK, 5, radiusDp + 2);
-        GradientDrawable mid = roundBg(Color.TRANSPARENT, Color.WHITE, 4, radiusDp);
+        GradientDrawable mid = roundBg(Color.TRANSPARENT, Ui.focusColor(), 4, radiusDp);
         GradientDrawable inner = roundBg(Color.TRANSPARENT, Color.BLACK, 2,
                 Math.max(0, radiusDp - 3));
         LayerDrawable layer = new LayerDrawable(new Drawable[]{outer, mid, inner});
@@ -534,7 +535,7 @@ public class LibraryActivity extends TvActivity {
         if (filled) {
             StateListDrawable s = new StateListDrawable();
             s.addState(new int[]{android.R.attr.state_focused},
-                    roundBg(Color.WHITE, Color.BLACK, 2, 999));
+                    roundBg(Ui.focusColor(), Color.BLACK, 2, 999));
             s.addState(new int[]{}, roundBg(Color.WHITE, Color.TRANSPARENT, 0, 999));
             btn.setBackground(s);
         } else {
@@ -1696,7 +1697,12 @@ public class LibraryActivity extends TvActivity {
         RecyclerView.ViewHolder vh = list.findViewHolderForAdapterPosition(rowPos);
         if (vh != null) {
             View target = viewInHolder(vh, fid, gen);
-            if (target != null) {
+            // 目标行已挂载但在视口外（预取挂的）：直接 requestFocus
+            // 焦点落上去了画面不跟滚，看着像没焦点/上不去。先滚到
+            // 目标行再落，收藏海报上键回排序/大卡回不去即此类。
+            boolean rowOnScreen = vh.itemView.getTop() >= -dp(8)
+                    && vh.itemView.getBottom() <= list.getHeight() + dp(8);
+            if (target != null && rowOnScreen) {
                 unparkList();
                 if (isInnerPending(target, fid)) {
                     // 内层卡片未挂载：focusInnerItem 已启动内层重试链，
@@ -1715,6 +1721,7 @@ public class LibraryActivity extends TvActivity {
     }
 
     private int scrollOffsetFor(Fid fid) {
+        if (fid.kind == Fid.CHIP || fid.kind == Fid.CLOSABLE) return dp(72);
         float frac = fid.kind == Fid.POSTER ? 0.30f
                 : fid.kind == Fid.HERO_PLAY || fid.kind == Fid.HERO_DEL
                 || fid.kind == Fid.DOT || fid.kind == Fid.STACK ? 0f : 0.22f;
@@ -1963,14 +1970,17 @@ public class LibraryActivity extends TvActivity {
                                 ? lastShelfKey : watching.get(0).key), true);
             else focusIdentity(Fid.idx(Fid.CHIP, 0), true);
         } else {
-            if (!visible.isEmpty()) focusPosterFlat(0);
-            else focusIdentity(Fid.idx(Fid.CHIP, 0), true);
+            // 收藏大卡下来先到排序行，再下到海报，与上键链对称
+            focusIdentity(Fid.idx(Fid.CHIP, 0), true);
         }
     }
 
     private void focusAboveToolbar() {
         if (shelfVisible() && !watching.isEmpty())
-            focusIdentity(Fid.key(Fid.SHELF, watching.get(0).key), true);
+            focusIdentity(Fid.key(Fid.SHELF,
+                    lastShelfKey != null && identityExists(
+                            Fid.key(Fid.SHELF, lastShelfKey))
+                            ? lastShelfKey : watching.get(0).key), true);
         else if (heroVisible()) focusIdentity(Fid.of(Fid.HERO_PLAY), true);
         else focusIdentity(Fid.of(Fid.BACK), false);
     }
@@ -2079,6 +2089,10 @@ public class LibraryActivity extends TvActivity {
      *  下键往货架/工具条，左右落默认身份。原生焦点机制，不模拟框。 */
     private void rescueFocus(int code) {
         if (identityExists(currentFid)) {
+            // 焦点丢了但身份还在：按这一键的方向从原身份继续走
+            // （海报第一行上键就去排序行），旧版只落回原海报，
+            // 这一键被自救吃掉，用户连按上也回不到最上边。
+            if (handleDpad(code)) return;
             focusIdentity(currentFid, true);
             return;
         }
@@ -2226,7 +2240,13 @@ public class LibraryActivity extends TvActivity {
             case Fid.CHIP: case Fid.CLOSABLE: {
                 if (up) { focusAboveToolbar(); return true; }
                 if (down) {
-                    if (!visible.isEmpty()) focusPosterFlat(0);
+                    if (!visible.isEmpty()) {
+                        // 下来落回原海报列（从哪列上去回哪列）
+                        int last = lastPosterKey == null ? -1
+                                : visibleFlatOf(lastPosterKey);
+                        int col = last >= 0 ? last % cols : 0;
+                        focusPosterFlat(Math.min(col, visible.size() - 1));
+                    }
                     else if (editing) focusIdentity(Fid.of(Fid.DOCK_ALL), false);
                     else if (sourcesVisible())
                         focusIdentity(Fid.key(Fid.SOURCE, "全部收藏"), true);
@@ -2503,7 +2523,7 @@ public class LibraryActivity extends TvActivity {
         playBtn.setPadding(dp(compact ? 18 : 24), 0, dp(compact ? 22 : 30), 0);
         StateListDrawable playBg = new StateListDrawable();
         playBg.addState(new int[]{android.R.attr.state_focused},
-                roundBg(Color.WHITE, Color.BLACK, 2, 999));
+                roundBg(Ui.focusColor(), Color.BLACK, 2, 999));
         playBg.addState(new int[]{}, roundBg(
                 historyMode ? Color.WHITE : Color.argb(51, 255, 255, 255),
                 Color.TRANSPARENT, 0, 999));
@@ -2897,7 +2917,7 @@ public class LibraryActivity extends TvActivity {
             float cardW = compact ? 280 : 344;
             float cardH = cardW * 9f / 16f;
             FrameLayout card = new FrameLayout(LibraryActivity.this);
-            card.setBackground(roundBg(Color.parseColor("#16171C"),
+            card.setBackground(roundBg(Ui.cardColor(),
                     Color.argb(26, 255, 255, 255), 1, 20));
             clipRound(card, 20);
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(

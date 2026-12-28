@@ -427,13 +427,20 @@ public class RecommendActivity extends TvActivity {
         img.setBackground(roundBg(Ui.PANEL, 0, radiusDp));
         box.addView(img, new FrameLayout.LayoutParams(
                 Ui.dp(this, wDp), Ui.dp(this, hDp)));
-        Object model = Ui.picModel(url);
-        if (model != null) {
-            Glide.with(this).load(model)
-                    .override(Ui.dp(this, wDp), Ui.dp(this, hDp))
-                    .placeholder(new android.graphics.drawable.ColorDrawable(Ui.PANEL))
-                    .error(new android.graphics.drawable.ColorDrawable(Ui.PANEL))
-                    .dontAnimate().centerCrop().into(img);
+        // TMDB 图走直连（Glide/catvod 打图床真机全灭，推荐页
+        // 横图海报蓝块即此）；非 TMDB 才走 Glide。
+        if (url != null && url.contains("/t/p/")) {
+            Ui.loadDirectImage(this, img, url,
+                    Ui.dp(this, wDp), Ui.dp(this, hDp), null);
+        } else {
+            Object model = Ui.picModel(url);
+            if (model != null) {
+                Glide.with(this).load(model)
+                        .override(Ui.dp(this, wDp), Ui.dp(this, hDp))
+                        .placeholder(new android.graphics.drawable.ColorDrawable(Ui.PANEL))
+                        .error(new android.graphics.drawable.ColorDrawable(Ui.PANEL))
+                        .dontAnimate().centerCrop().into(img);
+            }
         }
         View ring = new View(this);
         ring.setBackground(Ui.posterFrame(this));
@@ -487,9 +494,7 @@ public class RecommendActivity extends TvActivity {
         if (!it.logo.isEmpty()) {
             ImageView logo = new ImageView(this);
             logo.setScaleType(ImageView.ScaleType.FIT_START);
-            Glide.with(this).load(Ui.picModel(it.logo))
-                    .override(Ui.dp(this, 320), Ui.dp(this, 38))
-                    .dontAnimate().fitCenter().into(logo);
+            Ui.loadDirectImage(this, logo, it.logo, Ui.dp(this, 320), Ui.dp(this, 38), null);
             texts.addView(logo, new LinearLayout.LayoutParams(
                     Ui.dp(this, 320), Ui.dp(this, 38)));
         } else {
@@ -559,9 +564,7 @@ public class RecommendActivity extends TvActivity {
             if (!it.logo.isEmpty()) {
                 ImageView logo = new ImageView(this);
                 logo.setScaleType(ImageView.ScaleType.FIT_START);
-                Glide.with(this).load(Ui.picModel(it.logo))
-                        .override(Ui.dp(this, 210), Ui.dp(this, 38))
-                        .dontAnimate().fitCenter().into(logo);
+                Ui.loadDirectImage(this, logo, it.logo, Ui.dp(this, 210), Ui.dp(this, 38), null);
                 texts.addView(logo, new LinearLayout.LayoutParams(
                         Ui.dp(this, 210), Ui.dp(this, 38)));
             } else {
@@ -614,10 +617,16 @@ public class RecommendActivity extends TvActivity {
             ImageView img = new ImageView(this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
             img.setBackground(roundBg(Ui.BG, 0, 10));
-            Object model = Ui.picModel(!it.poster.isEmpty() ? it.poster : it.backdrop);
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, 72), Ui.dp(this, 104))
-                    .dontAnimate().centerCrop().into(img);
+            String fanPic = !it.poster.isEmpty() ? it.poster : it.backdrop;
+            if (fanPic.contains("/t/p/")) {
+                Ui.loadDirectImage(this, img, fanPic,
+                        Ui.dp(this, 72), Ui.dp(this, 104), null);
+            } else {
+                Object model = Ui.picModel(fanPic);
+                if (model != null) Glide.with(this).load(model)
+                        .override(Ui.dp(this, 72), Ui.dp(this, 104))
+                        .dontAnimate().centerCrop().into(img);
+            }
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                     Ui.dp(this, 72), Ui.dp(this, 104));
             lp.gravity = Gravity.CENTER;
@@ -662,10 +671,15 @@ public class RecommendActivity extends TvActivity {
             ImageView img = new ImageView(this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
             img.setAlpha(company ? 0.56f : 0.30f);
-            Object model = Ui.picModel(backdrop);
-            if (model != null) Glide.with(this).load(model)
-                    .override(Ui.dp(this, w), Ui.dp(this, h))
-                    .dontAnimate().centerCrop().into(img);
+            if (backdrop.contains("/t/p/")) {
+                Ui.loadDirectImage(this, img, backdrop,
+                        Ui.dp(this, w), Ui.dp(this, h), null);
+            } else {
+                Object model = Ui.picModel(backdrop);
+                if (model != null) Glide.with(this).load(model)
+                        .override(Ui.dp(this, w), Ui.dp(this, h))
+                        .dontAnimate().centerCrop().into(img);
+            }
             card.addView(img, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -1160,10 +1174,7 @@ public class RecommendActivity extends TvActivity {
                 if (!it.logo.isEmpty()) {
                     ImageView logo = new ImageView(RecommendActivity.this);
                     logo.setScaleType(ImageView.ScaleType.FIT_START);
-                    Glide.with(RecommendActivity.this).load(Ui.picModel(it.logo))
-                            .override(Ui.dp(RecommendActivity.this, 180),
-                                    Ui.dp(RecommendActivity.this, 34))
-                            .dontAnimate().fitCenter().into(logo);
+                    Ui.loadDirectImage(RecommendActivity.this, logo, it.logo, Ui.dp(RecommendActivity.this, 180), Ui.dp(RecommendActivity.this, 34), null);
                     FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
                             Ui.dp(RecommendActivity.this, 180),
                             Ui.dp(RecommendActivity.this, 34));

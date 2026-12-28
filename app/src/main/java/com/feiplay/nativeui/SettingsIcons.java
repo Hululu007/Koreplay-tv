@@ -33,12 +33,21 @@ final class SettingsIcons {
     /** 左栏行图标：状态列表，聚焦/未聚焦两态。 */
     static Drawable icon(Context c, int index) {
         int i = Math.max(0, Math.min(ACCENTS.length - 1, index));
-        int size = Ui.dp(c, 28);
+        int size = Ui.dp(c, 24);
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused}, new IconDrawable(i, true, size));
         s.addState(new int[]{}, new IconDrawable(i, false, size));
         s.setBounds(0, 0, size, size);
         return s;
+    }
+
+    /** 选中态（白胶囊）图标：不依赖焦点，左栏选中项常显黑线。 */
+    static Drawable iconSelected(Context c, int index, boolean selected) {
+        int i = Math.max(0, Math.min(ACCENTS.length - 1, index));
+        int size = Ui.dp(c, 24);
+        IconDrawable d = new IconDrawable(i, selected, size);
+        d.setBounds(0, 0, size, size);
+        return d;
     }
 
     private static final class IconDrawable extends Drawable {
@@ -95,16 +104,17 @@ final class SettingsIcons {
         }
 
         @Override public void draw(Canvas cv) {
-            int accent = ACCENTS[index];
-            // 实心圆徽章：未聚焦 accent 实色，聚焦翻白
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(focused ? Color.WHITE : accent);
-            cv.drawCircle(size / 2f, size / 2f, size * 0.48f, paint);
-            // 粗实心剪影：未聚焦深底色镂空感，聚焦 accent 色
+            // 定版图：圆角小方框 + 线条图标；选中白胶囊上框和线变黑
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
-            paint.setStrokeWidth(size * 0.11f);
-            paint.setColor(focused ? accent : 0xFF0B1220);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(size * 0.055f);
+            paint.setColor(focused ? 0xFF111116 : 0xFF55555F);
+            float inset = size * 0.06f;
+            cv.drawRoundRect(inset, inset, size - inset, size - inset,
+                    size * 0.22f, size * 0.22f, paint);
+            paint.setStrokeWidth(size * 0.085f);
+            paint.setColor(focused ? 0xFF111116 : 0xFFD8D8E0);
             glyph(cv);
         }
 

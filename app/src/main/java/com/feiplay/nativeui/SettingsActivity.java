@@ -65,17 +65,43 @@ import org.json.JSONObject;
  * 面板（表单/确认）内焦点封顶。
  */
 public class SettingsActivity extends TvActivity {
+    // 定版预览分组（内部名不变，显示名见 displayName）
     private static final String[][] GROUPS = {
-            {"内容源", "接口配置", "直播配置", "短剧源归类", "TMDB 配置"},
-            {"播放", "播放设置", "弹幕外观"},
-            {"个性化", "主题与外观", "追剧推荐", "追更与剧评"},
-            {"服务与存储", "备份与同步", "存储与缓存", "日志与诊断"},
-            {"其他", "更新日志", "免责声明", "关于 FeiPlay"},
+            {"源与内容", "接口配置", "直播配置", "短剧源归类", "TMDB 配置"},
+            {"播放与外观", "播放设置", "弹幕外观", "主题与外观"},
+            {"推荐与同步", "追剧推荐", "追更与剧评", "备份与同步"},
+            {"系统", "存储与缓存", "日志与诊断", "更新日志", "免责声明", "关于 FeiPlay"},
     };
+    private static String displayName(String name) {
+        if ("TMDB 配置".equals(name)) return "TMDB配置";
+        if ("关于 FeiPlay".equals(name)) return "关于";
+        return name;
+    }
     private static final int MODE_LEFT = 0, MODE_RIGHT = 1, MODE_FORM = 2;
+    // 设置色板跟全局主题走（Koh：选完主题设置页也要变）：强调=主题强调色，
+    // 面板/卡/描边/弱字全从 Ui 主题派生；品牌彩色卡与语义色保留不动。
+    // 换主题时本页 recreate，onCreate 先刷新色板再建界面，当场变色。
+    private static int ACC = 0xFFFF7896, P_PANEL = 0xFF16171C, P_CARD = 0xFF1A1B21,
+            P_HERO = 0xFF1E1F26, P_LINE = 0xFF3A3C46, P_MUTED = 0xFF969AA6, P_FAINT = 0xFF696E7C,
+            P_TEXT2 = 0xFFCDD0D8, P_CHIP = 0xFF282A32;
+    private static final int P_GREEN = 0xFF4AD28C;
+    private static void refreshSettingsPalette() {
+        ACC = Ui.PINK;
+        P_PANEL = Ui.PANEL;
+        P_CARD = Ui.cardColor();
+        P_HERO = Ui.heroColor();
+        P_LINE = Ui.lineColor();
+        P_MUTED = Ui.MUTED;
+        P_FAINT = Ui.faintColor();
+        P_TEXT2 = Ui.text2Color();
+        P_CHIP = Ui.chipColor();
+    }
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final List<Button> leftRows = new ArrayList<>();
+    private final List<View> leftRows = new ArrayList<>();
+    private final List<TextView> leftNameTvs = new ArrayList<>();
+    private final List<TextView> leftStatusTvs = new ArrayList<>();
+    private final List<ImageView> leftIconViews = new ArrayList<>();
     private final List<String> leftNames = new ArrayList<>();
     private ScrollView leftScroll;
     private TextView detailTitle, detailDesc, statusTv;
@@ -131,6 +157,7 @@ public class SettingsActivity extends TvActivity {
             new android.graphics.drawable.Drawable[15];
     private boolean titleApiPane;
     private Runnable pendingPane;
+    private List<Row> pendingLogvarRows; // 弹幕页：预览卡建完再插 LogVar 组
     private boolean initialPanePending = false;
     private ScrollView logScroll; // 日志查看的独立滚动区（可聚焦，方向键滚动）
     private final java.util.Map<Integer, android.content.res.ColorStateList> rowColorCache =
@@ -159,9 +186,9 @@ public class SettingsActivity extends TvActivity {
     // 从各自边缘量；右行边缘已在框内20dp处，故行内图标槽28+间距10、文字距行
     // 边缘38dp、距框边缘58dp，与标题/说明同一文字列，图标槽中心与标题图标
     // 中心同为距框34dp。右行右内边距20dp，与左胶囊右内边距一致。
-    private static final int PAD_DP = 20, ICON_DP = 28, ICON_GAP_DP = 10;
+    private static final int PAD_DP = 27, ICON_DP = 28, ICON_GAP_DP = 10;
     private static final int TEXT_INSET_DP = PAD_DP + ICON_DP + ICON_GAP_DP; // 58
-    private static final int ROW_TEXT_INSET_DP = ICON_DP + ICON_GAP_DP; // 38（距行边缘）
+    private static final int ROW_TEXT_INSET_DP = 0; // 定版行标题距卡边27dp（776-736px/1.5），无图标槽
 
     private static class Row {
         final String title, value;
@@ -194,7 +221,7 @@ public class SettingsActivity extends TvActivity {
         Row icon(String ch, int color) {
             iconChar = ch;
             // 保留模块品牌色关：设置图标统一主题强调色（模块页品牌色不在本页范围）
-            iconColor = Ui.brandColors() ? color : Ui.PINK;
+            iconColor = Ui.brandColors() ? color : ACC;
             return this;
         }
         Row sw(boolean v) { switchOn = v; return this; }
@@ -220,12 +247,17 @@ public class SettingsActivity extends TvActivity {
         Row row;
         String kind = "";
         TextView valueTv;
+        TextView subTv;
         SettingsDetailViews.SwitchView switchView;
         SettingsDetailViews.CheckView checkView;
         SettingsDetailViews.RadioView radioView;
         final List<TextView> chipViews = new ArrayList<>();
         SeekBar seekBar;
         TextView sliderValTv;
+        SettingsDetailViews.ShareBarView shareView;
+        int chipIdx = -1; // >=0：本 tag 是选项胶囊本身，owner 是整行 tag
+        RowTag owner;
+        View directView; // 滑杆/开关/勾选等直接拿焦点的控件
         RowTag(Row r) { row = r; }
     }
 
@@ -238,6 +270,13 @@ public class SettingsActivity extends TvActivity {
 
     private static RowTag rowTag(View v) {
         Object t = v == null ? null : v.getTag();
+        if (!(t instanceof RowTag)) return null;
+        RowTag tag = (RowTag) t;
+        return tag.owner != null ? tag.owner : tag;
+    }
+
+    private static RowTag rawTag(View v) {
+        Object t = v == null ? null : v.getTag();
         return t instanceof RowTag ? (RowTag) t : null;
     }
 
@@ -246,12 +285,22 @@ public class SettingsActivity extends TvActivity {
         super.onCreate(saved);
         Prefs.migrateThemeDanmakuKeys();
         Ui.applyTheme();
+        refreshSettingsPalette();
         buildUi();
         int startIdx = 0;
         String pane = getIntent() == null ? null : getIntent().getStringExtra("pane");
         if (pane != null) {
             int i = leftNames.indexOf(pane);
             if (i >= 0) startIdx = i;
+        }
+        // 换主题 recreate 后回原项原焦点，不跳回接口配置
+        final int restoreMode = saved == null ? MODE_LEFT
+                : saved.getInt("restoreMode", MODE_LEFT);
+        final int restoreFocus = saved == null ? -1
+                : saved.getInt("restoreFocus", -1);
+        if (saved != null && saved.containsKey("restoreIdx")) {
+            int i = saved.getInt("restoreIdx", startIdx);
+            if (i >= 0 && i < leftNames.size()) startIdx = i;
         }
         final int start = startIdx;
         currentIndex = start;
@@ -263,100 +312,156 @@ public class SettingsActivity extends TvActivity {
             initialPanePending = false;
             if (isFinishing() || isDestroyed()) return;
             selectItem(currentIndex, false);
+            if (restoreMode == MODE_RIGHT && !rightRows.isEmpty()) {
+                mode = MODE_RIGHT;
+                int f = Math.max(0, Math.min(restoreFocus, rightRows.size() - 1));
+                rightRows.get(f).requestFocus();
+                scrollRightTo(rightRows.get(f));
+            }
             maybeAutoBackup();
         });
     }
 
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("restoreIdx", currentIndex);
+        out.putInt("restoreMode", mode);
+        out.putInt("restoreFocus", rightRows.indexOf(getCurrentFocus()));
+    }
+
     private void buildUi() {
+        // 左右同高同顶同底、边距对称，右不重复大标题；底色跟主题
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
-        int pad = Ui.dp(this, 28);
-        root.setPadding(pad, Ui.dp(this, 16), pad, Ui.dp(this, 12));
+        int pad = Ui.dp(this, 37);
+        root.setPadding(pad, Ui.dp(this, 22), pad, Ui.dp(this, 35));
 
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.addView(Ui.wordmark(this));
-        TextView title = Ui.text(this, "设置", 24, Ui.TEXT);
+        TextView title = Ui.text(this, "设置", 21, ACC);
         title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Ui.dp(this, 30);
+        tlp.leftMargin = Ui.dp(this, 14);
         head.addView(title, tlp);
-        TextView hint = Ui.text(this, "上下选择 · 右键进右栏 · 返回回左栏", 13, Ui.MUTED);
-        hint.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        head.addView(hint, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(head);
 
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.HORIZONTAL);
+
+        // 左面板：全部设置 + 15 项填满带真实状态，选中白胶囊黑字
+        LinearLayout leftPanel = new LinearLayout(this);
+        leftPanel.setOrientation(LinearLayout.VERTICAL);
+        leftPanel.setElevation(0);
+        leftPanel.setStateListAnimator(null);
+        leftPanel.setBackground(solidBg(P_PANEL, 23, P_LINE));
+        leftPanel.setPadding(Ui.dp(this, 24), Ui.dp(this, 14),
+                Ui.dp(this, 15), Ui.dp(this, 8));
+        LinearLayout leftHead = new LinearLayout(this);
+        leftHead.setOrientation(LinearLayout.HORIZONTAL);
+        leftHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView all = Ui.text(this, "全部设置", 18, Color.WHITE);
+        all.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        leftHead.addView(all, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        leftHead.addView(Ui.text(this, "15 项", 14, P_MUTED));
+        leftPanel.addView(leftHead);
+        View headLine = new View(this);
+        headLine.setBackgroundColor(P_LINE);
+        LinearLayout.LayoutParams hlLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 0.7f)));
+        hlLp.topMargin = Ui.dp(this, 12);
+        leftPanel.addView(headLine, hlLp);
+
         LinearLayout left = new LinearLayout(this);
         left.setOrientation(LinearLayout.VERTICAL);
         for (String[] group : GROUPS) {
-            TextView g = Ui.text(this, group[0], 12, Color.parseColor("#8EC9E8"));
-            g.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            TextView g = Ui.text(this, group[0], 11.5f, P_FAINT);
             LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            glp.topMargin = Ui.dp(this, leftRows.isEmpty() ? 2 : 8);
-            glp.leftMargin = Ui.dp(this, PAD_DP); // 组名与胶囊图标同起点（距胶囊边缘20dp）
+            glp.topMargin = Ui.dp(this, leftRows.isEmpty() ? 2 : 4);
+            glp.bottomMargin = Ui.dp(this, 1);
+            glp.leftMargin = 0;
             left.addView(g, glp);
             for (int i = 1; i < group.length; i++) {
                 final int idx = leftRows.size();
-                Button b = Ui.capsule(this, group[i]);
-                b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-                b.setPadding(Ui.dp(this, PAD_DP), 0, Ui.dp(this, PAD_DP), 0);
-                // 自创图标第二批（SettingsIcons 实心圆徽章）：聚焦徽章翻白、剪影变色
-                b.setCompoundDrawables(SettingsIcons.icon(this, idx), null, null, null);
-                b.setCompoundDrawablePadding(Ui.dp(this, ICON_GAP_DP)); // 图标28+间距10，文字距边缘58dp
+                LinearLayout b = new LinearLayout(this);
+                b.setOrientation(LinearLayout.HORIZONTAL);
+                b.setGravity(Gravity.CENTER_VERTICAL);
+                b.setFocusable(true);
+                b.setElevation(0);
+                b.setStateListAnimator(null);
+                b.setPadding(Ui.dp(this, 11), 0, Ui.dp(this, 8), 0);
+                ImageView icon = new ImageView(this);
+                icon.setImageDrawable(SettingsIcons.icon(this, idx));
+                icon.setDuplicateParentStateEnabled(true);
+                b.addView(icon, new LinearLayout.LayoutParams(
+                        Ui.dp(this, 23), Ui.dp(this, 23)));
+                TextView nameTv = Ui.text(this, displayName(group[i]), 17, P_TEXT2);
+                nameTv.setSingleLine(true);
+                nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                nlp.leftMargin = Ui.dp(this, 11);
+                b.addView(nameTv, nlp);
+                TextView statusTv2 = Ui.text(this, "", 13, P_MUTED);
+                statusTv2.setSingleLine(true);
+                b.addView(statusTv2);
+                TextView chev = Ui.text(this, "›", 16, P_FAINT);
+                LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                chLp.leftMargin = Ui.dp(this, 5);
+                b.addView(chev, chLp);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 36));
-                lp.topMargin = Ui.dp(this, 4);
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 29));
+                lp.topMargin = 0;
                 left.addView(b, lp);
                 leftRows.add(b);
                 leftNames.add(group[i]);
+                leftIconViews.add(icon);
+                leftNameTvs.add(nameTv);
+                leftStatusTvs.add(statusTv2);
                 b.setOnClickListener(v -> { selectItem(idx, true); enterRight(); });
                 b.setOnFocusChangeListener((v, focused) -> {
                     if (focused && mode == MODE_LEFT) selectItem(idx, false);
+                    refreshLeftSelection();
                 });
             }
         }
         leftScroll = new ScrollView(this);
         leftScroll.setFocusable(false);
         leftScroll.setVerticalScrollBarEnabled(false);
-        leftScroll.setSmoothScrollingEnabled(false); // 焦点滚动瞬时，不做平滑动画
+        leftScroll.setSmoothScrollingEnabled(false);
         leftScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         leftScroll.setFadingEdgeLength(0);
         leftScroll.setClipChildren(true);
         leftScroll.addView(left, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        body.addView(leftScroll, new LinearLayout.LayoutParams(
-                Ui.dp(this, 320), ViewGroup.LayoutParams.MATCH_PARENT));
+        leftPanel.addView(leftScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.addView(leftPanel, new LinearLayout.LayoutParams(
+                Ui.dp(this, 389), ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
-        // 右栏单独大框照 A TvSettingsHome：底=scheme.background（与左栏同底，
-        // 不是 surface/PANEL，整框填 PANEL 就是真机那块亮蓝），1dp outlineVariant
-        // 60% 描边，圆角24，内边距 h20 v16
-        GradientDrawable frame = new GradientDrawable();
-        frame.setColor(Ui.BG);
-        frame.setCornerRadius(Ui.dp(this, 24));
-        frame.setStroke(Ui.dp(this, 1), alphaColor(palette()[2], 153));
-        right.setBackground(frame);
+        right.setBackground(solidBg(P_PANEL, 23, P_LINE));
         right.setElevation(0);
         right.setStateListAnimator(null);
-        right.setPadding(Ui.dp(this, PAD_DP), Ui.dp(this, 16), Ui.dp(this, PAD_DP), Ui.dp(this, 16));
-        right.setClipChildren(true); // 右行不超框
+        right.setPadding(Ui.dp(this, 32), Ui.dp(this, 25),
+                Ui.dp(this, 32), Ui.dp(this, 20));
+        right.setClipChildren(true);
+        // 右边不重复大标题/说明（左栏已有），字段保留供旧逻辑写值但不占位
         detailTitle = Ui.text(this, "", 22, Ui.TEXT);
-        detailTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        detailTitle.setVisibility(View.GONE);
         right.addView(detailTitle);
         detailDesc = Ui.text(this, "", 13, Ui.MUTED);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = Ui.dp(this, 6);
-        dlp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP); // 说明与标题文字/右行文字同列（距框58dp）
-        right.addView(detailDesc, dlp);
+        detailDesc.setVisibility(View.GONE);
+        right.addView(detailDesc);
         rightArea = new FrameLayout(this);
         rightScroll = new ScrollView(this);
         rightScroll.setFocusable(false);
@@ -372,31 +477,110 @@ public class SettingsActivity extends TvActivity {
         transientArea.setVisibility(View.GONE);
         rightArea.addView(transientArea, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        // 显式 MATCH_PARENT：右行宽度被框内宽锁死，长标题/值只能省略号，不超框
         rightScroll.addView(rightArea, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams rslp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        rslp.topMargin = Ui.dp(this, 14);
-        right.addView(rightScroll, rslp);
-        statusTv = Ui.text(this, "", 14, Ui.PINK);
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP); // 与右行文字同列（距框58dp）
-        right.addView(statusTv, statusLp);
+        right.addView(rightScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        statusTv = Ui.text(this, "", 13, ACC);
+        statusTv.setPadding(0, Ui.dp(this, 8), 0, 0);
+        statusTv.setVisibility(View.GONE);
+        right.addView(statusTv);
         LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        rightLp.leftMargin = Ui.dp(this, 28);
+        rightLp.leftMargin = Ui.dp(this, 32);
         body.addView(right, rightLp);
 
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        bodyLp.topMargin = Ui.dp(this, 10);
+        bodyLp.topMargin = Ui.dp(this, 19);
         root.addView(body, bodyLp);
         setContentView(root);
+        refreshLeftStatus();
+        refreshLeftSelection();
     }
 
-    private void setStatus(String s) { statusTv.setText(s == null ? "" : s); }
+    /** 左栏选中白胶囊黑字；焦点在右栏时选中项仍保持白胶囊（照定版图）。 */
+    private int lastLeftSelKey = -1;
+    private void refreshLeftSelection() {
+        int focusIdx = -1;
+        for (int i = 0; i < leftRows.size(); i++)
+            if (leftRows.get(i).isFocused()) focusIdx = i;
+        int key = currentIndex * 100 + focusIdx + 1;
+        if (key == lastLeftSelKey) return;
+        lastLeftSelKey = key;
+        for (int i = 0; i < leftRows.size(); i++) {
+            View b = leftRows.get(i);
+            boolean sel = i == currentIndex || b.isFocused();
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(sel ? Color.WHITE : Color.TRANSPARENT);
+            bg.setCornerRadius(Ui.dp(this, 10));
+            b.setBackground(bg);
+            if (i < leftNameTvs.size()) {
+                leftNameTvs.get(i).setTextColor(sel ? Color.BLACK : P_TEXT2);
+                leftNameTvs.get(i).setTypeface(sel
+                        ? android.graphics.Typeface.DEFAULT_BOLD
+                        : android.graphics.Typeface.DEFAULT);
+            }
+            if (i < leftStatusTvs.size())
+                leftStatusTvs.get(i).setTextColor(sel ? 0xFF33363F : P_MUTED);
+            if (i < leftIconViews.size())
+                leftIconViews.get(i).setImageDrawable(
+                        SettingsIcons.iconSelected(this, i, sel));
+        }
+    }
+
+    /** 左栏状态字全部读真实配置，不写死预览里的示例值。 */
+    private void refreshLeftStatus() {
+        if (leftStatusTvs.size() < 15) return;
+        try {
+            String api = Prefs.str(HawkConfig.API_URL, "");
+            leftStatusTvs.get(0).setText(api.isEmpty() ? "未连接" : "已连接");
+            int liveN = 0;
+            try { liveN = liveConfigs().length(); } catch (Throwable ignored) {}
+            leftStatusTvs.get(1).setText(liveN > 0 ? "已添加" : "接口自带");
+            leftStatusTvs.get(2).setText("自动");
+            leftStatusTvs.get(3).setText(
+                    Prefs.str("tmdbAccessToken", "").isEmpty() ? "未配置" : "已配置");
+            Float sp = Hawk.get(HawkConfig.PLAY_SPEED, 1f);
+            leftStatusTvs.get(4).setText(speedLabel(sp == null ? 1f : sp) + " 倍速");
+            leftStatusTvs.get(5).setText(
+                    Prefs.bool(HawkConfig.DANMU_OPEN, true) ? "已开启" : "已关闭");
+            leftStatusTvs.get(6).setText(
+                    Prefs.bool("detail_layout_cinema", true) ? "剧场版" : "经典版");
+            leftStatusTvs.get(7).setText(
+                    Prefs.bool("recommendCalendarEnabled", false) ? "已开启" : "已关闭");
+            JSONObject tk = traktTokens();
+            boolean conn = tk != null && !tk.optString("access").isEmpty();
+            leftStatusTvs.get(8).setText(conn ? "已连接" : "未连接");
+            boolean hasBackup = false;
+            try { hasBackup = backupFile().exists() || legacyBackupFile().exists(); }
+            catch (Throwable ignored) {}
+            leftStatusTvs.get(9).setText(hasBackup ? "已备份" : "未同步");
+            leftStatusTvs.get(10).setText(lastCacheTotal > 0 ? fmtSize(lastCacheTotal) : "");
+            leftStatusTvs.get(11).setText("");
+            leftStatusTvs.get(12).setText("");
+            leftStatusTvs.get(13).setText("");
+            leftStatusTvs.get(14).setText(appVersionName());
+        } catch (Throwable ignored) {}
+    }
+
+    private Runnable statusHide;
+    /** 结果提示只挂几秒自己消失，不常挂底部；进行中（…）等结果来替换，切页清掉。 */
+    private void setStatus(String s) {
+        if (statusHide != null) { main.removeCallbacks(statusHide); statusHide = null; }
+        statusTv.setText(s == null ? "" : s);
+        boolean show = s != null && !s.isEmpty();
+        statusTv.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (show && !s.endsWith("…") && !s.endsWith("...")) {
+            statusHide = () -> {
+                statusHide = null;
+                statusTv.setText("");
+                statusTv.setVisibility(View.GONE);
+            };
+            main.postDelayed(statusHide, 4000);
+        }
+    }
+    private void clearStatus() { setStatus(""); }
 
     /** 界面版本号一律读安装包 versionName，不写死，避免与包版本不一致。 */
     private String appVersionName() {
@@ -408,6 +592,7 @@ public class SettingsActivity extends TvActivity {
     }
     private void markChanged() {
         setResult(RESULT_OK);
+        refreshLeftStatus();
         // 只标 stale 不清缓存：其余面板 View 树保留，下次进哪项只重建哪项
         stalePanes.addAll(paneCache.keySet());
         tmdbDraftLoaded = false; // TMDB 草稿下次进页重读，不拿旧草稿覆盖新数据
@@ -417,6 +602,7 @@ public class SettingsActivity extends TvActivity {
      *  避免无谓整栏重建；仅回传结果让外层页面刷新。 */
     private void markChangedExternal() {
         setResult(RESULT_OK);
+        refreshLeftStatus();
     }
 
     /** 当前面板已就地更新时调用：其余面板标 stale，当前面板保持缓存不重建。 */
@@ -442,6 +628,7 @@ public class SettingsActivity extends TvActivity {
 
     private boolean showingPane(String name) {
         return name.equals(builtPane) && builtArea != null
+                && builtArea.getChildCount() > 0
                 && builtArea.getVisibility() == View.VISIBLE
                 && transientArea.getVisibility() != View.VISIBLE;
     }
@@ -456,7 +643,13 @@ public class SettingsActivity extends TvActivity {
     }
 
     private void selectItem(int idx, boolean keepMode) {
+        if (idx != currentIndex) {
+            clearStatus(); // 切页清掉上一页的提示
+            logvarTestSeq++; // 切走后弹幕地址测试结果作废，不盖新页提示
+            logvarTestingUrl = null;
+        }
         currentIndex = idx;
+        refreshLeftSelection();
         if (initialPanePending) return;
         if (!keepMode) mode = MODE_LEFT;
         String name = leftNames.get(idx);
@@ -476,7 +669,8 @@ public class SettingsActivity extends TvActivity {
     private void showPane(String name) {
         if (showingPane(name) && !stalePanes.contains(name)) return;
         PaneCache c = paneCache.get(name);
-        if (c == null || !c.complete || stalePanes.contains(name)) {
+        if (c == null || !c.complete || stalePanes.contains(name)
+                || c.area.getChildCount() == 0) {
             buildRight(name);
             return;
         }
@@ -514,7 +708,7 @@ public class SettingsActivity extends TvActivity {
         flushPendingPane();
         if (rightRows.isEmpty()) return;
         mode = MODE_RIGHT;
-        rightRows.get(0).requestFocus();
+        rightRows.get(landingIndex(0)).requestFocus();
         rightScroll.scrollTo(0, 0); // 首行上方还有概览卡，进右栏先露全卡顶
     }
 
@@ -557,24 +751,18 @@ public class SettingsActivity extends TvActivity {
 
     /** 标题/图标/字号：图标缓存复用，未变不重设（免多余 layout）。 */
     private void updatePaneHead(String name) {
+        // 右边不重复大标题，只记名字供旧逻辑比对
         if (!name.equals(detailTitle.getText().toString())) detailTitle.setText(name);
-        int iconIdx = Math.max(0, Math.min(titleIcons.length - 1, leftNames.indexOf(name)));
-        if (titleIcons[iconIdx] == null) titleIcons[iconIdx] = SettingsIcons.icon(this, iconIdx);
-        detailTitle.setCompoundDrawables(titleIcons[iconIdx], null, null, null);
-        detailTitle.setCompoundDrawablePadding(Ui.dp(this, ICON_GAP_DP)); // 图标28+间距10，文字距框58dp
-        boolean apiPane = "接口配置".equals(name);
-        if (apiPane != titleApiPane || detailTitle.getTextSize() == 0) {
-            titleApiPane = apiPane;
-            detailTitle.setTextSize(Ui.sp(this, apiPane ? 26 : 22));
-            LinearLayout.LayoutParams descLp =
-                    (LinearLayout.LayoutParams) detailDesc.getLayoutParams();
-            descLp.topMargin = Ui.dp(this, apiPane ? 4 : 6);
-        }
+        refreshLeftSelection();
     }
 
     /** 新建面板（首次/stale）：建进独立容器常驻挂栈，之后切回只切可见性。
      *  重建时旧容器从栈移除（只动这一项），其余面板原样保留。 */
     private void buildRight(String name) {
+        // 重建会删掉正拿焦点的控件（刷新接口/点备份后焦点定格就是这个）：
+        // 先记焦点在右栏第几件，建完落回同一件；左栏模式不抢焦。
+        final int keepFocus = mode == MODE_RIGHT
+                ? rightRows.indexOf(getCurrentFocus()) : -1;
         builtPane = name;
         pendingPair = null;
         currentGroup = null;
@@ -598,7 +786,8 @@ public class SettingsActivity extends TvActivity {
         formInputs.clear();
         formButtons.clear();
         updatePaneHead(name);
-        List<Row> rows;
+        List<Row> rows = new ArrayList<>();
+        try {
         switch (name) {
             case "接口配置": detailDesc.setText("点播接口、线路与站点配置。点行切换接口，右侧钮编辑/删除。"); rows = apiRows(); break;
             case "直播配置": detailDesc.setText("点直播源切换使用，右侧钮展开子配置/编辑。支持 TVBox 直播 JSON（含 lives 子配置）、m3u / txt 订阅和本地文件。"); rows = liveRows(); break;
@@ -621,17 +810,29 @@ public class SettingsActivity extends TvActivity {
         if ("TMDB 配置".equals(name)) buildTmdbPane();
         else if ("短剧源归类".equals(name)) buildShortDramaPane();
         else if ("日志与诊断".equals(name)) buildLogPane();
-        else if ("弹幕外观".equals(name)) { addPaneHero(name); buildDanmakuPane(rows); }
-        else if ("主题与外观".equals(name)) { addPaneHero(name); buildThemePane(rows); }
-        else if ("追更与剧评".equals(name)) { addPaneHero(name); buildTraktPane(rows); }
-        else if ("备份与同步".equals(name)) { addPaneHero(name); buildBackupPane(rows); }
-        else if ("更新日志".equals(name)) { addPaneHero(name); buildChangelogPane(rows); }
-        else if ("免责声明".equals(name)) { addPaneHero(name); buildDisclaimerPane(rows); }
-        else if ("关于 FeiPlay".equals(name)) { addPaneHero(name); buildAboutPane(rows); }
+        else if ("弹幕外观".equals(name)) { pendingLogvarRows = extractLogvarRows(rows); pvPane(name, rows); buildDanmakuPane(rows); }
+        else if ("主题与外观".equals(name)) { pvPane(name, rows); buildThemePane(rows); }
+        else if ("追更与剧评".equals(name)) { pvPane(name, rows); buildTraktPane(rows); }
+        else if ("备份与同步".equals(name)) { pvPane(name, rows); buildBackupPane(rows); }
+        else if ("更新日志".equals(name)) { buildChangelogPane(rows); }
+        else if ("免责声明".equals(name)) { buildDisclaimerPane(rows); }
+        else if ("关于 FeiPlay".equals(name)) { buildAboutPane(rows); }
         else {
-            if (!"存储与缓存".equals(name)) addPaneHero(name);
+            if (!"存储与缓存".equals(name)) pvPane(name, rows);
             for (Row row : rows) addRow(row);
             endGroup();
+        }
+        } catch (Throwable e) {
+            // 这一页建失败也不许右边空白卡死：明说失败，焦点还能回左栏切别的页
+            if (area.getChildCount() == 0) {
+                TextView err = heroText("这一页打开失败，返回左栏换一页再试。", 16, ACC, true);
+                area.addView(err);
+            }
+            setStatus("这一页打开失败：" + (e.getMessage() == null
+                    ? e.getClass().getSimpleName() : e.getMessage()));
+        }
+        if (area.getChildCount() == 0) {
+            area.addView(heroText("这一页暂时没有内容。", 16, P_MUTED, false));
         }
         PaneCache c = new PaneCache();
         c.area = area;
@@ -642,6 +843,12 @@ public class SettingsActivity extends TvActivity {
         c.desc = detailDesc.getText().toString();
         paneCache.put(name, c);
         rightScroll.scrollTo(0, 0);
+        if (keepFocus >= 0 && !rightRows.isEmpty()) {
+            int idx = Math.min(keepFocus, rightRows.size() - 1);
+            idx = landingIndex(idx);
+            rightRows.get(idx).requestFocus();
+            if (idx > 0) scrollRightTo(rightRows.get(idx));
+        }
     }
 
     /** 分组收尾：末行不画分隔线（照 A divider=false）。 */
@@ -660,7 +867,7 @@ public class SettingsActivity extends TvActivity {
             {0xFF21141D, 0xFF2D1C28, 0xFF40293A, 0xFFBCA6B4},
     };
 
-    private int[] palette() { return PALETTES[Ui.themeIndex()]; }
+    private int[] palette() { return new int[]{P_CARD, P_CARD, P_LINE, P_MUTED}; } // 主题派生色
 
     private static int alphaColor(int color, int alpha) {
         return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
@@ -669,14 +876,14 @@ public class SettingsActivity extends TvActivity {
     /** A 卡底：未聚焦 surfaceHigh + line 描边，聚焦实心白（焦点统一白）。 */
     private android.graphics.drawable.StateListDrawable cardBg(int strokeAlpha, int radiusDp) {
         int[] pal = palette();
-        GradientDrawable focused = new GradientDrawable();
-        focused.setColor(Color.WHITE);
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(Ui.focusColor());
         focused.setCornerRadius(Ui.dp(this, Ui.cornerDp(radiusDp)));
-        focused.setStroke(Ui.dp(this, 1), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 1), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
-        normal.setColor(pal[1]);
+        normal.setColor(P_CARD);
         normal.setCornerRadius(Ui.dp(this, Ui.cornerDp(radiusDp)));
-        normal.setStroke(Ui.dp(this, 1), alphaColor(pal[2], strokeAlpha));
+        normal.setStroke(Ui.dp(this, 1), P_LINE);
         android.graphics.drawable.StateListDrawable d =
                 new android.graphics.drawable.StateListDrawable();
         d.addState(new int[]{android.R.attr.state_focused}, focused);
@@ -736,12 +943,13 @@ public class SettingsActivity extends TvActivity {
 
     /** 分组行底：组容器内透明，聚焦实心白圆角12（照 A SettingsRow focusedFill）。 */
     private android.graphics.drawable.StateListDrawable groupRowBg() {
-        GradientDrawable focused = new GradientDrawable();
-        focused.setColor(Color.WHITE);
-        focused.setCornerRadius(Ui.dp(this, 12));
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(Ui.focusColor());
+        focused.setCornerRadius(Ui.dp(this, 13));
         GradientDrawable normal = new GradientDrawable();
-        normal.setColor(Color.TRANSPARENT);
-        normal.setCornerRadius(Ui.dp(this, 12));
+        normal.setColor(P_CARD);
+        normal.setCornerRadius(Ui.dp(this, 13));
+        normal.setStroke(Ui.dp(this, 1), P_LINE);
         android.graphics.drawable.StateListDrawable d =
                 new android.graphics.drawable.StateListDrawable();
         d.addState(new int[]{android.R.attr.state_focused}, focused);
@@ -751,11 +959,11 @@ public class SettingsActivity extends TvActivity {
 
     /** 主按钮底：强调色实底高48圆角14，聚焦白底（照 A SettingsPrimaryButton）。 */
     private android.graphics.drawable.StateListDrawable primaryBg() {
-        GradientDrawable focused = new GradientDrawable();
-        focused.setColor(Color.WHITE);
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(Ui.focusColor());
         focused.setCornerRadius(Ui.dp(this, 14));
         GradientDrawable normal = new GradientDrawable();
-        normal.setColor(Ui.PINK);
+        normal.setColor(ACC);
         normal.setCornerRadius(Ui.dp(this, 14));
         android.graphics.drawable.StateListDrawable d =
                 new android.graphics.drawable.StateListDrawable();
@@ -767,17 +975,14 @@ public class SettingsActivity extends TvActivity {
     /** 分段 chip 底：选中白16%、未选白5%，边框白14%，圆角10（照 A SettingsChip）；
      *  父行聚焦白底时改深色叠层，chip 仍可辨选中态。 */
     private android.graphics.drawable.StateListDrawable chipBg(boolean selected) {
-        GradientDrawable focused = new GradientDrawable();
-        focused.setColor(selected ? Color.argb(38, 20, 20, 51)
-                : Color.argb(15, 20, 20, 51));
-        focused.setCornerRadius(Ui.dp(this, 10));
-        focused.setStroke(Math.max(1, Ui.dp(this, 0.8f)),
-                selected ? Color.argb(90, 20, 20, 51) : Color.argb(36, 20, 20, 51));
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(Ui.focusColor());
+        focused.setCornerRadius(Ui.dp(this, 999));
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
-        normal.setColor(selected ? Color.argb(41, 255, 255, 255)
-                : Color.argb(13, 255, 255, 255));
-        normal.setCornerRadius(Ui.dp(this, 10));
-        normal.setStroke(Math.max(1, Ui.dp(this, 0.8f)), Color.argb(36, 255, 255, 255));
+        normal.setColor(selected ? 0xFFD9DBE4 : P_CHIP);
+        normal.setCornerRadius(Ui.dp(this, 999));
+        normal.setStroke(Math.max(1, Ui.dp(this, 0.8f)), P_LINE);
         android.graphics.drawable.StateListDrawable d =
                 new android.graphics.drawable.StateListDrawable();
         d.addState(new int[]{android.R.attr.state_focused}, focused);
@@ -788,10 +993,10 @@ public class SettingsActivity extends TvActivity {
     /** 小 pill 钮底（接口编辑/删除）：圆角全圆，聚焦白底深字（照 A TvApiSmallButton）。 */
     private android.graphics.drawable.StateListDrawable pillBg() {
         int[] pal = palette();
-        GradientDrawable focused = new GradientDrawable();
-        focused.setColor(Color.WHITE);
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(Ui.focusColor());
         focused.setCornerRadius(Ui.dp(this, 999));
-        focused.setStroke(Ui.dp(this, 1), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 1), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(pal[0]);
         normal.setCornerRadius(Ui.dp(this, 999));
@@ -852,20 +1057,20 @@ public class SettingsActivity extends TvActivity {
         endGroup();
         currentSection = title;
         LinearLayout target = paneArea == null ? transientArea : paneArea;
-        TextView t = Ui.text(this, title, 13, palette()[3]);
+        TextView t = Ui.text(this, title, 17, Color.WHITE);
         t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.leftMargin = Ui.dp(this, 6);
-        tlp.topMargin = Ui.dp(this, target.getChildCount() <= 1 ? 14 : 20);
-        tlp.bottomMargin = Ui.dp(this, 6);
+        tlp.leftMargin = 0;
+        tlp.topMargin = Ui.dp(this, target.getChildCount() <= 1 ? 18 : 24);
+        tlp.bottomMargin = Ui.dp(this, 12);
         target.addView(t, tlp);
         LinearLayout group = new LinearLayout(this);
         group.setOrientation(LinearLayout.VERTICAL);
         group.setClipChildren(true);
         group.setElevation(0);
         group.setStateListAnimator(null);
-        group.setBackground(solidBg(palette()[0], 16, alphaColor(palette()[2], 60)));
+        group.setBackgroundColor(Color.TRANSPARENT);
         target.addView(group, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         currentGroup = group;
@@ -908,11 +1113,9 @@ public class SettingsActivity extends TvActivity {
     private void addDivider() {
         if (currentGroup == null) return;
         View divider = new View(this);
-        divider.setBackgroundColor(alphaColor(palette()[2], 153));
+        divider.setBackgroundColor(Color.TRANSPARENT);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 0.5f)));
-        lp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP);
-        lp.rightMargin = Ui.dp(this, 12);
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 13));
         currentGroup.addView(divider, lp);
         lastDivider = divider;
     }
@@ -927,12 +1130,55 @@ public class SettingsActivity extends TvActivity {
                     : android.graphics.Typeface.DEFAULT);
             chip.setTextColor(new android.content.res.ColorStateList(
                     new int[][]{{android.R.attr.state_focused}, {}},
-                    new int[]{0xFF141433, selected ? Color.WHITE : palette()[3]}));
+                    new int[]{0xFF101115, selected ? 0xFF101115 : P_TEXT2}));
         }
         if (tag.valueTv != null && tag.row.choiceIdx >= 0
                 && tag.row.choiceIdx < tag.row.choices.length) {
             tag.valueTv.setText(tag.row.choices[tag.row.choiceIdx]);
         }
+    }
+
+    /** 选项胶囊选上直接生效：落到哪颗哪颗生效，不确认、不进一层。 */
+    private void applyChoice(RowTag tag, int idx) {
+        if (tag == null || tag.row == null || tag.row.choices == null) return;
+        if (idx < 0 || idx >= tag.row.choices.length) return;
+        if (tag.row.choiceIdx != idx) {
+            tag.row.choiceIdx = idx;
+            if (tag.row.choicePick != null) tag.row.choicePick.accept(idx);
+            markChangedKeepCurrent();
+        }
+        refreshChips(tag);
+    }
+
+    /** 直接控件行注册焦点：胶囊逐颗进焦点序，滑杆/开关控件本身进，整行不拿焦点。 */
+    private void registerRight(View card, RowTag tag, List<View> extraFocus) {
+        if (!tag.chipViews.isEmpty()) {
+            card.setFocusable(false);
+            rightRows.addAll(tag.chipViews);
+        } else if (tag.directView != null) {
+            card.setFocusable(false);
+            rightRows.add(tag.directView);
+        } else {
+            rightRows.add(card);
+        }
+        rightRows.addAll(extraFocus);
+    }
+
+    /** 直接调行（预览滑杆行）焦点底：只描边不整行白底，文字保持浅色。 */
+    private android.graphics.drawable.StateListDrawable directRowBg() {
+        GradientDrawable focused = Ui.focusDrawable();
+        focused.setColor(P_HERO);
+        focused.setCornerRadius(Ui.dp(this, 13));
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
+        GradientDrawable normal = new GradientDrawable();
+        normal.setColor(P_CARD);
+        normal.setCornerRadius(Ui.dp(this, 13));
+        normal.setStroke(Ui.dp(this, 1), P_LINE);
+        android.graphics.drawable.StateListDrawable d =
+                new android.graphics.drawable.StateListDrawable();
+        d.addState(new int[]{android.R.attr.state_focused}, focused);
+        d.addState(new int[]{}, normal);
+        return d;
     }
 
     private TextView smallPill(String label, boolean danger, Runnable action, String navKind) {
@@ -1001,21 +1247,21 @@ public class SettingsActivity extends TvActivity {
         else if (grouped) card.setBackground(groupRowBg());
         else if (row.kind == ROW_VARIANT) {
             boolean on = Boolean.TRUE.equals(row.checkOn);
-            GradientDrawable focused = new GradientDrawable();
-            focused.setColor(Color.WHITE);
+            GradientDrawable focused = Ui.focusDrawable();
+            focused.setColor(Ui.focusColor());
             focused.setCornerRadius(Ui.dp(this, 12));
             GradientDrawable normal = new GradientDrawable();
-            normal.setColor(on ? alphaColor(Ui.PINK, 36) : Color.argb(13, 255, 255, 255));
+            normal.setColor(on ? alphaColor(ACC, 36) : Color.argb(13, 255, 255, 255));
             normal.setCornerRadius(Ui.dp(this, 12));
-            if (on) normal.setStroke(Ui.dp(this, 1), alphaColor(Ui.PINK, 179));
+            if (on) normal.setStroke(Ui.dp(this, 1), alphaColor(ACC, 179));
             android.graphics.drawable.StateListDrawable d =
                     new android.graphics.drawable.StateListDrawable();
             d.addState(new int[]{android.R.attr.state_focused}, focused);
             d.addState(new int[]{}, normal);
             card.setBackground(d);
         } else if (row.kind == ROW_CLAUSE) {
-            GradientDrawable focused = new GradientDrawable();
-            focused.setColor(Color.WHITE);
+            GradientDrawable focused = Ui.focusDrawable();
+            focused.setColor(Ui.focusColor());
             focused.setCornerRadius(Ui.dp(this, 16));
             GradientDrawable normal = new GradientDrawable();
             normal.setColor(Color.argb(9, 255, 255, 255));
@@ -1028,8 +1274,8 @@ public class SettingsActivity extends TvActivity {
             card.setBackground(d);
         } else if (row.kind == ROW_FONT) {
             boolean on = Boolean.TRUE.equals(row.checkOn);
-            GradientDrawable focused = new GradientDrawable();
-            focused.setColor(Color.WHITE);
+            GradientDrawable focused = Ui.focusDrawable();
+            focused.setColor(Ui.focusColor());
             focused.setCornerRadius(Ui.dp(this, 10));
             GradientDrawable normal = new GradientDrawable();
             normal.setColor(on ? Color.argb(26, 255, 255, 255) : Color.TRANSPARENT);
@@ -1042,9 +1288,29 @@ public class SettingsActivity extends TvActivity {
         } else if (row.kind == ROW_TIMELINE) {
             card.setBackground(groupRowBg());
         } else {
-            card.setBackground(cardBg(row.kind == ROW_ADD ? 128 : 89, 14));
+            card.setBackground(cardBg(89, 13));
         }
-        if (row.click != null) card.setOnClickListener(v -> row.click.run());
+        if (row.choices != null && row.choicePick != null) {
+            // 直接选生效：确认键进下一档直接生效，不跳确认（Koh 03:31）
+            card.setOnClickListener(v -> {
+                int next = (row.choiceIdx + 1) % row.choices.length;
+                row.choiceIdx = next;
+                row.choicePick.accept(next);
+                refreshChips(tag);
+                markChangedKeepCurrent();
+            });
+        } else if (row.sliderPick != null) {
+            card.setOnClickListener(v -> {
+                int step = Math.max(1, (row.sliderMax - row.sliderMin) / 20);
+                int next = row.sliderVal + step;
+                if (next > row.sliderMax) next = row.sliderMin;
+                row.sliderVal = next;
+                row.sliderPick.accept(next);
+                if (tag.seekBar != null) tag.seekBar.setProgress(next - row.sliderMin);
+                if (tag.sliderValTv != null) tag.sliderValTv.setText(next + row.sliderUnit);
+                markChangedKeepCurrent();
+            });
+        } else if (row.click != null) card.setOnClickListener(v -> row.click.run());
         if (row.longClick != null) {
             card.setOnLongClickListener(v -> { row.longClick.run(); return true; });
         }
@@ -1101,7 +1367,7 @@ public class SettingsActivity extends TvActivity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if (row.badge || row.badgeText != null) {
                 TextView badge = badgeView(row.badgeText != null ? row.badgeText
-                        : (live ? "使用中" : "当前"), Ui.PINK);
+                        : (live ? "使用中" : "当前"), ACC);
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1249,7 +1515,7 @@ public class SettingsActivity extends TvActivity {
             rail.setOrientation(LinearLayout.VERTICAL);
             rail.setGravity(Gravity.CENTER_HORIZONTAL);
             View dot = new View(this);
-            dot.setBackground(solidBg(row.badge ? Ui.PINK : alphaColor(Ui.PINK, 89),
+            dot.setBackground(solidBg(row.badge ? ACC : alphaColor(ACC, 89),
                     999, 0));
             LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(
                     Ui.dp(this, 10), Ui.dp(this, 10));
@@ -1257,7 +1523,7 @@ public class SettingsActivity extends TvActivity {
             rail.addView(dot, dotLp);
             if (!row.badge) {
                 View line = new View(this);
-                line.setBackgroundColor(alphaColor(Ui.PINK, 46));
+                line.setBackgroundColor(alphaColor(ACC, 46));
                 rail.addView(line, new LinearLayout.LayoutParams(
                         Ui.dp(this, 2), Ui.dp(this, 34)));
             }
@@ -1304,7 +1570,7 @@ public class SettingsActivity extends TvActivity {
             title.setEllipsize(TextUtils.TruncateAt.END);
             texts.addView(title);
             if (row.subtitle != null && !row.subtitle.isEmpty()) {
-                TextView sub = rowText(row.subtitle, 12, pal[3], false);
+                TextView sub = rowText(row.subtitle, 13.5f, P_MUTED, false);
                 sub.setSingleLine(true);
                 sub.setEllipsize(TextUtils.TruncateAt.END);
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
@@ -1316,7 +1582,7 @@ public class SettingsActivity extends TvActivity {
             card.addView(texts, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if (row.badgeText != null) {
-                TextView badge = badgeView(row.badgeText, Ui.PINK);
+                TextView badge = badgeView(row.badgeText, ACC);
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1338,7 +1604,7 @@ public class SettingsActivity extends TvActivity {
             LinearLayout texts = new LinearLayout(this);
             texts.setDuplicateParentStateEnabled(true);
             texts.setOrientation(LinearLayout.VERTICAL);
-            TextView name = rowText(titleText, 12, on ? Ui.PINK : pal[3], false);
+            TextView name = rowText(titleText, 12, on ? ACC : pal[3], false);
             name.setSingleLine(true);
             name.setEllipsize(TextUtils.TruncateAt.END);
             texts.addView(name);
@@ -1351,7 +1617,7 @@ public class SettingsActivity extends TvActivity {
             card.addView(texts, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             if (on) {
-                TextView check = rowText("✓", 18, Ui.PINK, true);
+                TextView check = rowText("✓", 18, ACC, true);
                 card.addView(check);
             } else {
                 View spacer = new View(this);
@@ -1366,14 +1632,14 @@ public class SettingsActivity extends TvActivity {
                     Ui.dp(this, 12), Ui.dp(this, 12));
             SettingsDetailViews.RadioView radio =
                     new SettingsDetailViews.RadioView(this,
-                            Boolean.TRUE.equals(row.checkOn), Ui.PINK);
+                            Boolean.TRUE.equals(row.checkOn), ACC);
             tag.radioView = radio;
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     Ui.dp(this, 20), Ui.dp(this, 20));
             rlp.rightMargin = Ui.dp(this, 10);
             card.addView(radio, rlp);
             TextView title = rowText(titleText, 14,
-                    Boolean.TRUE.equals(row.checkOn) ? Ui.PINK : Color.WHITE,
+                    Boolean.TRUE.equals(row.checkOn) ? ACC : Color.WHITE,
                     Boolean.TRUE.equals(row.checkOn));
             title.setSingleLine(true);
             title.setEllipsize(TextUtils.TruncateAt.END);
@@ -1411,23 +1677,26 @@ public class SettingsActivity extends TvActivity {
         } else {
             boolean block = row.choices != null || row.sliderPick != null || row.share >= 0f;
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(0, Ui.dp(this, block ? 12 : 6),
-                    Ui.dp(this, PAD_DP), Ui.dp(this, block ? 12 : 6));
+            card.setPadding(Ui.dp(this, PAD_DP), Ui.dp(this, block ? 14 : 11),
+                    Ui.dp(this, PAD_DP), Ui.dp(this, block ? 14 : 11));
             LinearLayout top = new LinearLayout(this);
             top.setDuplicateParentStateEnabled(true);
             top.setOrientation(LinearLayout.HORIZONTAL);
             top.setGravity(Gravity.CENTER_VERTICAL);
-            top.setMinimumHeight(Ui.dp(this, row.subtitle != null ? 50 : 42));
-            if (row.iconChar != null) {
-                top.addView(iconTile(row.iconChar, row.iconColor, ICON_DP), slotLp());
-            } else {
-                top.addView(rowSlot(glyph, Color.WHITE), slotLp());
+            top.setMinimumHeight(Ui.dp(this, row.subtitle != null ? 40 : 34));
+            if (!glyph.isEmpty()) {
+                TextView slot = rowSlot(glyph, ACC);
+                LinearLayout.LayoutParams slp0 = new LinearLayout.LayoutParams(
+                        Ui.dp(this, 22), ViewGroup.LayoutParams.WRAP_CONTENT);
+                slp0.rightMargin = Ui.dp(this, 8);
+                top.addView(slot, slp0);
             }
             LinearLayout texts = new LinearLayout(this);
             texts.setDuplicateParentStateEnabled(true);
             texts.setOrientation(LinearLayout.VERTICAL);
-            TextView title = rowText(titleText, 15,
-                    row.danger ? 0xFFEF4444 : Color.WHITE, row.primary);
+            TextView title = rowText(titleText, 18,
+                    row.danger ? 0xFFEF4444
+                            : row.primary ? 0xFF101115 : Color.WHITE, true);
             title.setSingleLine(true);
             title.setEllipsize(TextUtils.TruncateAt.END);
             title.setMinWidth(0);
@@ -1435,7 +1704,7 @@ public class SettingsActivity extends TvActivity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             if (row.subtitle != null && !row.subtitle.isEmpty()) {
-                TextView sub = rowText(row.subtitle, 12, pal[3], false);
+                TextView sub = rowText(row.subtitle, 12, row.primary ? 0xFF101115 : pal[3], false);
                 sub.setLineSpacing(0, 1.33f);
                 sub.setMaxLines(3);
                 sub.setEllipsize(TextUtils.TruncateAt.END);
@@ -1450,7 +1719,7 @@ public class SettingsActivity extends TvActivity {
             textsLp.leftMargin = Ui.dp(this, indentDp);
             top.addView(texts, textsLp);
             if (row.badgeText != null) {
-                TextView badge = badgeView(row.badgeText, Ui.PINK);
+                TextView badge = badgeView(row.badgeText, ACC);
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1459,26 +1728,53 @@ public class SettingsActivity extends TvActivity {
             }
             if (row.switchOn != null) {
                 SettingsDetailViews.SwitchView sw =
-                        new SettingsDetailViews.SwitchView(this, row.switchOn, Ui.PINK);
+                        new SettingsDetailViews.SwitchView(this, row.switchOn, ACC);
                 tag.switchView = sw;
+                if (row.click != null) {
+                    sw.setFocusable(true);
+                    RowTag swTag = new RowTag(row);
+                    swTag.kind = "switchCtl";
+                    swTag.owner = tag;
+                    sw.setTag(swTag);
+                    sw.setOnClickListener(v -> row.click.run());
+                    tag.directView = sw;
+                }
                 LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
-                        Ui.dp(this, 52), Ui.dp(this, 32));
+                        Ui.dp(this, 58), Ui.dp(this, 34));
                 swLp.leftMargin = Ui.dp(this, 12);
                 top.addView(sw, swLp);
             } else if (row.checkOn != null && row.radio) {
                 SettingsDetailViews.RadioView radio =
-                        new SettingsDetailViews.RadioView(this, row.checkOn, Ui.PINK);
+                        new SettingsDetailViews.RadioView(this, row.checkOn, ACC);
                 tag.radioView = radio;
+                if (row.click != null) {
+                    radio.setFocusable(true);
+                    RowTag rTag = new RowTag(row);
+                    rTag.kind = "checkCtl";
+                    rTag.owner = tag;
+                    radio.setTag(rTag);
+                    radio.setOnClickListener(v -> row.click.run());
+                    tag.directView = radio;
+                }
                 LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                        Ui.dp(this, 20), Ui.dp(this, 20));
+                        Ui.dp(this, 30), Ui.dp(this, 30));
                 rlp.leftMargin = Ui.dp(this, 12);
                 top.addView(radio, rlp);
             } else if (row.checkOn != null) {
                 SettingsDetailViews.CheckView check =
-                        new SettingsDetailViews.CheckView(this, row.checkOn, Ui.PINK);
+                        new SettingsDetailViews.CheckView(this, row.checkOn, ACC);
                 tag.checkView = check;
+                if (row.click != null) {
+                    check.setFocusable(true);
+                    RowTag cTag = new RowTag(row);
+                    cTag.kind = "checkCtl";
+                    cTag.owner = tag;
+                    check.setTag(cTag);
+                    check.setOnClickListener(v -> row.click.run());
+                    tag.directView = check;
+                }
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                        Ui.dp(this, 22), Ui.dp(this, 22));
+                        Ui.dp(this, 30), Ui.dp(this, 30));
                 clp.leftMargin = Ui.dp(this, 12);
                 top.addView(check, clp);
             } else {
@@ -1490,8 +1786,8 @@ public class SettingsActivity extends TvActivity {
                     shown = row.sliderVal + row.sliderUnit;
                 }
                 if (!shown.isEmpty()) {
-                    TextView val = rowText(shown, 13,
-                            row.sliderPick != null ? Ui.PINK : pal[3],
+                    TextView val = rowText(shown, 15,
+                            row.sliderPick != null ? ACC : pal[3],
                             row.sliderPick != null);
                     val.setSingleLine(true);
                     val.setEllipsize(TextUtils.TruncateAt.END);
@@ -1525,7 +1821,7 @@ public class SettingsActivity extends TvActivity {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
                 chipsLp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP + indentDp);
-                chipsLp.topMargin = Ui.dp(this, 10);
+                chipsLp.topMargin = Ui.dp(this, 12);
                 card.addView(chipsCol, chipsLp);
                 for (int start = 0; start < row.choices.length; start += cols) {
                     LinearLayout chipRow = new LinearLayout(this);
@@ -1534,23 +1830,33 @@ public class SettingsActivity extends TvActivity {
                     LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT);
-                    if (start > 0) crLp.topMargin = Ui.dp(this, 8);
+                    if (start > 0) crLp.topMargin = Ui.dp(this, 10);
                     chipsCol.addView(chipRow, crLp);
                     for (int i = start; i < Math.min(row.choices.length, start + cols); i++) {
                         TextView chip = new TextView(this);
                         chip.setText(row.choices[i]);
-                        chip.setTextSize(Ui.sp(this, 13));
+                        chip.setTextSize(Ui.sp(this, 15));
                         chip.setGravity(Gravity.CENTER);
                         chip.setSingleLine(true);
                         chip.setEllipsize(TextUtils.TruncateAt.END);
                         chip.setMinWidth(0);
                         chip.setShadowLayer(0, 0, 0, 0);
-                        chip.setDuplicateParentStateEnabled(true);
-                        chip.setPadding(Ui.dp(this, 10), Ui.dp(this, 10),
-                                Ui.dp(this, 10), Ui.dp(this, 10));
+                        chip.setFocusable(true);
+                        chip.setElevation(0);
+                        chip.setStateListAnimator(null);
+                        RowTag chipTag = new RowTag(row);
+                        chipTag.kind = "chip";
+                        chipTag.chipIdx = i;
+                        chipTag.owner = tag;
+                        chip.setTag(chipTag);
+                        final int chipI = i;
+                        chip.setOnClickListener(v -> { applyChoice(tag, chipI); v.requestFocus(); });
+                        chip.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), 0);
+                        chip.setMinWidth(Ui.dp(this, 96));
+                        chip.setMaxWidth(Ui.dp(this, 300));
                         LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
-                                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                        if (i > start) chipLp.leftMargin = Ui.dp(this, 8);
+                                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 43));
+                        if (i > start) chipLp.leftMargin = Ui.dp(this, 11);
                         chipRow.addView(chip, chipLp);
                         tag.chipViews.add(chip);
                     }
@@ -1559,7 +1865,6 @@ public class SettingsActivity extends TvActivity {
                         View spacer = new View(this);
                         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
                                 0, 1, 1f);
-                        spLp.leftMargin = Ui.dp(this, 8);
                         chipRow.addView(spacer, spLp);
                     }
                 }
@@ -1567,12 +1872,20 @@ public class SettingsActivity extends TvActivity {
             }
             if (row.sliderPick != null) {
                 SeekBar bar = new SeekBar(this);
-                bar.setFocusable(false);
+                bar.setFocusable(true);
+                bar.setElevation(0);
+                bar.setStateListAnimator(null);
+                bar.setBackground(directRowBg());
+                RowTag barTag = new RowTag(row);
+                barTag.kind = "sliderCtl";
+                barTag.owner = tag;
+                bar.setTag(barTag);
+                tag.directView = bar;
                 bar.setMax(row.sliderMax - row.sliderMin);
                 bar.setProgress(Math.max(0, Math.min(row.sliderMax - row.sliderMin,
                         row.sliderVal - row.sliderMin)));
                 bar.setProgressTintList(
-                        android.content.res.ColorStateList.valueOf(Ui.PINK));
+                        android.content.res.ColorStateList.valueOf(ACC));
                 bar.setThumbTintList(
                         android.content.res.ColorStateList.valueOf(Color.WHITE));
                 bar.setPadding(Ui.dp(this, 8), Ui.dp(this, 8),
@@ -1590,7 +1903,7 @@ public class SettingsActivity extends TvActivity {
                 SettingsDetailViews.ShareBarView share =
                         new SettingsDetailViews.ShareBarView(this,
                                 Math.max(row.share, row.share > 0 ? 0.015f : 0f),
-                                row.shareColor == 0 ? Ui.PINK : row.shareColor, 6);
+                                row.shareColor == 0 ? ACC : row.shareColor, 6);
                 LinearLayout.LayoutParams shareLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 6));
                 shareLp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP + indentDp);
@@ -1630,8 +1943,7 @@ public class SettingsActivity extends TvActivity {
             }
             pendingPair.addView(card, lp);
             if (pendingPair.getChildCount() >= 2) pendingPair = null;
-            rightRows.add(card);
-            rightRows.addAll(extraFocus);
+            registerRight(card, tag, extraFocus);
             return;
         }
         pendingPair = null;
@@ -1642,11 +1954,10 @@ public class SettingsActivity extends TvActivity {
             addDivider();
         } else {
             LinearLayout target = paneArea == null ? transientArea : paneArea;
-            if (target.getChildCount() > 0) lp.topMargin = Ui.dp(this, 8);
+            if (target.getChildCount() > 0) lp.topMargin = Ui.dp(this, 13);
             target.addView(card, lp);
         }
-        rightRows.add(card);
-        rightRows.addAll(extraFocus);
+        registerRight(card, tag, extraFocus);
     }
 
     private final java.util.Map<String, android.graphics.Typeface> typefaceCache =
@@ -1683,11 +1994,12 @@ public class SettingsActivity extends TvActivity {
         return tv;
     }
     private TextView heroChip(String t, int color) {
-        TextView tv = heroText(t, 12, Color.WHITE, true);
+        TextView tv = heroText(t, 12, ACC, true);
         tv.setSingleLine(true); tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setPadding(Ui.dp(this,10), Ui.dp(this,4), Ui.dp(this,10), Ui.dp(this,4));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(alphaColor(color, 210)); bg.setCornerRadius(Ui.dp(this,999));
+        bg.setColor(P_CHIP); bg.setCornerRadius(Ui.dp(this,999));
+        bg.setStroke(Math.max(1, Ui.dp(this,0.7f)), P_LINE);
         tv.setBackground(bg);
         return tv;
     }
@@ -1695,12 +2007,12 @@ public class SettingsActivity extends TvActivity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setFocusable(false); card.setElevation(0); card.setStateListAnimator(null);
-        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{alphaColor(accent,235), 0xFF173A6B});
-        bg.setCornerRadius(Ui.dp(this,18));
-        bg.setStroke(Ui.dp(this,1), alphaColor(Color.WHITE,60));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(P_HERO);
+        bg.setCornerRadius(Ui.dp(this,17));
+        bg.setStroke(Math.max(1, Ui.dp(this,0.7f)), P_LINE);
         card.setBackground(bg);
-        card.setPadding(Ui.dp(this,20), Ui.dp(this,16), Ui.dp(this,20), Ui.dp(this,16));
+        card.setPadding(Ui.dp(this,27), Ui.dp(this,20), Ui.dp(this,27), Ui.dp(this,20));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         (paneArea == null ? transientArea : paneArea).addView(card, lp);
@@ -1721,7 +2033,7 @@ public class SettingsActivity extends TvActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = Ui.dp(this,8); card.addView(b, lp);
         if (sub != null && !sub.isEmpty()) {
-            TextView s = heroText(sub, 12.5f, 0xFFD6EAF8, false);
+            TextView s = heroText(sub, 12.5f, P_MUTED, false);
             LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             slp.topMargin = Ui.dp(this,3); card.addView(s, slp);
@@ -1733,7 +2045,7 @@ public class SettingsActivity extends TvActivity {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = Ui.dp(this,12); card.addView(row, lp);
-        int[] cols = {0xFF0EA5E9,0xFF14B8A6,0xFFF59E0B,0xFFEC4899,0xFF8B5CF6};
+        int[] cols = {ACC,ACC,ACC,ACC,ACC};
         for (int i=0;i<chips.length;i++) {
             if (chips[i]==null||chips[i].isEmpty()) continue;
             TextView c = heroChip(chips[i], cols[i%cols.length]);
@@ -1744,6 +2056,858 @@ public class SettingsActivity extends TvActivity {
         }
     }
     private String onOffCn(boolean b){ return b ? "已开启" : "已关闭"; }
+    // ===== 定版预览控件（坐标量自1920图/1.5）：右内边32，标题23，卡圆角16-19，
+    // 行卡高61标题18副13.5，按钮高56圆角12字16，开关48x25，胶囊高43 =====
+    private LinearLayout pvArea() { return paneArea == null ? transientArea : paneArea; }
+    private void pvAdd(View v, int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (pvArea().getChildCount() > 0) lp.topMargin = Ui.dp(this, topDp);
+        pvArea().addView(v, lp);
+    }
+    private void pvTitle(String title, String right, int rightColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = heroText(title, 22, Color.WHITE, true);
+        row.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (right != null && !right.isEmpty())
+            row.addView(heroText(right, 15, rightColor, true));
+        pvAdd(row, 0);
+    }
+    private LinearLayout pvCard(int bg, int radius) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setFocusable(false); c.setElevation(0); c.setStateListAnimator(null);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(bg); d.setCornerRadius(Ui.dp(this, radius));
+        d.setStroke(Math.max(1, Ui.dp(this, 0.7f)), P_LINE);
+        c.setBackground(d);
+        c.setPadding(Ui.dp(this, 24), Ui.dp(this, 16), Ui.dp(this, 24), Ui.dp(this, 16));
+        return c;
+    }
+    private android.graphics.drawable.StateListDrawable pvBtnBg(boolean primary) {
+        GradientDrawable f = Ui.focusDrawable();
+        f.setColor(Ui.focusColor());
+        f.setCornerRadius(Ui.dp(this, 12));
+        GradientDrawable n = new GradientDrawable();
+        n.setColor(primary ? Color.WHITE : P_CHIP);
+        n.setCornerRadius(Ui.dp(this, 12));
+        if (!primary) n.setStroke(Math.max(1, Ui.dp(this, 0.7f)), P_LINE);
+        android.graphics.drawable.StateListDrawable d =
+                new android.graphics.drawable.StateListDrawable();
+        d.addState(new int[]{android.R.attr.state_focused}, f);
+        d.addState(new int[]{}, n);
+        return d;
+    }
+    private TextView pvBtn(String label, boolean primary, Runnable action, String kind) {
+        TextView b = new TextView(this);
+        b.setText(label); b.setTextSize(Ui.sp(this, 16));
+        b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER); b.setSingleLine(true);
+        b.setIncludeFontPadding(false);
+        b.setShadowLayer(0, 0, 0, 0);
+        b.setTextColor(new android.content.res.ColorStateList(
+                new int[][]{{android.R.attr.state_focused}, {}},
+                new int[]{0xFF101115,
+                        primary ? 0xFF101115 : Color.WHITE}));
+        b.setBackground(pvBtnBg(primary));
+        b.setFocusable(true); b.setElevation(0); b.setStateListAnimator(null);
+        RowTag tag = new RowTag(null); tag.kind = kind; b.setTag(tag);
+        if (action != null) b.setOnClickListener(v -> action.run());
+        rightRows.add(b);
+        return b;
+    }
+    private void pvBtnPair(String l1, Runnable a1, String l2, Runnable a2, String gid) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        TextView b1 = pvBtn(l1, true, a1, "h:" + gid + ":2:0");
+        TextView b2 = pvBtn(l2, false, a2, "h:" + gid + ":2:1");
+        row.addView(b1, new LinearLayout.LayoutParams(0, Ui.dp(this, 50), 1f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, Ui.dp(this, 50), 1f);
+        lp.leftMargin = Ui.dp(this, 21);
+        row.addView(b2, lp);
+        pvAdd(row, 21);
+    }
+    private void pvNote(String text) {
+        TextView t = heroText(text, 15, P_MUTED, false);
+        pvAdd(t, 21);
+    }
+    private Row takeRow(List<Row> rows, String... titles) {
+        for (String title : titles)
+            for (int i = 0; i < rows.size(); i++)
+                if (title.equals(rows.get(i).title.trim())) return rows.remove(i);
+        return null;
+    }
+    private void pvFocusTexts(LinearLayout card) {
+        java.util.List<TextView> texts = new ArrayList<>();
+        java.util.List<android.content.res.ColorStateList> colors = new ArrayList<>();
+        collectRowTexts(card, texts, colors);
+        card.setOnFocusChangeListener((v, f) -> {
+            for (int i = 0; i < texts.size(); i++) {
+                if (f) texts.get(i).setTextColor(0xFF101115);
+                else if (colors.get(i) != null) texts.get(i).setTextColor(colors.get(i));
+            }
+        });
+    }
+    /** 预览滑杆/开关行：绑真实Row，左右键与确认键都直接生效。 */
+    private LinearLayout pvControl(Row row, String label, boolean sliderStyle) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setFocusable(true); card.setElevation(0); card.setStateListAnimator(null);
+        card.setBackground(directRowBg());
+        card.setPadding(Ui.dp(this, 18), Ui.dp(this, 10), Ui.dp(this, 18), Ui.dp(this, 10));
+        RowTag tag = new RowTag(row); card.setTag(tag);
+        LinearLayout top = new LinearLayout(this);
+        top.setDuplicateParentStateEnabled(true);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = rowText(label, 18, Color.WHITE, true);
+        t.setSingleLine(true); t.setEllipsize(TextUtils.TruncateAt.END); t.setMinWidth(0);
+        top.addView(t, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (row.switchOn == null && row.click != null
+                && ("开".equals(row.value.trim()) || "关".equals(row.value.trim()))) {
+            row.switchOn = "开".equals(row.value.trim());
+        }
+        final TextView valTv;
+        if (row.switchOn != null) {
+            SettingsDetailViews.SwitchView sw =
+                    new SettingsDetailViews.SwitchView(this, row.switchOn, ACC);
+            tag.switchView = sw;
+            if (row.click != null) {
+                sw.setFocusable(true);
+                RowTag swTag = new RowTag(row);
+                swTag.kind = "switchCtl";
+                swTag.owner = tag;
+                sw.setTag(swTag);
+                sw.setOnClickListener(v -> row.click.run());
+                tag.directView = sw;
+            }
+            top.addView(sw, new LinearLayout.LayoutParams(Ui.dp(this, 58), Ui.dp(this, 34)));
+            valTv = null;
+        } else if (row.choices != null && !sliderStyle) {
+            // 非滑杆单选（焦点样式等）：选项胶囊直接拿焦点，落上生效
+            valTv = null;
+            for (int i = 0; i < row.choices.length; i++) {
+                TextView chip = new TextView(this);
+                chip.setText(row.choices[i]);
+                chip.setTextSize(Ui.sp(this, 15));
+                chip.setGravity(Gravity.CENTER);
+                chip.setSingleLine(true);
+                chip.setShadowLayer(0, 0, 0, 0);
+                chip.setFocusable(true);
+                chip.setElevation(0);
+                chip.setStateListAnimator(null);
+                chip.setPadding(Ui.dp(this, 20), 0, Ui.dp(this, 20), 0);
+                chip.setMinWidth(Ui.dp(this, 96));
+                RowTag chipTag = new RowTag(row);
+                chipTag.kind = "chip";
+                chipTag.chipIdx = i;
+                chipTag.owner = tag;
+                chip.setTag(chipTag);
+                final int chipI = i;
+                chip.setOnClickListener(v -> { applyChoice(tag, chipI); v.requestFocus(); });
+                LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 43));
+                chipLp.leftMargin = Ui.dp(this, 11);
+                top.addView(chip, chipLp);
+                tag.chipViews.add(chip);
+            }
+            refreshChips(tag);
+        } else {
+            String shown = row.choices != null && row.choiceIdx >= 0
+                    && row.choiceIdx < row.choices.length
+                    ? row.choices[row.choiceIdx] : row.value.replace(" ›", "");
+            valTv = rowText(shown, 16, P_MUTED, false);
+            valTv.setSingleLine(true);
+            top.addView(valTv);
+            tag.valueTv = valTv;
+        }
+        card.addView(top, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (sliderStyle && row.switchOn == null) {
+            // 粉轨白钮：choices按档位比例，slider按数值比例
+            float frac;
+            if (row.choices != null && row.choices.length > 1)
+                frac = (float) row.choiceIdx / (row.choices.length - 1);
+            else if (row.sliderPick != null && row.sliderMax > row.sliderMin)
+                frac = (float) (row.sliderVal - row.sliderMin) / (row.sliderMax - row.sliderMin);
+            else frac = 0.5f;
+            SettingsDetailViews.ShareBarView bar = new SettingsDetailViews.ShareBarView(
+                    this, Math.max(0.02f, frac), ACC, 5);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 5));
+            blp.topMargin = Ui.dp(this, 14); blp.bottomMargin = Ui.dp(this, 4);
+            card.addView(bar, blp);
+            tag.shareView = bar;
+        }
+        if (row.choices != null && row.choicePick != null) {
+            card.setOnClickListener(v -> {
+                int next = (row.choiceIdx + 1) % row.choices.length;
+                row.choiceIdx = next; row.choicePick.accept(next);
+                if (valTv != null) valTv.setText(row.choices[next]);
+                if (tag.shareView != null && row.choices.length > 1)
+                    tag.shareView.setShare(Math.max(0.02f,
+                            (float) next / (row.choices.length - 1)));
+                markChangedKeepCurrent();
+            });
+        } else if (row.click != null) {
+            card.setOnClickListener(v -> row.click.run());
+        }
+        // 焦点只描边/落控件，整行文字保持浅色，不随焦点变深
+        java.util.List<TextView> pvTexts = new ArrayList<>();
+        java.util.List<android.content.res.ColorStateList> pvColors = new ArrayList<>();
+        collectRowTexts(card, pvTexts, pvColors);
+        for (int i = 0; i < pvTexts.size(); i++) {
+            if (pvColors.get(i) != null) pvTexts.get(i).setTextColor(
+                    pvColors.get(i).getColorForState(new int[0], Color.WHITE));
+            pvTexts.get(i).setDuplicateParentStateEnabled(false);
+        }
+        registerRight(card, tag, new ArrayList<>());
+        return card;
+    }
+    private void pvControlIn(LinearLayout parent, Row row, String label,
+                             boolean slider, int topDp) {
+        if (row == null) return;
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, topDp);
+        parent.addView(pvControl(row, label, slider), lp);
+    }
+    private LinearLayout pvActionCard(String title, String sub, String glyph,
+                                      Runnable action, String kind) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setFocusable(true); c.setElevation(0); c.setStateListAnimator(null);
+        c.setBackground(cardBg(89, 16));
+        c.setPadding(Ui.dp(this, 22), Ui.dp(this, 18), Ui.dp(this, 22), Ui.dp(this, 16));
+        RowTag tag = new RowTag(null); tag.kind = kind; c.setTag(tag);
+        LinearLayout top = new LinearLayout(this);
+        top.setDuplicateParentStateEnabled(true);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView icon = heroText(glyph, 17, P_TEXT2, true);
+        icon.setGravity(Gravity.CENTER);
+        GradientDrawable ib = new GradientDrawable();
+        ib.setColor(P_CHIP); ib.setCornerRadius(Ui.dp(this, 999));
+        ib.setStroke(Math.max(1, Ui.dp(this, 0.7f)), 0xFF3E414C);
+        icon.setBackground(ib);
+        top.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 40), Ui.dp(this, 40)));
+        TextView s = rowText(sub, 14, P_MUTED, false);
+        tag.subTv = s;
+        s.setSingleLine(true); s.setEllipsize(TextUtils.TruncateAt.END); s.setMinWidth(0);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        slp.leftMargin = Ui.dp(this, 16);
+        top.addView(s, slp);
+        top.addView(rowText("›", 22, P_FAINT, false));
+        c.addView(top, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView t = rowText(title, 18, Color.WHITE, true);
+        t.setSingleLine(true);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = Ui.dp(this, 16);
+        c.addView(t, tlp);
+        if (action != null) c.setOnClickListener(v -> action.run());
+        pvFocusTexts(c);
+        rightRows.add(c);
+        return c;
+    }
+    private void pvActionGrid(String gid, String[] titles, String[] subs,
+                              String[] glyphs, Runnable[] actions) {
+        for (int start = 0; start < 4; start += 2) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int i = start; i < start + 2; i++) {
+                LinearLayout c = pvActionCard(titles[i], subs[i], glyphs[i], actions[i],
+                        "h:" + gid + ":2:" + (i % 2));
+                // 高度跟着字走，不写死：写死 133 时大字下半被裁（真机四卡）；
+                // 行内拉满等高，两卡底边对齐
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (i > start) lp.leftMargin = Ui.dp(this, 16);
+                row.addView(c, lp);
+            }
+            pvAdd(row, start == 0 ? 21 : 16);
+        }
+    }
+    // ---- 主题两卡的真实布局缩略样（色块线条，位置比例照 DetailActivity）----
+    private View mockBar(int hDp, int color) {
+        View v = new View(this);
+        v.setBackground(solidBg(color, 3, 0));
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, hDp)));
+        return v;
+    }
+    private LinearLayout mockPills(String[] labels, int hDp) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        for (int j = 0; j < labels.length; j++) {
+            TextView p = heroText(labels[j], 8.5f, 0xFFD8DAE2, false);
+            p.setGravity(Gravity.CENTER);
+            p.setSingleLine(true);
+            p.setBackground(solidBg(P_CHIP, 999, 0));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, Ui.dp(this, hDp), 1f);
+            if (j > 0) lp.leftMargin = Ui.dp(this, 5);
+            row.addView(p, lp);
+        }
+        return row;
+    }
+    private TextView mockWin() {
+        TextView w = heroText("▶", 15, Color.WHITE, true);
+        w.setGravity(Gravity.CENTER);
+        w.setBackground(solidBg(P_HERO, 8, 0));
+        return w;
+    }
+    private LinearLayout detailMock(boolean cinema) {
+        LinearLayout mock = new LinearLayout(this);
+        mock.setBackground(solidBg(P_CARD, 12, 0));
+        mock.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 12), Ui.dp(this, 10));
+        if (cinema) {
+            mock.setOrientation(LinearLayout.VERTICAL);
+            mock.addView(mockPills(new String[]{"简介", "剧情", "剧评", "追更"}, 15));
+            LinearLayout top = new LinearLayout(this);
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 74));
+            topLp.topMargin = Ui.dp(this, 8);
+            mock.addView(top, topLp);
+            // 上左大播放窗（真实宽约占 59%）
+            top.addView(mockWin(), new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            infoLp.leftMargin = Ui.dp(this, 10);
+            top.addView(info, infoLp);
+            info.addView(heroText("标题", 14, Color.WHITE, true));
+            TextView meta = heroText("年份 · 类型 · 评分", 9, P_MUTED, false);
+            meta.setSingleLine(true);
+            info.addView(meta);
+            View d1 = mockBar(5, P_LINE);
+            LinearLayout.LayoutParams d1Lp = (LinearLayout.LayoutParams) d1.getLayoutParams();
+            d1Lp.topMargin = Ui.dp(this, 6); info.addView(d1, d1Lp);
+            View d2 = mockBar(5, P_LINE);
+            LinearLayout.LayoutParams d2Lp = (LinearLayout.LayoutParams) d2.getLayoutParams();
+            d2Lp.topMargin = Ui.dp(this, 4); d2Lp.rightMargin = Ui.dp(this, 22);
+            info.addView(d2, d2Lp);
+            LinearLayout acts = mockPills(
+                    new String[]{"播放中", "收藏", "弹幕", "经典版"}, 16);
+            LinearLayout.LayoutParams actsLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 16));
+            actsLp.topMargin = Ui.dp(this, 8);
+            info.addView(acts, actsLp);
+            // 下整块选集剧照卡排
+            LinearLayout eps = new LinearLayout(this);
+            eps.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams epsLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 34));
+            epsLp.topMargin = Ui.dp(this, 8);
+            mock.addView(eps, epsLp);
+            for (int j = 0; j < 4; j++) {
+                TextView ep = heroText("第" + (j + 1) + "集", 8.5f, 0xFFD8DAE2, false);
+                ep.setGravity(Gravity.BOTTOM | Gravity.START);
+                ep.setPadding(Ui.dp(this, 5), 0, 0, Ui.dp(this, 3));
+                ep.setBackground(solidBg(P_HERO, 6, 0));
+                LinearLayout.LayoutParams epLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (j > 0) epLp.leftMargin = Ui.dp(this, 6);
+                eps.addView(ep, epLp);
+            }
+        } else {
+            mock.setOrientation(LinearLayout.HORIZONTAL);
+            // 左栏（真实约 48%）：上小窗、下海报+片名
+            LinearLayout left = new LinearLayout(this);
+            left.setOrientation(LinearLayout.VERTICAL);
+            mock.addView(left, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 0.92f));
+            left.addView(mockWin(), new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 62)));
+            LinearLayout leftInfo = new LinearLayout(this);
+            leftInfo.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams liLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            liLp.topMargin = Ui.dp(this, 8);
+            left.addView(leftInfo, liLp);
+            View poster = new View(this);
+            poster.setBackground(solidBg(0xFF5A4632, 5, 0));
+            leftInfo.addView(poster, new LinearLayout.LayoutParams(
+                    Ui.dp(this, 30), ViewGroup.LayoutParams.MATCH_PARENT));
+            LinearLayout lt = new LinearLayout(this);
+            lt.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams ltLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            ltLp.leftMargin = Ui.dp(this, 7);
+            leftInfo.addView(lt, ltLp);
+            lt.addView(heroText("标题", 12, Color.WHITE, true));
+            lt.addView(heroText("正在播放", 8.5f, 0xFF35C4DC, false));
+            View lb = mockBar(4, P_LINE);
+            LinearLayout.LayoutParams lbLp = (LinearLayout.LayoutParams) lb.getLayoutParams();
+            lbLp.topMargin = Ui.dp(this, 5); lt.addView(lb, lbLp);
+            // 右栏：页签行、信息卡、操作行、选集网格
+            LinearLayout right = new LinearLayout(this);
+            right.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1.08f);
+            rLp.leftMargin = Ui.dp(this, 10);
+            mock.addView(right, rLp);
+            right.addView(mockPills(new String[]{"简介", "剧情", "剧评"}, 15));
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setBackground(solidBg(P_HERO, 8, 0));
+            card.setPadding(Ui.dp(this, 8), Ui.dp(this, 6),
+                    Ui.dp(this, 8), Ui.dp(this, 6));
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44));
+            cardLp.topMargin = Ui.dp(this, 7);
+            right.addView(card, cardLp);
+            card.addView(heroText("标题 · 评分", 10.5f, Color.WHITE, true));
+            card.addView(heroText("主演 · 简介", 8.5f, P_MUTED, false));
+            LinearLayout acts = mockPills(
+                    new String[]{"播放中", "收藏", "剧场版"}, 16);
+            LinearLayout.LayoutParams actsLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 16));
+            actsLp.topMargin = Ui.dp(this, 7);
+            right.addView(acts, actsLp);
+            for (int r = 0; r < 2; r++) {
+                LinearLayout grid = new LinearLayout(this);
+                grid.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 19));
+                gLp.topMargin = Ui.dp(this, 6);
+                right.addView(grid, gLp);
+                for (int j = 0; j < 4; j++) {
+                    TextView ep = heroText(String.valueOf(r * 4 + j + 1),
+                            8.5f, 0xFFD8DAE2, false);
+                    ep.setGravity(Gravity.CENTER);
+                    ep.setBackground(solidBg(P_CHIP, 5, 0));
+                    LinearLayout.LayoutParams epLp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    if (j > 0) epLp.leftMargin = Ui.dp(this, 5);
+                    grid.addView(ep, epLp);
+                }
+            }
+        }
+        return mock;
+    }
+    private void pvPane(String name, List<Row> rows) {
+        try {
+        switch (name) {
+            case "接口配置": {
+                List<String> lines = apiLines();
+                String cur = Prefs.str(HawkConfig.API_URL, "");
+                String curName = currentApiName(lines, cur);
+                LinearLayout card = pvCard(P_HERO, 19);
+                card.setOrientation(LinearLayout.HORIZONTAL);
+                card.setGravity(Gravity.CENTER_VERTICAL);
+                card.setPadding(Ui.dp(this, 32), Ui.dp(this, 20),
+                        Ui.dp(this, 32), Ui.dp(this, 20));
+                TextView icon = heroText("链", 20, ACC, true);
+                icon.setGravity(Gravity.CENTER);
+                GradientDrawable ib = new GradientDrawable();
+                ib.setColor(Ui.heroColor()); ib.setCornerRadius(Ui.dp(this, 999));
+                ib.setStroke(Ui.dp(this, 1), ACC);
+                icon.setBackground(ib);
+                card.addView(icon, new LinearLayout.LayoutParams(
+                        Ui.dp(this, 54), Ui.dp(this, 54)));
+                LinearLayout texts = new LinearLayout(this);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout.LayoutParams txLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                txLp.leftMargin = Ui.dp(this, 28);
+                texts.addView(heroText("当前接口", 16, P_MUTED, true));
+                TextView big = heroText(cur.isEmpty() ? "未连接"
+                        : (!curName.isEmpty() ? curName : "已连接"), 29, Color.WHITE, true);
+                big.setSingleLine(true); big.setEllipsize(TextUtils.TruncateAt.END);
+                texts.addView(big);
+                texts.addView(heroText(cur.isEmpty() ? "添加接口后点行切换"
+                        : "站源正常加载 · 选好直接生效", 15, P_MUTED, false));
+                card.addView(texts, txLp);
+                LinearLayout st = new LinearLayout(this);
+                st.setOrientation(LinearLayout.VERTICAL);
+                st.setGravity(Gravity.END);
+                st.addView(heroText(cur.isEmpty() ? "○ 未连接" : "● 正常", 16,
+                        cur.isEmpty() ? P_MUTED : P_GREEN, true));
+                st.addView(heroText("选好直接生效", 14, P_MUTED, false));
+                card.addView(st);
+                pvAdd(card, 0);
+                Row add = takeRow(rows, "＋ 添加接口");
+                final TextView[] speedSub = new TextView[1];
+                int gridStart = rightRows.size();
+                pvActionGrid("apiAct",
+                        new String[]{"添加接口", "刷新接口", "接口测速", "删除接口"},
+                        new String[]{"输入地址添加新的接口", "重新加载站源与分类",
+                                "测当前接口通不通", "删掉当前接口"},
+                        new String[]{"＋", "↻", "速", "删"},
+                        new Runnable[]{add == null ? null : add.click,
+                                () -> { markChanged(); buildRight("接口配置");
+                                        setStatus("接口已重新加载，返回首页生效。"); },
+                                () -> speedTestCurrentApi(speedSub[0]),
+                                this::deleteCurrentApi});
+                if (rightRows.size() > gridStart + 2) {
+                    RowTag speedTag = rowTag(rightRows.get(gridStart + 2));
+                    if (speedTag != null) speedSub[0] = speedTag.subTv;
+                }
+                LinearLayout note = pvCard(P_CARD, 16);
+                note.setPadding(Ui.dp(this, 27), Ui.dp(this, 16),
+                        Ui.dp(this, 27), Ui.dp(this, 16));
+                note.addView(heroText("●  换接口不用退回首页，选好直接生效",
+                        16, P_TEXT2, false));
+                pvAdd(note, 21);
+                break; }
+            case "直播配置": {
+                int n = liveConfigs().length();
+                String cur = Prefs.str("mobile_live_current", "");
+                LinearLayout top = new LinearLayout(this);
+                top.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout win = pvCard(P_HERO, 17);
+                win.setGravity(Gravity.CENTER);
+                win.addView(heroText("▶", 34, Color.WHITE, true));
+                TextView wt = heroText(cur.isEmpty() ? "接口自带直播" : "自定义直播源",
+                        17, Color.WHITE, true);
+                win.addView(wt);
+                win.addView(heroText((n + 1) + " 个直播源 · 点下方行切换",
+                        13.5f, 0xFFBFE3F2, false));
+                top.addView(win, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f));
+                LinearLayout info = pvCard(P_CARD, 17);
+                info.addView(heroText("当前直播源", 15, P_MUTED, true));
+                info.addView(heroText(cur.isEmpty() ? "接口自带" : "已添加",
+                        24, Color.WHITE, true));
+                info.addView(heroText("频道与节目单在直播页加载", 14, P_MUTED, false));
+                Row add = takeRow(rows, "＋ 添加直播源");
+                TextView b1 = pvBtn("刷新直播源", true, () -> {
+                    markChanged(); buildRight("直播配置");
+                    setStatus("直播源已重新加载，返回直播页生效。");
+                }, "h:liveAct:1:0");
+                LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50));
+                b1Lp.topMargin = Ui.dp(this, 18);
+                info.addView(b1, b1Lp);
+                TextView b2 = pvBtn("添加直播源", false,
+                        add == null ? null : add.click, "h:liveAct:1:0");
+                LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50));
+                b2Lp.topMargin = Ui.dp(this, 13);
+                info.addView(b2, b2Lp);
+                LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                infoLp.leftMargin = Ui.dp(this, 21);
+                top.addView(info, infoLp);
+                pvAdd(top, 0);
+                pvTitle("节目单", "在直播页看", P_MUTED);
+                pvNote("节目单地址在下方改，频道列表在直播页。");
+                Row epg = takeRow(rows, "节目单地址（EPG）");
+                pvBtnPair("节目单地址", epg == null ? null : epg.click,
+                        "删除直播源", () -> setStatus("在下方直播源行右侧编辑/删除。"),
+                        "liveBtn");
+                break; }
+            case "播放设置": {
+                pvTitle("播放控制台", "", ACC);
+                LinearLayout c1 = pvCard(P_CARD, 17);
+                pvControlIn(c1, takeRow(rows, "默认倍速"), "默认倍速", true, 0);
+                pvControlIn(c1, takeRow(rows, "缓冲策略"), "缓冲策略", true, 8);
+                pvControlIn(c1, takeRow(rows, "预缓存量"), "预缓存量", true, 8);
+                pvAdd(c1, 21);
+                LinearLayout c2 = pvCard(P_CARD, 17);
+                pvControlIn(c2, takeRow(rows, "自动播放下一集"), "自动下一集", false, 0);
+                pvControlIn(c2, takeRow(rows, "记忆播放进度"), "记住播放进度", false, 8);
+                pvControlIn(c2, takeRow(rows, "自动跳片头片尾"), "自动跳片头片尾", false, 8);
+                pvAdd(c2, 21);
+                pvNote("改完下次播放直接生效");
+                break; }
+            case "弹幕外观": {
+                LinearLayout stage = pvCard(0xFF0B0B0E, 17);
+                // 预览卡缩小（Koh 10:07：太大了）：内边距/示例字/行距都收一截
+                stage.setPadding(Ui.dp(this, 20), Ui.dp(this, 10),
+                        Ui.dp(this, 20), Ui.dp(this, 10));
+                String[] samples = {"前方高能", "名场面来了", "这集太好看了", "哈哈哈哈"};
+                int[] cols = {Color.WHITE, Color.WHITE, ACC, 0xFF78B4F5};
+                com.github.tvbox.osc.player.danmu.DanmuStyle style =
+                        com.github.tvbox.osc.player.danmu.DanmuStyle.current();
+                for (int i = 0; i < samples.length; i++) {
+                    TextView tv = heroText(samples[i], 14.5f, cols[i], style.bold);
+                    if (style.typeface() != null) tv.setTypeface(style.typeface());
+                    tv.setGravity(i % 2 == 0 ? Gravity.START : Gravity.END);
+                    LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (i > 0) slp.topMargin = Ui.dp(this, 3);
+                    stage.addView(tv, slp);
+                }
+                Row on = takeRow(rows, "弹幕默认开关");
+                if (on != null) {
+                    LinearLayout ctl = pvControl(on, "弹幕效果预览", false);
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    clp.topMargin = Ui.dp(this, 7);
+                    stage.addView(ctl, clp);
+                }
+                pvAdd(stage, 0); // 预览卡最上边，LogVar 紧跟卡下边（Koh 10:05 定）
+                if (pendingLogvarRows != null) {
+                    for (Row r : pendingLogvarRows) {
+                        r.sec("弹幕服务").icon("L", 0xFF3B82F6);
+                        addRow(r);
+                    }
+                    endGroup();
+                    pendingLogvarRows = null;
+                }
+                LinearLayout c = pvCard(P_CARD, 17);
+                pvControlIn(c, takeRow(rows, "字号"), "字号", true, 0);
+                pvControlIn(c, takeRow(rows, "滚动速度"), "速度", true, 8);
+                pvControlIn(c, takeRow(rows, "不透明度"), "不透明度", true, 8);
+                pvAdd(c, 21);
+                pvNote("关了就一直关，点开才开");
+                break; }
+            case "主题与外观": {
+                boolean cinema = Prefs.bool("detail_layout_cinema", true);
+                Row styleRow = takeRow(rows, "详情样式");
+                LinearLayout pair = new LinearLayout(this);
+                pair.setOrientation(LinearLayout.HORIZONTAL);
+                String[] names = {"剧场版", "经典版"};
+                String[] subs = {"大窗 + 选集剧照卡", "原来的详情样子"};
+                for (int i = 0; i < 2; i++) {
+                    final int idx = i;
+                    boolean curStyle = (i == 0) == cinema;
+                    LinearLayout tile = new LinearLayout(this);
+                    tile.setOrientation(LinearLayout.VERTICAL);
+                    tile.setFocusable(true); tile.setElevation(0);
+                    tile.setStateListAnimator(null);
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(P_CARD); bg.setCornerRadius(Ui.dp(this, 17));
+                    bg.setStroke(Ui.dp(this, curStyle ? 2 : 1),
+                            curStyle ? ACC : P_LINE);
+                    GradientDrawable fg = Ui.focusDrawable();
+                    fg.setColor(0xFF22242E); fg.setCornerRadius(Ui.dp(this, 17));
+                    fg.setStroke(Ui.dp(this, 2), Ui.focusColor());
+                    android.graphics.drawable.StateListDrawable sd =
+                            new android.graphics.drawable.StateListDrawable();
+                    sd.addState(new int[]{android.R.attr.state_focused}, fg);
+                    sd.addState(new int[]{}, bg);
+                    tile.setBackground(sd);
+                    tile.setPadding(Ui.dp(this, 20), Ui.dp(this, 18),
+                            Ui.dp(this, 20), Ui.dp(this, 16));
+                    RowTag tag = new RowTag(null);
+                    tag.kind = "h:detailStyle:2:" + i; tile.setTag(tag);
+                    // 卡里画各自真实详情布局的缩小样（Koh 10:07：不要同款假图）：
+                    // 剧场版=页签整行在上、上左大窗右标题简介操作行、下整块选集剧照卡；
+                    // 经典版=左栏上小窗下海报片名、右栏页签信息卡选集网格。
+                    tile.addView(detailMock(i == 0), new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 158)));
+                    LinearLayout foot = new LinearLayout(this);
+                    foot.setDuplicateParentStateEnabled(true);
+                    foot.setOrientation(LinearLayout.HORIZONTAL);
+                    foot.setGravity(Gravity.CENTER_VERTICAL);
+                    LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    fLp.topMargin = Ui.dp(this, 12);
+                    // 脚字用固定色不用 rowText：rowText 焦点态是深字（给白底行），
+                    // 这卡焦点底是深色，深字压深底看不清（真机剧场版脚字发暗）
+                    foot.addView(heroText(names[i], 19, Color.WHITE, true),
+                            new LinearLayout.LayoutParams(0,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    foot.addView(heroText(curStyle ? "使用中" : subs[i], 13,
+                            curStyle ? ACC : 0xFFB9BDC9, curStyle));
+                    tile.addView(foot, fLp);
+                    tile.setOnClickListener(v -> {
+                        if (styleRow != null && styleRow.choicePick != null) {
+                            styleRow.choiceIdx = idx;
+                            styleRow.choicePick.accept(idx);
+                        }
+                        int keep = rightRows.indexOf(v);
+                        buildRight("主题与外观");
+                        if (keep >= 0 && keep < rightRows.size()) {
+                            rightRows.get(keep).requestFocus();
+                            scrollRightTo(rightRows.get(keep));
+                        }
+                    });
+                    rightRows.add(tile);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (i > 0) lp.leftMargin = Ui.dp(this, 16);
+                    pair.addView(tile, lp);
+                }
+                pvAdd(pair, 0);
+                LinearLayout c3 = pvCard(P_CARD, 17);
+                pvControlIn(c3, takeRow(rows, "播放背景"), "播放背景", false, 0);
+                pvControlIn(c3, takeRow(rows, "首页时钟"), "首页时钟", false, 8);
+                pvControlIn(c3, takeRow(rows, "焦点样式"), "焦点样式", false, 8);
+                pvAdd(c3, 21);
+                break; }
+            case "追剧推荐": {
+                Row enable = takeRow(rows, "启用剧集推荐");
+                pvTitle("为你推荐", enable != null && Boolean.TRUE.equals(enable.switchOn)
+                        ? "已开启" : "已关闭", ACC);
+                String bound = Prefs.str("recommendBoundSourceName", "");
+                LinearLayout c = pvCard(P_CARD, 17);
+                c.addView(heroText(bound.isEmpty() ? "未绑定站源" : bound,
+                        20, Color.WHITE, true));
+                c.addView(heroText("豆瓣榜单与更新日历，点条目找源播放",
+                        14, P_MUTED, false));
+                if (enable != null) {
+                    LinearLayout ctl = pvControl(enable, "启用剧集推荐", false);
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    clp.topMargin = Ui.dp(this, 14);
+                    c.addView(ctl, clp);
+                }
+                pvAdd(c, 21);
+                pvBtnPair("换一批", () -> setStatus("推荐在首页货架刷新。"),
+                        "不感兴趣", () -> setStatus("在首页推荐长按可减少这类。"),
+                        "recBtn");
+                pvNote("推荐只在本机算，不上传");
+                break; }
+            case "追更与剧评": {
+                JSONObject tk = traktTokens();
+                boolean conn = tk != null && !tk.optString("access").isEmpty();
+                LinearLayout top = new LinearLayout(this);
+                top.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout big = pvCard(P_HERO, 19);
+                TextView pill = heroText("今晚更新", 15, 0xFF101115, true);
+                pill.setGravity(Gravity.CENTER);
+                pill.setPadding(Ui.dp(this, 18), Ui.dp(this, 7),
+                        Ui.dp(this, 18), Ui.dp(this, 7));
+                GradientDrawable pb = new GradientDrawable();
+                pb.setColor(ACC); pb.setCornerRadius(Ui.dp(this, 999));
+                pill.setBackground(pb);
+                big.addView(pill, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+                View spacer = new View(this);
+                big.addView(spacer, new LinearLayout.LayoutParams(1, Ui.dp(this, 52)));
+                big.addView(heroText(conn ? "追更同步中" : "还没连接",
+                        30, Color.WHITE, true));
+                big.addView(heroText(conn ? "看到哪一集以 Trakt 为准"
+                        : "连接后跨设备同步追更", 16, P_TEXT2, false));
+                TextView go = pvBtn(conn ? "接着看" : "连接 Trakt", true,
+                        () -> setStatus(conn ? "在首页追更货架接着看。"
+                                : "在下方用设备码连接。"), "h:traktGo:1:0");
+                LinearLayout.LayoutParams goLp = new LinearLayout.LayoutParams(
+                        Ui.dp(this, 205), Ui.dp(this, 50));
+                goLp.topMargin = Ui.dp(this, 16);
+                big.addView(go, goLp);
+                top.addView(big, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+                LinearLayout queue = new LinearLayout(this);
+                queue.setOrientation(LinearLayout.VERTICAL);
+                queue.addView(heroText("排着队等你", 20, Color.WHITE, true));
+                String[][] q = {{"Trakt 连接", conn ? "已连接" : "未连接"},
+                        {"待看计数", "连接后同步"}, {"剧评", "详情里看豆瓣短评"},
+                        {"追更提醒", "有新集进首页提示"}};
+                int[] qc = {0xFF78B4F5, P_GREEN, 0xFFF5BE5A, ACC};
+                for (int i = 0; i < q.length; i++) {
+                    LinearLayout item = pvCard(P_CARD, 13);
+                    item.setOrientation(LinearLayout.HORIZONTAL);
+                    item.setGravity(Gravity.CENTER_VERTICAL);
+                    item.setPadding(Ui.dp(this, 20), Ui.dp(this, 14),
+                            Ui.dp(this, 20), Ui.dp(this, 14));
+                    View dot = new View(this);
+                    dot.setBackground(solidBg(qc[i], 999, 0));
+                    item.addView(dot, new LinearLayout.LayoutParams(
+                            Ui.dp(this, 16), Ui.dp(this, 16)));
+                    LinearLayout tx = new LinearLayout(this);
+                    tx.setOrientation(LinearLayout.VERTICAL);
+                    LinearLayout.LayoutParams txLp = new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    txLp.leftMargin = Ui.dp(this, 16);
+                    tx.addView(heroText(q[i][0], 17, Color.WHITE, true));
+                    tx.addView(heroText(q[i][1], 13, P_MUTED, false));
+                    item.addView(tx, txLp);
+                    LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    iLp.topMargin = Ui.dp(this, i == 0 ? 14 : 13);
+                    queue.addView(item, iLp);
+                }
+                LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                qLp.leftMargin = Ui.dp(this, 32);
+                top.addView(queue, qLp);
+                pvAdd(top, 0);
+                pvBtnPair("看看剧评", () -> setStatus("在详情页剧评页签看。"),
+                        "全部追的剧", () -> setStatus("在首页追更货架看全部。"),
+                        "traktBtn");
+                break; }
+            case "备份与同步": {
+                long last = Prefs.longVal("backup_last_local_export_at", 0);
+                boolean has = backupFile().exists() || legacyBackupFile().exists();
+                LinearLayout top = new LinearLayout(this);
+                top.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout left = new LinearLayout(this);
+                left.setOrientation(LinearLayout.VERTICAL);
+                left.setGravity(Gravity.CENTER_HORIZONTAL);
+                left.addView(new VaultDialView(has),
+                        new LinearLayout.LayoutParams(Ui.dp(this, 248), Ui.dp(this, 248)));
+                TextView st = heroText(last > 0 ? "已备份 · "
+                        + new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT)
+                                .format(new Date(last))
+                        : has ? "有本机备份" : "还没备份", 17, Color.WHITE, true);
+                st.setGravity(Gravity.CENTER);
+                left.addView(st);
+                TextView st2 = heroText(Prefs.bool("webdav_auto_backup_enabled", false)
+                        ? "自动备份已开" : "自动备份未开", 14, P_MUTED, false);
+                st2.setGravity(Gravity.CENTER);
+                left.addView(st2);
+                top.addView(left, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+                LinearLayout right = new LinearLayout(this);
+                right.setOrientation(LinearLayout.VERTICAL);
+                right.addView(heroText("存好了这些", 20, Color.WHITE, true));
+                String[][] items = {{"收藏", "全部收藏"}, {"播放历史", "观看记录"},
+                        {"接口与站源", "当前这一套"}, {"全部设置", "播放 · 弹幕 · 外观"}};
+                int[] ic = {ACC, 0xFF78B4F5, P_GREEN, 0xFFF5BE5A};
+                for (int i = 0; i < items.length; i++) {
+                    LinearLayout item = pvCard(P_CARD, 13);
+                    item.setOrientation(LinearLayout.HORIZONTAL);
+                    item.setGravity(Gravity.CENTER_VERTICAL);
+                    item.setPadding(Ui.dp(this, 18), Ui.dp(this, 13),
+                            Ui.dp(this, 18), Ui.dp(this, 13));
+                    View dot = new View(this);
+                    dot.setBackground(solidBg(ic[i], 999, 0));
+                    item.addView(dot, new LinearLayout.LayoutParams(
+                            Ui.dp(this, 16), Ui.dp(this, 16)));
+                    TextView t = heroText(items[i][0], 17, Color.WHITE, true);
+                    LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    tLp.leftMargin = Ui.dp(this, 16);
+                    item.addView(t, tLp);
+                    item.addView(heroText(items[i][1], 14, P_MUTED, false));
+                    LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    iLp.topMargin = Ui.dp(this, i == 0 ? 16 : 13);
+                    right.addView(item, iLp);
+                }
+                Row backup = null;
+                for (Row r : rows) if ("备份到本机文件".equals(cleanTitle(r.title))) backup = r;
+                TextView b1 = pvBtn("现在备份一份", true,
+                        backup == null ? null : backup.click, "h:backupBtn:1:0");
+                LinearLayout.LayoutParams b1Lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50));
+                b1Lp.topMargin = Ui.dp(this, 21);
+                right.addView(b1, b1Lp);
+                TextView b2 = pvBtn("导出备份", false,
+                        backup == null ? null : backup.click, "h:backupBtn:1:0");
+                LinearLayout.LayoutParams b2Lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 50));
+                b2Lp.topMargin = Ui.dp(this, 16);
+                right.addView(b2, b2Lp);
+                LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                rLp.leftMargin = Ui.dp(this, 32);
+                top.addView(right, rLp);
+                pvAdd(top, 0);
+                break; }
+        }
+        } catch (Throwable ignored) {}
+    }
     private void addPaneHero(String name) {
         int accent = 0xFF0E7490;
         LinearLayout card = heroCard(accent);
@@ -1758,44 +2922,70 @@ public class SettingsActivity extends TvActivity {
                 int n = lines.size() + (!cur.isEmpty() && !curInLines ? 1 : 0);
                 String curName = currentApiName(lines, cur);
                 boolean named = !curName.isEmpty() && !curName.equals(cur);
-                heroHead(card,"接口概览", cur.isEmpty()?"未选择":"使用中", accent);
+                heroHead(card,"当前接口", cur.isEmpty()?"未连接":"已连接", accent);
                 heroBig(card, named ? curName : n + " 个接口",
                         cur.isEmpty() ? "还没有当前接口，添加后点行切换"
                                 : named ? cur + " · 共 " + n + " 个接口" : cur);
-                heroChips(card,"点行切换","右侧钮编辑/删除","自定义站源");
+                heroChips(card,"站源正常加载","点行切换","右侧钮编辑/删除");
                 break; }
             case "直播配置": {
                 int n = liveConfigs().length();
                 String cur = Prefs.str("mobile_live_current","");
-                heroHead(card,"直播概览", cur.isEmpty()?"接口自带":"自定义源", accent);
-                heroBig(card, (n+1) + " 个直播源", "含接口自带直播，点行切换使用");
+                heroHead(card,"当前直播源", cur.isEmpty()?"接口自带":"自定义源", accent);
+                LinearLayout prow = new LinearLayout(this);
+                prow.setOrientation(LinearLayout.HORIZONTAL);
+                prow.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams prowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this,110));
+                prowLp.topMargin = Ui.dp(this,12); card.addView(prow, prowLp);
+                TextView win = heroText("▶  直播预览", 15, 0xFFBFE3F2, true);
+                win.setGravity(Gravity.CENTER);
+                GradientDrawable wbg = new GradientDrawable(
+                        GradientDrawable.Orientation.TL_BR,
+                        new int[]{0xFF123A5C, 0xFF0B1220});
+                wbg.setCornerRadius(Ui.dp(this,14));
+                wbg.setStroke(Math.max(1,Ui.dp(this,0.7f)), 0xFF2E2E3A);
+                win.setBackground(wbg);
+                prow.addView(win, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.MATCH_PARENT, 1.6f));
+                LinearLayout pinfo = new LinearLayout(this);
+                pinfo.setOrientation(LinearLayout.VERTICAL);
+                pinfo.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams pinLp = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                pinLp.leftMargin = Ui.dp(this,18); prow.addView(pinfo, pinLp);
+                pinfo.addView(heroText((n+1) + " 个直播源", 24, Color.WHITE, true));
+                TextView psub = heroText("含接口自带直播，点行切换使用", 12.5f, 0xFF9A9AA6, false);
+                LinearLayout.LayoutParams psubLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                psubLp.topMargin = Ui.dp(this,4); pinfo.addView(psub, psubLp);
                 heroChips(card,"m3u / txt","EPG 节目单","台标模板");
                 break; }
             case "短剧源归类": {
                 java.util.List<SourceBean> list = ApiConfig.get().getSourceBeanList();
                 int total = list==null?0:list.size();
-                heroHead(card,"归类概览", total>0?"已加载接口":"未加载", accent);
+                heroHead(card,"哪些源进短剧页", total>0?"自动归类中":"未加载", accent);
                 heroBig(card, total + " 个站源", "自动归类 + 手动归类，只对当前接口生效");
                 heroChips(card,"[短] 自动","手动加入","当前源标记");
                 break; }
             case "播放设置": {
                 Float sp = Hawk.get(HawkConfig.PLAY_SPEED, 1f);
-                heroHead(card,"播放概览", onOffCn(Prefs.bool("mobile_auto_next",true))+"自动下一集", accent);
+                heroHead(card,"播放控制台", onOffCn(Prefs.bool("mobile_auto_next",true))+"自动下一集", accent);
                 heroBig(card, speedLabel(sp==null?1f:sp) + " 默认倍速", "渲染、解码、缓冲与手势，改完下次起播生效");
                 heroChips(card,"无缝衔接","预缓存","快进提示","进度条");
                 break; }
             case "弹幕外观": {
-                heroHead(card,"弹幕预览", onOffCn(Prefs.bool(HawkConfig.DANMU_OPEN,true)), accent);
+                heroHead(card,"弹幕效果预览", onOffCn(Prefs.bool(HawkConfig.DANMU_OPEN,true)), accent);
                 LinearLayout strip = new LinearLayout(this);
                 strip.setOrientation(LinearLayout.VERTICAL);
                 GradientDrawable sb = new GradientDrawable();
-                sb.setColor(0xFF0B1220); sb.setCornerRadius(Ui.dp(this,12));
+                sb.setColor(Ui.BG); sb.setCornerRadius(Ui.dp(this,14)); sb.setStroke(Math.max(1,Ui.dp(this,0.7f)),P_LINE);
                 strip.setBackground(sb);
-                strip.setPadding(Ui.dp(this,16),Ui.dp(this,10),Ui.dp(this,16),Ui.dp(this,10));
+                strip.setPadding(Ui.dp(this,16),Ui.dp(this,14),Ui.dp(this,16),Ui.dp(this,14));
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 slp.topMargin = Ui.dp(this,10); card.addView(strip, slp);
-                String[] samples={"前方高能","这一集封神了","弹幕护体 · 2333","前方高能预警","爷青回","前方名场面"};
+                String[] samples={"前方高能","这一集封神了","弹幕护体","前方高能预警","爷青回","名场面来了"};
                 com.github.tvbox.osc.player.danmu.DanmuStyle style=
                         com.github.tvbox.osc.player.danmu.DanmuStyle.current();
                 for(int i=0;i<samples.length;i++){
@@ -1817,30 +3007,48 @@ public class SettingsActivity extends TvActivity {
                 heroChips(card,"配色","描边","速度","显示区域");
                 break; }
             case "主题与外观": {
-                heroHead(card,"主题概览", Ui.THEME_NAMES[Ui.themeIndex()], accent);
+                boolean cinema = Prefs.bool("detail_layout_cinema", true);
+                heroHead(card,"详情页样式", cinema?"剧场版":"经典版", accent);
                 LinearLayout sw = new LinearLayout(this);
                 sw.setOrientation(LinearLayout.HORIZONTAL);
                 LinearLayout.LayoutParams swlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this,54));
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this,92));
                 swlp.topMargin=Ui.dp(this,12); card.addView(sw,swlp);
-                int[] cols={0xFF0E1116,0xFF0B0B0D,0xFF0A120E,0xFF140D12};
-                int[] acc={0xFF4CC9F0,0xFFF5B63F,0xFF3ED598,0xFFF06BA8};
-                for(int i=0;i<4;i++){
-                    TextView tv=heroText((i==Ui.themeIndex()?"● ":"")+Ui.THEME_NAMES[i],12,Color.WHITE,true);
-                    tv.setGravity(Gravity.CENTER);
+                String[] styleNames={"剧场版","经典版"};
+                String[] styleSubs={"大播放窗 · 选集剧照卡","经典列表 · 选集在下"};
+                for(int i=0;i<2;i++){
+                    boolean curStyle = (i==0)==cinema;
+                    LinearLayout tile=new LinearLayout(this);
+                    tile.setOrientation(LinearLayout.VERTICAL);
+                    tile.setGravity(Gravity.CENTER_VERTICAL);
                     GradientDrawable bg=new GradientDrawable();
-                    bg.setColor(cols[i]); bg.setCornerRadius(Ui.dp(this,12));
-                    bg.setStroke(Ui.dp(this,i==Ui.themeIndex()?2:1),acc[i]);
-                    tv.setBackground(bg);
+                    bg.setColor(P_CARD); bg.setCornerRadius(Ui.dp(this,14));
+                    bg.setStroke(Ui.dp(this,curStyle?2:1),
+                            curStyle?ACC:P_LINE);
+                    tile.setBackground(bg);
+                    tile.setPadding(Ui.dp(this,16),Ui.dp(this,10),Ui.dp(this,16),Ui.dp(this,10));
+                    tile.addView(heroText(styleNames[i],17,Color.WHITE,true));
+                    TextView ss=heroText(styleSubs[i],11.5f,0xFF9A9AA6,false);
+                    LinearLayout.LayoutParams ssLp=new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    ssLp.topMargin=Ui.dp(this,3); tile.addView(ss,ssLp);
+                    if(curStyle){
+                        TextView use=heroText("使用中",11,ACC,true);
+                        LinearLayout.LayoutParams useLp=new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                        useLp.topMargin=Ui.dp(this,6); tile.addView(use,useLp);
+                    }
                     LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,
                             ViewGroup.LayoutParams.MATCH_PARENT,1f);
-                    if(i>0) lp.leftMargin=Ui.dp(this,8);
-                    sw.addView(tv,lp);
+                    if(i>0) lp.leftMargin=Ui.dp(this,10);
+                    sw.addView(tile,lp);
                 }
-                heroChips(card,"零模糊","焦点白框","无阴影");
+                heroChips(card,"主题 "+Ui.THEME_NAMES[Ui.themeIndex()],"零模糊","焦点白框","无阴影");
                 break; }
             case "追剧推荐": {
-                heroHead(card,"推荐概览", onOffCn(Prefs.bool("recommendCalendarEnabled",false)), accent);
+                heroHead(card,"为你推荐", onOffCn(Prefs.bool("recommendCalendarEnabled",false)), accent);
                 String bound=Prefs.str("recommendBoundSourceName","");
                 heroBig(card, bound.isEmpty()?"未绑定站源":bound, "豆瓣榜单与更新日历，点条目找源播放");
                 heroChips(card,"豆瓣热榜","更新日历","厂牌剧场");
@@ -1848,26 +3056,58 @@ public class SettingsActivity extends TvActivity {
             case "追更与剧评": {
                 JSONObject tk=traktTokens();
                 boolean conn=tk!=null&&!tk.optString("access").isEmpty();
-                heroHead(card,"Trakt", conn?"已连接":"未连接", accent);
+                heroHead(card,"今晚更新", conn?"已连接":"未连接", accent);
                 heroBig(card, conn?"追更同步中":"连接后跨设备同步", "追更和看到哪一集以 Trakt 为准");
                 heroChips(card,"设备码","待看计数","剧评");
                 break; }
             case "备份与同步": {
                 long last=Prefs.longVal("backup_last_local_export_at",0);
-                heroHead(card,"备份概览", backupFile().exists()?"有本机备份":"暂无备份", accent);
-                heroBig(card, last>0?new SimpleDateFormat("MM-dd HH:mm",Locale.ROOT).format(new Date(last)):"还没备份",
+                heroHead(card,"存好了这些", backupFile().exists()?"有本机备份":"暂无备份", accent);
+                LinearLayout brow=new LinearLayout(this);
+                brow.setOrientation(LinearLayout.HORIZONTAL);
+                brow.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams browLp=new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this,132));
+                browLp.topMargin=Ui.dp(this,10); card.addView(brow,browLp);
+                brow.addView(new VaultDialView(backupFile().exists()
+                        || legacyBackupFile().exists()),
+                        new LinearLayout.LayoutParams(Ui.dp(this,132), Ui.dp(this,132)));
+                LinearLayout blist=new LinearLayout(this);
+                blist.setOrientation(LinearLayout.VERTICAL);
+                blist.setGravity(Gravity.CENTER_VERTICAL);
+                LinearLayout.LayoutParams blLp=new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,1f);
+                blLp.leftMargin=Ui.dp(this,22); brow.addView(blist,blLp);
+                String[] items={"收藏","播放历史","接口与站源","全部设置"};
+                for(int i=0;i<items.length;i++){
+                    LinearLayout ir=new LinearLayout(this);
+                    ir.setOrientation(LinearLayout.HORIZONTAL);
+                    ir.setGravity(Gravity.CENTER_VERTICAL);
+                    ir.addView(heroText("✓",13,0xFF35D6A5,true));
+                    TextView inm=heroText(items[i],14.5f,Color.WHITE,false);
+                    LinearLayout.LayoutParams inmLp=new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    inmLp.leftMargin=Ui.dp(this,8); ir.addView(inm,inmLp);
+                    LinearLayout.LayoutParams irLp=new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if(i>0) irLp.topMargin=Ui.dp(this,7);
+                    blist.addView(ir,irLp);
+                }
+                heroBig(card, last>0?"上次备份 "+new SimpleDateFormat("MM-dd HH:mm",Locale.ROOT).format(new Date(last)):"还没备份",
                         "含配置、收藏与历史，与原版互通");
                 heroChips(card,"本机文件","WebDAV",onOffCn(Prefs.bool("webdav_auto_backup_enabled",false))+"自动");
                 break; }
             case "日志与诊断": {
                 java.util.List<File> logs=cachedLogFiles;
                 if (logs == null) {
-                    heroHead(card,"诊断概览","统计中",accent);
+                    heroHead(card,"健康仪表","统计中",accent);
                     heroBig(card,"正在统计日志","只留在这台设备上，可导出排查");
                 } else {
                     long total=0; int crash=0;
                     for(File f:logs){total+=f.length(); if(f.getName().startsWith("crash_"))crash++;}
-                    heroHead(card,"诊断概览", crash>0?crash+" 份崩溃":"无崩溃记录", accent);
+                    heroHead(card,"健康仪表", crash>0?crash+" 份崩溃":"无崩溃记录", accent);
                     heroBig(card, logs.size()+" 份日志 · "+fmtSize(total), "只留在这台设备上，可导出排查");
                 }
                 heroChips(card,"崩溃日志","运行日志","悬浮实时");
@@ -2097,7 +3337,7 @@ public class SettingsActivity extends TvActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hlp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP);
         transientArea.addView(head, hlp);
-        TextView val = Ui.text(this, value + unit, 16, Ui.PINK);
+        TextView val = Ui.text(this, value + unit, 16, ACC);
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         vlp.leftMargin = Ui.dp(this, ROW_TEXT_INSET_DP);
@@ -2211,6 +3451,126 @@ public class SettingsActivity extends TvActivity {
                     return HistoryHelper.getApiLineName(line);
         } catch (Throwable ignored) {}
         return "";
+    }
+
+    private boolean apiSpeedRunning;
+
+    /** 接口测速卡：对当前接口真请求计时（与配置拉取同款客户端/无缓存头），
+     *  结果就地写回卡片副字与状态行，不重建面板、不抢焦点。 */
+    private void speedTestCurrentApi(TextView subTv) {
+        String cur = Prefs.str(HawkConfig.API_URL, "");
+        if (cur.isEmpty()) {
+            if (subTv != null) subTv.setText("还没接口可测");
+            setStatus("还没接口可测，先添加接口。");
+            return;
+        }
+        if (apiSpeedRunning) {
+            setStatus("正在测速，等结果出来。");
+            return;
+        }
+        apiSpeedRunning = true;
+        if (subTv != null) subTv.setText("测速中…");
+        setStatus("正在测速当前接口…");
+        new Thread(() -> {
+            long start = System.currentTimeMillis();
+            String cardText;
+            String statusText;
+            try {
+                long bytes;
+                if (cur.startsWith("http://") || cur.startsWith("https://")) {
+                    okhttp3.Request request = new okhttp3.Request.Builder()
+                            .url(cur)
+                            .header("Cache-Control", "no-cache")
+                            .header("Pragma", "no-cache")
+                            .build();
+                    okhttp3.OkHttpClient client =
+                            com.github.tvbox.osc.util.OkGoHelper.getDefaultClient();
+                    if (client == null) client = com.github.catvod.net.OkHttp.client();
+                    client = client.newBuilder()
+                            .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                            .build();
+                    try (okhttp3.Response response = client.newCall(request).execute()) {
+                        long ms = System.currentTimeMillis() - start;
+                        if (!response.isSuccessful()) {
+                            cardText = "不通 · HTTP " + response.code() + " · " + ms + "ms";
+                            statusText = "测速不通：服务器返回 HTTP " + response.code()
+                                    + "，用了 " + ms + "ms。";
+                        } else if (response.body() == null) {
+                            cardText = "不通 · 返回是空的 · " + ms + "ms";
+                            statusText = "测速不通：接口返回是空的，用了 " + ms + "ms。";
+                        } else {
+                            bytes = response.body().bytes().length;
+                            ms = System.currentTimeMillis() - start;
+                            cardText = "通 · " + ms + "ms · " + fmtSize(bytes);
+                            statusText = "测速通：当前接口 " + ms + "ms 返回，"
+                                    + fmtSize(bytes) + "。";
+                        }
+                    }
+                } else {
+                    File f = localFileFor(cur);
+                    if (f == null || !f.isFile()) {
+                        throw new java.io.FileNotFoundException("本地接口文件不存在");
+                    }
+                    byte[] buf = new byte[8192];
+                    long total = 0;
+                    try (FileInputStream in = new FileInputStream(f)) {
+                        int read;
+                        while ((read = in.read(buf)) != -1) total += read;
+                    }
+                    long ms = System.currentTimeMillis() - start;
+                    cardText = "通 · " + ms + "ms · " + fmtSize(total);
+                    statusText = "测速通：本地接口 " + ms + "ms 读完，"
+                            + fmtSize(total) + "。";
+                }
+            } catch (Throwable e) {
+                long ms = System.currentTimeMillis() - start;
+                String msg = e.getMessage();
+                if (TextUtils.isEmpty(msg)) msg = e.toString();
+                cardText = "不通 · " + ms + "ms";
+                statusText = "测速不通（" + ms + "ms）：" + msg;
+            }
+            final String card = cardText;
+            final String status = statusText;
+            main.post(() -> {
+                apiSpeedRunning = false;
+                if (isDestroyed()) return;
+                // 测速期间接口已被切走/删掉：结果作废，不写到新接口头上
+                if (!cur.equals(Prefs.str(HawkConfig.API_URL, ""))) return;
+                if (subTv != null && subTv.isAttachedToWindow()) subTv.setText(card);
+                setStatus(status);
+            });
+        }, "api-speed").start();
+    }
+
+    /** 删除接口卡：删当前接口（照行右侧删除原逻辑），确认后真删配置，
+     *  自动切到剩余第一个，没有剩余切空状态；焦点回删除卡原位。 */
+    private void deleteCurrentApi() {
+        String cur = Prefs.str(HawkConfig.API_URL, "");
+        if (cur.isEmpty()) {
+            setStatus("还没有接口可删，先添加接口。");
+            return;
+        }
+        String name = currentApiName(apiLines(), cur);
+        confirm("删除当前接口「" + (TextUtils.isEmpty(name) ? cur : name)
+                        + "」？删完自动切到下一个。",
+                "确认删除", () -> {
+                    List<String> ls = apiLines();
+                    ls.removeIf(line -> cur.equals(HistoryHelper.getApiLineUrl(line)));
+                    Hawk.put(HawkConfig.API_LINE_LIST, new ArrayList<>(ls));
+                    String next = ls.isEmpty() ? ""
+                            : HistoryHelper.getApiLineUrl(ls.get(0));
+                    Hawk.put(HawkConfig.API_URL, next == null ? "" : next);
+                    markChanged();
+                    rebuildPaneFromForm("接口配置");
+                    if (next == null || next.isEmpty()) {
+                        setStatus("接口已删除，现在没有接口，点添加接口重新加。");
+                    } else {
+                        String nextName = HistoryHelper.getApiLineName(ls.get(0));
+                        setStatus("接口已删除，已切到「"
+                                + (TextUtils.isEmpty(nextName) ? next : nextName)
+                                + "」，返回首页重新加载。");
+                    }
+                });
     }
 
     private List<Row> apiRows() {
@@ -2853,11 +4213,11 @@ public class SettingsActivity extends TvActivity {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setFocusable(true);
+        card.setFocusable(false);
         card.setElevation(0);
         card.setStateListAnimator(null);
         card.setClipChildren(true);
-        card.setBackground(cardBg(89, 14));
+        card.setBackground(directRowBg());
         card.setMinimumHeight(Ui.dp(this, 54));
         card.setPadding(0, Ui.dp(this, 8), Ui.dp(this, PAD_DP), Ui.dp(this, 8));
         if (!enabled) card.setAlpha(0.45f);
@@ -2887,15 +4247,39 @@ public class SettingsActivity extends TvActivity {
                 Ui.dp(this, 44), ViewGroup.LayoutParams.WRAP_CONTENT);
         vlp.leftMargin = Ui.dp(this, 10);
         card.addView(state, vlp);
-        card.setOnClickListener(v -> {
+        // 开关本身拿焦点，左右直接开关，不整行白底、不确认进层
+        Row swRow = new Row(title, checked ? "开" : "关", () -> {
             if (!enabled) { setStatus("需先启用 TMDB 集成。"); return; }
             toggle.run();
-        });
+        }).sw(checked);
+        RowTag swOwner = new RowTag(swRow);
+        SettingsDetailViews.SwitchView sw =
+                new SettingsDetailViews.SwitchView(this, checked, ACC);
+        swOwner.switchView = sw;
+        sw.setFocusable(true);
+        RowTag swTag = new RowTag(swRow);
+        swTag.kind = "switchCtl";
+        swTag.owner = swOwner;
+        sw.setTag(swTag);
+        sw.setOnClickListener(v -> swRow.click.run());
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 58), Ui.dp(this, 34));
+        swLp.leftMargin = Ui.dp(this, 10);
+        card.addView(sw, swLp);
+        card.setOnClickListener(v -> swRow.click.run());
+        java.util.List<TextView> tTexts = new ArrayList<>();
+        java.util.List<android.content.res.ColorStateList> tColors = new ArrayList<>();
+        collectRowTexts(card, tTexts, tColors);
+        for (int i = 0; i < tTexts.size(); i++) {
+            if (tColors.get(i) != null) tTexts.get(i).setTextColor(
+                    tColors.get(i).getColorForState(new int[0], Color.WHITE));
+            tTexts.get(i).setDuplicateParentStateEnabled(false);
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = Ui.dp(this, 8);
         paneArea.addView(card, lp);
-        rightRows.add(card);
+        rightRows.add(sw);
     }
 
     /** 深色输入框 + 右侧小按钮（显示/隐藏、清空），同页内嵌，不跳表单页。 */
@@ -2922,10 +4306,10 @@ public class SettingsActivity extends TvActivity {
         normal.setColor(pal[1]); // 深色 surfaceHigh，不填亮蓝
         normal.setCornerRadius(Ui.dp(this, 12));
         normal.setStroke(Ui.dp(this, 1), alphaColor(pal[2], 128));
-        GradientDrawable focused = new GradientDrawable();
+        GradientDrawable focused = Ui.focusDrawable();
         focused.setColor(pal[1]);
         focused.setCornerRadius(Ui.dp(this, 12));
-        focused.setStroke(Ui.dp(this, 2), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         android.graphics.drawable.StateListDrawable bg =
                 new android.graphics.drawable.StateListDrawable();
         bg.addState(new int[]{android.R.attr.state_focused}, focused);
@@ -2979,15 +4363,15 @@ public class SettingsActivity extends TvActivity {
             b.setTextSize(Ui.sp(this, 12));
             b.setGravity(Gravity.CENTER);
             b.setTextColor(rowTextColor(Color.WHITE));
-            GradientDrawable focused = new GradientDrawable();
-            focused.setColor(Color.WHITE);
+            GradientDrawable focused = Ui.focusDrawable();
+            focused.setColor(Ui.focusColor());
             focused.setCornerRadius(Ui.dp(this, 14));
-            focused.setStroke(Ui.dp(this, 1), Color.WHITE);
+            focused.setStroke(Ui.dp(this, 1), Ui.focusColor());
             GradientDrawable normal = new GradientDrawable();
-            normal.setColor(hit ? alphaColor(Ui.PINK, 70) : pal[1]);
+            normal.setColor(hit ? alphaColor(ACC, 70) : pal[1]);
             normal.setCornerRadius(Ui.dp(this, 14));
             normal.setStroke(Ui.dp(this, 1),
-                    hit ? Ui.PINK : alphaColor(pal[2], 128));
+                    hit ? ACC : alphaColor(pal[2], 128));
             android.graphics.drawable.StateListDrawable bg =
                     new android.graphics.drawable.StateListDrawable();
             bg.addState(new int[]{android.R.attr.state_focused}, focused);
@@ -3029,7 +4413,7 @@ public class SettingsActivity extends TvActivity {
         bar.setTag("tmdbSlider");
         bar.setMax(max - min);
         bar.setProgress(Math.max(min, Math.min(max, value)) - min);
-        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.PINK));
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(ACC));
         bar.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
         bar.setBackground(cardBg(89, 14));
         bar.setPadding(Ui.dp(this, PAD_DP), Ui.dp(this, 14),
@@ -3093,11 +4477,78 @@ public class SettingsActivity extends TvActivity {
         tmdbPreviewLogo = null;
         tmdbConfirmClearBtn = null;
         boolean integration = dTmdbIntegration;
-        LinearLayout tmdbHero = heroCard(0xFF0E7490);
-        heroHead(tmdbHero, "TMDB 概览", integration ? "集成已开启" : "集成未开启", 0xFF0891B2);
-        heroBig(tmdbHero, dTmdbToken.isEmpty() ? "还没填 Token" : "Token 已填写",
-                "海报、评分、演职员与横图刮削");
-        heroChips(tmdbHero, "刮削横图", "中文 Logo", "MDBList 评分", "豆瓣合并");
+        pvTitle("资料一块一块拼齐", dTmdbToken.isEmpty() ? "还没填令牌" : "已拼齐",
+                dTmdbToken.isEmpty() ? ACC : P_GREEN);
+        LinearLayout tmdbHero = new LinearLayout(this);
+        tmdbHero.setOrientation(LinearLayout.VERTICAL);
+        pvAdd(tmdbHero, 21);
+        // 四块拼图（定版图）：海报剧照/剧情简介/演职名单/评分信息，中间圆标。
+        // 高度跟着字走、不写死总高：旧版总高写死 238、下排再扣 16 间距，
+        // 下排天生矮 16，大字号时小字下半被裁（真机）。现在每行高度由
+        // 内容撑、行内两卡拉满等高，两行结构相同必然等高，字再大卡跟着长。
+        FrameLayout puzzle = new FrameLayout(this);
+        tmdbHero.addView(puzzle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout puRows = new LinearLayout(this);
+        puRows.setOrientation(LinearLayout.VERTICAL);
+        puzzle.addView(puRows, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        String[][][] puTiles = {
+                {{"海报剧照", "封面 · 横图 · 艺术字  ✓"}, {"剧情简介", "每集讲什么都有  ✓"}},
+                {{"演职名单", "谁演的 · 饰演谁  ✓"}, {"评分信息", "年份 · 类型 · 分数  ✓"}}};
+        int[][] puCols = {{0xFF403060, 0xFF26425C}, {0xFF583A2A, 0xFF2E4E3E}};
+        for (int r = 0; r < 2; r++) {
+            LinearLayout puRow = new LinearLayout(this);
+            puRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (r > 0) rowLp.topMargin = Ui.dp(this, 16);
+            puRows.addView(puRow, rowLp);
+            for (int c = 0; c < 2; c++) {
+                LinearLayout tile = new LinearLayout(this);
+                tile.setOrientation(LinearLayout.VERTICAL);
+                tile.setGravity(Gravity.CENTER_VERTICAL);
+                tile.setMinimumHeight(Ui.dp(this, 118));
+                tile.setPadding(Ui.dp(this, 26), Ui.dp(this, 20),
+                        Ui.dp(this, 26), Ui.dp(this, 20));
+                GradientDrawable tbg = new GradientDrawable();
+                tbg.setColor(puCols[r][c]);
+                tbg.setCornerRadius(Ui.dp(this, 17));
+                tbg.setStroke(Math.max(1, Ui.dp(this, 0.7f)), P_LINE);
+                tile.setBackground(tbg);
+                tile.addView(heroText(puTiles[r][c][0], 21, Color.WHITE, true));
+                TextView sub = heroText(puTiles[r][c][1], 14.5f, 0xFFD8DAE2, false);
+                LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                subLp.topMargin = Ui.dp(this, 8);
+                tile.addView(sub, subLp);
+                LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (c > 0) tLp.leftMargin = Ui.dp(this, 16);
+                puRow.addView(tile, tLp);
+            }
+        }
+        LinearLayout puCenter = new LinearLayout(this);
+        puCenter.setOrientation(LinearLayout.VERTICAL);
+        puCenter.setGravity(Gravity.CENTER);
+        GradientDrawable pcBg = new GradientDrawable();
+        pcBg.setShape(GradientDrawable.OVAL);
+        pcBg.setColor(P_PANEL);
+        pcBg.setStroke(Ui.dp(this, 2), ACC);
+        puCenter.setBackground(pcBg);
+        TextView pcName = heroText("TMDB", 19, Color.WHITE, true);
+        pcName.setGravity(Gravity.CENTER);
+        puCenter.addView(pcName);
+        TextView pcSub = heroText("资料库", 13, P_MUTED, false);
+        pcSub.setGravity(Gravity.CENTER);
+        puCenter.addView(pcSub);
+        FrameLayout.LayoutParams pcLp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 96), Ui.dp(this, 96), Gravity.CENTER);
+        puzzle.addView(puCenter, pcLp);
 
         tmdbGroup("功能", null, null);
         tmdbSwitch("启用 TMDB 集成", "视频详情页显示 TMDB 剧情、演员等信息",
@@ -3158,7 +4609,7 @@ public class SettingsActivity extends TvActivity {
             FrameLayout box = new FrameLayout(this);
             GradientDrawable boxBg = new GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[]{0xFF23262B, 0xFF0E1013}); // A 预览深色底
+                    new int[]{P_HERO, P_CARD}); // 预览底跟主题
             boxBg.setCornerRadius(Ui.dp(this, 12));
             box.setBackground(boxBg);
             String logoUrl = tmdbPreviewLogoUrl();
@@ -3178,8 +4629,8 @@ public class SettingsActivity extends TvActivity {
                 tmdbPreviewLogo = iv;
                 updateTmdbPreview();
                 try {
-                    com.bumptech.glide.Glide.with(this).load(logoUrl)
-                            .override(Ui.dp(this, 320), Ui.dp(this, 112)).fitCenter().into(iv);
+                    Ui.loadDirectImage(this, iv, logoUrl,
+                            Ui.dp(this, 320), Ui.dp(this, 112), null);
                 } catch (Throwable ignored) {}
             }
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
@@ -3558,6 +5009,14 @@ public class SettingsActivity extends TvActivity {
                 }));
             }
         }
+        boolean autoSkipSeg = Prefs.bool("tmdbSegmentMatchEnabled", false);
+        rows.add(new Row("自动跳片头片尾", onOff(autoSkipSeg), () -> {
+            boolean now = !Prefs.bool("tmdbSegmentMatchEnabled", false);
+            Hawk.put("tmdbSegmentMatchEnabled", now);
+            rebuildKeepFocus("播放设置");
+            setStatus(now ? "自动跳片头片尾已开：智能匹配和手动设的都到点自动跳"
+                    : "自动跳片头片尾已关：智能和手动设的都不自动跳");
+        }));
         boolean resume = Prefs.bool("mobile_resume_progress", true);
         rows.add(new Row("记忆播放进度", onOff(resume), () -> {
             Hawk.put("mobile_resume_progress", !resume);
@@ -3616,7 +5075,7 @@ public class SettingsActivity extends TvActivity {
                 "默认画面比例", "自动画中画", "小窗控制按钮", "小窗隐藏弹幕", "后台播放",
                 "与其他应用互斥", "耳机断开时暂停", "自动播放", "显示播放背景",
                 "自动播放下一集", "下一集预加载", "下一集预缓存", "预缓存网络",
-                "预缓存量", "无缝衔播", "记忆播放进度", "记忆播放倍速", "起播自动全屏",
+                "预缓存量", "无缝衔播", "自动跳片头片尾", "记忆播放进度", "记忆播放倍速", "起播自动全屏",
                 "移动网络提醒", "弹幕提示", "集号匹配规则",
                 "默认倍速", "快进快退步长", "长按倍速",
                 "历史记录条数", "清除观看历史", "清除全部收藏",
@@ -3791,7 +5250,11 @@ public class SettingsActivity extends TvActivity {
 
     private String normalizeLogvarUrl(String value) {
         if (value == null) return null;
-        String text = value.trim().replaceAll("/+$", "");
+        String text = value.trim();
+        // 只填域名也行：没写协议按 https 补，带不带尾斜杠下面统一去掉
+        if (text.startsWith("//")) text = "https:" + text;
+        else if (!text.isEmpty() && !text.contains("://")) text = "https://" + text;
+        text = text.replaceAll("/+$", "");
         if (text.endsWith("/87654321")) {
             text = text.substring(0, text.length() - "/87654321".length())
                     .replaceAll("/+$", "");
@@ -3814,11 +5277,109 @@ public class SettingsActivity extends TvActivity {
         Hawk.put(HawkConfig.DANMU_API, first == null ? "" : first.optString("url", ""));
     }
 
+    private int logvarTestSeq;
+    private String logvarTestingUrl;
+
+    /** LogVar 保存后自动真测试：照弹幕实际用法拼搜索请求（DanmakuApi 同款
+     *  根地址 + /api/v2/search/anime?keyword=），后台请求不卡界面、不抢焦点；
+     *  结果走 setStatus，挂 4 秒自己消失。切页/又存新地址时旧结果作废。 */
+    private void testLogvarAfterSave(String url) {
+        if (url.equals(logvarTestingUrl)) {
+            setStatus("已保存，正在测试弹幕地址…");
+            return; // 同一个地址正在测，不重复测
+        }
+        final int seq = ++logvarTestSeq;
+        logvarTestingUrl = url;
+        setStatus("已保存，正在测试弹幕地址…");
+        new Thread(() -> {
+            long start = System.currentTimeMillis();
+            String msg;
+            try {
+                String testUrl = url + "/api/v2/search/anime?keyword="
+                        + java.net.URLEncoder.encode("九重紫", "UTF-8");
+                okhttp3.Request request = new okhttp3.Request.Builder()
+                        .url(testUrl)
+                        .header("Cache-Control", "no-cache")
+                        .header("Pragma", "no-cache")
+                        .build();
+                okhttp3.OkHttpClient client =
+                        com.github.tvbox.osc.util.OkGoHelper.getDefaultClient();
+                if (client == null) client = com.github.catvod.net.OkHttp.client();
+                client = client.newBuilder()
+                        .callTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .build();
+                try (okhttp3.Response response = client.newCall(request).execute()) {
+                    long ms = System.currentTimeMillis() - start;
+                    if (!response.isSuccessful()) {
+                        msg = "弹幕地址不通：服务器返回错误码 HTTP " + response.code()
+                                + "，用了 " + ms + "ms。地址已保存。";
+                    } else {
+                        String body = response.body() == null ? "" : response.body().string();
+                        ms = System.currentTimeMillis() - start;
+                        msg = logvarTestResult(body, ms);
+                    }
+                }
+            } catch (Throwable e) {
+                long ms = System.currentTimeMillis() - start;
+                msg = logvarTestError(e, ms);
+            }
+            final String result = msg;
+            main.post(() -> {
+                if (seq != logvarTestSeq) return; // 已切走/存了新地址，旧结果作废
+                logvarTestingUrl = null;
+                if (isFinishing() || isDestroyed()) return;
+                setStatus(result);
+            });
+        }, "logvar-test").start();
+    }
+
+    private String logvarTestResult(String body, long ms) {
+        try {
+            JSONObject object = new JSONObject(body == null ? "" : body.trim());
+            if (object.has("success")) {
+                if (object.optBoolean("success")) {
+                    return "弹幕地址通：" + ms + "ms 返回，已保存。";
+                }
+                String err = object.optString("errorMessage", "").trim();
+                return "弹幕地址不通：服务返回错误"
+                        + (err.isEmpty() ? "" : "（" + err + "）")
+                        + "，用了 " + ms + "ms。地址已保存。";
+            }
+            if (object.optJSONArray("animes") != null
+                    || object.optJSONArray("anime") != null
+                    || object.optJSONArray("data") != null) {
+                return "弹幕地址通：" + ms + "ms 返回，已保存。";
+            }
+        } catch (Throwable ignored) {}
+        return "弹幕地址不通：返回内容不对，不像弹幕服务，用了 " + ms + "ms。地址已保存。";
+    }
+
+    private String logvarTestError(Throwable e, long ms) {
+        String tail = "，用了 " + ms + "ms。地址已保存。";
+        if (e instanceof java.net.SocketTimeoutException
+                || (e instanceof java.io.InterruptedIOException
+                && String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT).contains("timeout"))) {
+            return "弹幕地址不通：测试超时没返回，检查地址和网络" + tail;
+        }
+        if (e instanceof java.net.UnknownHostException) {
+            return "弹幕地址不通：连不上，域名解析不了" + tail;
+        }
+        if (e instanceof javax.net.ssl.SSLException) {
+            return "弹幕地址不通：连不上，证书或加密连接有问题" + tail;
+        }
+        if (e instanceof java.net.ConnectException) {
+            return "弹幕地址不通：连不上服务器" + tail;
+        }
+        String detail = e.getMessage();
+        if (TextUtils.isEmpty(detail)) detail = e.getClass().getSimpleName();
+        return "弹幕地址不通：" + detail + tail;
+    }
+
     private void showLogvarEdit(int idx) {
         JSONArray sources = logvarSources();
         JSONObject existing = idx >= 0 ? sources.optJSONObject(idx) : null;
         showForm(new String[]{"名称（选填）",
-                        "LogVar 服务根地址 https://example.com（保留密钥等路径，不要填完整请求链接）"},
+                        "LogVar 服务根地址 example.com（只填域名也行，保留密钥等路径，不要填完整请求链接）"},
                 new String[]{existing == null ? "" : existing.optString("name"),
                         existing == null ? "" : existing.optString("url")},
                 existing == null ? new String[]{"保存", "取消"}
@@ -3830,6 +5391,8 @@ public class SettingsActivity extends TvActivity {
                                 if (i != idx) next.put(sources.get(i));
                             }
                             saveLogvarSources(next);
+                            logvarTestSeq++; // 删除不测，正在测的旧结果也作废
+                            logvarTestingUrl = null;
                             backToRightList();
                             setStatus("LogVar 地址已删除。");
                             return;
@@ -3837,7 +5400,7 @@ public class SettingsActivity extends TvActivity {
                         if (!"0".equals(r[0])) { backToRightList(); return; }
                         String url = normalizeLogvarUrl(r[2]);
                         if (url == null) {
-                            setStatus("请填写有效的 http:// 或 https:// 服务根地址");
+                            setStatus("请填写有效的服务根地址，如 https://example.com");
                             return;
                         }
                         for (int i = 0; i < sources.length(); i++) {
@@ -3856,7 +5419,7 @@ public class SettingsActivity extends TvActivity {
                         if (existing == null) sources.put(entry);
                         saveLogvarSources(sources);
                         backToRightList();
-                        setStatus("LogVar 地址已保存，自动匹配使用列表第一个。");
+                        testLogvarAfterSave(url);
                     } catch (Throwable e) {
                         setStatus("保存失败：" + e.getMessage());
                     }
@@ -4393,13 +5956,13 @@ public class SettingsActivity extends TvActivity {
             try {
                 msg = job.run();
                 Ui.applyTheme();
-                markChanged();
             } catch (Throwable e) {
                 msg = "失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
             }
             String m = msg;
             main.post(() -> {
                 if (isDestroyed()) return;
+                markChanged(); // 只能在主线程改界面状态，后台改会把右边弄空白卡死
                 if (mode == MODE_FORM) backToRightList(); else buildRight("备份与同步");
                 setStatus(m);
             });
@@ -5139,6 +6702,45 @@ public class SettingsActivity extends TvActivity {
         lastDivider = null;
         rightRows.clear();
         addStorageOverview(cats, total, other, free, devTotal, reclaimable);
+        // 定版四分类卡：真实分类大小，点卡确认清理（受保护只提示）
+        LinearLayout catRow = new LinearLayout(this);
+        catRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams catRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        catRowLp.topMargin = Ui.dp(this, 21);
+        area.addView(catRow, catRowLp);
+        int catShown = 0;
+        for (CacheCat cat : cats) {
+            if (catShown >= 4) break;
+            catShown++;
+            LinearLayout tile = new LinearLayout(this);
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setGravity(Gravity.CENTER);
+            tile.setPadding(Ui.dp(this, 12), Ui.dp(this, 14),
+                    Ui.dp(this, 12), Ui.dp(this, 14));
+            tile.setFocusable(true); tile.setElevation(0); tile.setStateListAnimator(null);
+            tile.setBackground(cardBg(89, 15));
+            RowTag ctag = new RowTag(null);
+            ctag.kind = "h:cacheCat:4:" + (catShown - 1); tile.setTag(ctag);
+            tile.addView(rowText(cacheShort(cat.name), 17, Color.WHITE, true));
+            tile.addView(rowText(fmtSize(cat.bytes), 20, cacheColor(cat.name), true));
+            tile.addView(rowText(cat.protectedCat ? "留着" : "清掉", 14,
+                    cat.protectedCat ? P_FAINT : P_GREEN, true));
+            final CacheCat fc = cat;
+            tile.setOnClickListener(v -> {
+                if (fc.protectedCat) setStatus(fc.name + "属于你的内容，不会被清理带走。");
+                else if ("TMDB 资料".equals(fc.name)) confirmTmdbClean(fc);
+                else confirm("清理「" + fc.name + "」" + fmtSize(fc.bytes)
+                        + "？下次使用会重新下载。", "确认清理", () -> cleanCategory(fc));
+            });
+            pvFocusTexts(tile);
+            rightRows.add(tile);
+            LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (catShown > 1) tileLp.leftMargin = Ui.dp(this, 16);
+            catRow.addView(tile, tileLp);
+        }
+        pvNote("确认键改清或留，勾好再清");
         // 智能清理 / 自选清理双钮（照 A：主钮权重1.3 高50 + 次钮权重1 间距10）
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -5607,6 +7209,113 @@ public class SettingsActivity extends TvActivity {
         return name;
     }
     /** 环图：静态 Canvas 分段弧，照 A StorageDonut 136dp/描边13/中心总量。 */
+    /** 备份保险箱转盘（定版图，静态绘制零动画）：有备份中心绿勾。 */
+    private class VaultDialView extends View {
+        private final boolean has;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        VaultDialView(boolean has) { super(SettingsActivity.this); this.has = has; }
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            float r = Math.min(cx, cy) * 0.92f;
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setColor(0xFF2E2E3A); paint.setStrokeWidth(r * 0.10f);
+            cv.drawCircle(cx, cy, r * 0.88f, paint);
+            paint.setColor(0xFF3A3A48); paint.setStrokeWidth(r * 0.045f);
+            for (int i = 0; i < 12; i++) {
+                double a = Math.toRadians(i * 30);
+                cv.drawLine(cx + (float) Math.cos(a) * r * 0.72f,
+                        cy + (float) Math.sin(a) * r * 0.72f,
+                        cx + (float) Math.cos(a) * r * 0.80f,
+                        cy + (float) Math.sin(a) * r * 0.80f, paint);
+            }
+            paint.setColor(0xFF55555F); paint.setStrokeWidth(r * 0.09f);
+            for (int i = 0; i < 3; i++) {
+                double a = Math.toRadians(-90 + i * 120);
+                cv.drawLine(cx, cy, cx + (float) Math.cos(a) * r * 0.62f,
+                        cy + (float) Math.sin(a) * r * 0.62f, paint);
+                paint.setStyle(android.graphics.Paint.Style.FILL);
+                cv.drawCircle(cx + (float) Math.cos(a) * r * 0.62f,
+                        cy + (float) Math.sin(a) * r * 0.62f, r * 0.09f, paint);
+                paint.setStyle(android.graphics.Paint.Style.STROKE);
+            }
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            paint.setColor(0xFF17171F);
+            cv.drawCircle(cx, cy, r * 0.30f, paint);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setColor(has ? 0xFF35D6A5 : 0xFF55555F);
+            paint.setStrokeWidth(r * 0.07f);
+            if (has) {
+                android.graphics.Path ck = new android.graphics.Path();
+                ck.moveTo(cx - r * 0.16f, cy);
+                ck.lineTo(cx - r * 0.04f, cy + r * 0.13f);
+                ck.lineTo(cx + r * 0.18f, cy - r * 0.14f);
+                cv.drawPath(ck, paint);
+            } else {
+                cv.drawLine(cx - r * 0.12f, cy, cx + r * 0.12f, cy, paint);
+            }
+        }
+    }
+
+    /** 存储天平（定版图，静态绘制）：左现在总量、右清完剩余，横梁按可释放比例倾斜。 */
+    private class BalanceView extends View {
+        private final long total, remain;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint tp =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        BalanceView(long total, long remain) {
+            super(SettingsActivity.this); this.total = total; this.remain = remain;
+        }
+        @Override protected void onDraw(android.graphics.Canvas cv) {
+            float w = getWidth(), h = getHeight();
+            float cx = w / 2f;
+            float beamY = h * 0.30f;
+            float half = w * 0.34f;
+            float tilt = total > 0
+                    ? Math.min(1f, (total - remain) / (float) total) * h * 0.10f : 0;
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setColor(0xFF55555F);
+            paint.setStrokeWidth(Ui.dp(SettingsActivity.this, 3));
+            cv.drawLine(cx - half, beamY + tilt, cx + half, beamY - tilt, paint);
+            cv.drawLine(cx, beamY, cx, h * 0.82f, paint);
+            cv.drawLine(cx - w * 0.10f, h * 0.86f, cx + w * 0.10f, h * 0.86f, paint);
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            paint.setColor(0xFF8E8E99);
+            cv.drawCircle(cx, beamY, Ui.dp(SettingsActivity.this, 5), paint);
+            drawPan(cv, cx - half, beamY + tilt, fmtSize(total), "现在", 0xFFFF8A3D);
+            drawPan(cv, cx + half, beamY - tilt, fmtSize(remain), "清完剩余", 0xFF35D6A5);
+        }
+        private void drawPan(android.graphics.Canvas cv, float x, float y,
+                             String big, String label, int color) {
+            float drop = getHeight() * 0.16f;
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setColor(0xFF55555F);
+            paint.setStrokeWidth(Ui.dp(SettingsActivity.this, 1.5f));
+            float pw = getWidth() * 0.11f;
+            cv.drawLine(x, y, x - pw, y + drop, paint);
+            cv.drawLine(x, y, x + pw, y + drop, paint);
+            android.graphics.Path pan = new android.graphics.Path();
+            pan.moveTo(x - pw, y + drop);
+            pan.quadTo(x, y + drop + getHeight() * 0.10f, x + pw, y + drop);
+            paint.setColor(color);
+            paint.setStrokeWidth(Ui.dp(SettingsActivity.this, 3));
+            cv.drawPath(pan, paint);
+            tp.setTextAlign(android.graphics.Paint.Align.CENTER);
+            tp.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            tp.setTextSize(Ui.sp(SettingsActivity.this, 20));
+            tp.setColor(Color.WHITE);
+            cv.drawText(big, x, y + drop + getHeight() * 0.24f, tp);
+            tp.setTypeface(android.graphics.Typeface.DEFAULT);
+            tp.setTextSize(Ui.sp(SettingsActivity.this, 11.5f));
+            tp.setColor(0xFF9A9AA6);
+            cv.drawText(label, x, y + drop + getHeight() * 0.24f
+                    + Ui.dp(SettingsActivity.this, 18), tp);
+        }
+    }
+
     private class DonutView extends View {
         private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Paint tp=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
@@ -5670,9 +7379,20 @@ public class SettingsActivity extends TvActivity {
     private void addStorageOverview(java.util.List<CacheCat> cats,long total,long other,
             long free,long devTotal,long reclaimable){
         LinearLayout card=heroCard(0xFF0E7490);
-        heroHead(card,"存储概览", reclaimable>0?"可释放 "+fmtSize(reclaimable):"状态良好",0xFF0891B2);
-        TextView scan=heroText("扫描于 刚刚",11,0xFFD6EAF8,false);
-        card.addView(scan);
+        
+        BalanceView balance=new BalanceView(total, Math.max(0,total-reclaimable));
+        LinearLayout.LayoutParams balLp=new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,Ui.dp(this,260));
+        balLp.topMargin=Ui.dp(this,6); card.addView(balance,balLp);
+        TextView balNote=heroText(reclaimable>0
+                ?"清掉 "+fmtSize(reclaimable)+" · 收藏和历史不动"
+                :"没有可释放的过期缓存，收藏和历史不动",17,Color.WHITE,true);
+        balNote.setGravity(Gravity.CENTER);
+        card.addView(balNote);
+        TextView scan=heroText("扫描于 刚刚",11,0xFF9A9AA6,false);
+        LinearLayout.LayoutParams scanLp=new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT);
+        scanLp.topMargin=Ui.dp(this,10); card.addView(scan,scanLp);
         LinearLayout mid=new LinearLayout(this);
         mid.setOrientation(LinearLayout.HORIZONTAL); mid.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams midLp=new LinearLayout.LayoutParams(
@@ -6097,13 +7817,21 @@ public class SettingsActivity extends TvActivity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         String[] labels = {"筛选关键词", "复制日志", "分享", "删除这份日志", "返回列表"};
+        // 五颗一排等高、单行字不裁：旧版左右内边距 27dp 太宽，
+        // 长标签（筛选/删除）被挤成两行、比其他高一截不齐。
+        logScroll.setId(View.generateViewId());
+        Button[] logBtns = new Button[labels.length];
         for (int i = 0; i < labels.length; i++) {
             final int bi = i;
             Button b = Ui.capsule(this, labels[i]);
-            b.setPadding(Ui.dp(this, PAD_DP), Ui.dp(this, 10), Ui.dp(this, PAD_DP), Ui.dp(this, 10));
+            logBtns[i] = b;
+            b.setId(View.generateViewId());
+            b.setSingleLine(true);
+            b.setTextSize(Ui.sp(this, 13.5f));
+            b.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
             b.setMinWidth(0);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    0, Ui.dp(this, 46), 1f);
             if (i > 0) lp.leftMargin = Ui.dp(this, 10);
             row.addView(b, lp);
             formButtons.add(b);
@@ -6135,6 +7863,15 @@ public class SettingsActivity extends TvActivity {
                     backToRightList();
                 }
             });
+        }
+        // 焦点四向：左右同排走、上回日志区、下停原地不乱跳
+        for (int i = 0; i < logBtns.length; i++) {
+            logBtns[i].setNextFocusLeftId(
+                    logBtns[Math.max(0, i - 1)].getId());
+            logBtns[i].setNextFocusRightId(
+                    logBtns[Math.min(logBtns.length - 1, i + 1)].getId());
+            logBtns[i].setNextFocusUpId(logScroll.getId());
+            logBtns[i].setNextFocusDownId(logBtns[i].getId());
         }
         row.setClipChildren(true);
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
@@ -6209,15 +7946,15 @@ public class SettingsActivity extends TvActivity {
     // ------------------------------------------------------------ 更新日志 / 免责声明 / 关于
     private List<Row> changelogRows() {
         List<Row> rows = new ArrayList<>();
-        rows.add(new Row("v" + appVersionName() + " 原生版", "2026-12-26", null));
+        rows.add(new Row("v" + appVersionName() + " 原生版", "2026-12-28", null));
         String[] items = {
-                "界面全部原生 View 重写：首页/直播/短剧/搜索/收藏/历史/设置",
-                "焦点原生机制：白框只圈图、上下严格同列、面板封顶、从哪进回哪",
-                "搜索搬原版整套：拼音键盘/联想/热搜/多站源并发/长按封面搜站源",
-                "直播照现版三栏：分组/频道/节目单/全屏抽屉",
-                "短剧照现版剧场搬，原生保流畅",
-                "设置 15 项照现版搬：接口/直播/短剧归类/TMDB/播放/弹幕/主题/备份/缓存/日志等",
-                "尺寸自适应：1280×720 设计稿等比缩放，大小电视同布局",
+                "详情页新布局改名剧场版，经典版可切回",
+                "应用内更新，有新版弹窗，用户自愿更新不自动下载",
+                "设置页15项全部重做，能直接选的选上直接生效",
+                "主题全局生效，焦点框白框粉框可选全局统一",
+                "首页大海报图字一起出，刮削图落盘缓存，蓝块退源图",
+                "首页分类筛选可展开收起",
+                "弹幕预览卡缩小，LogVar在卡下边，保存自动测试通不通",
         };
         for (String s : items) rows.add(new Row("· " + s, "", null));
         return rows;
@@ -6251,19 +7988,17 @@ public class SettingsActivity extends TvActivity {
         } catch (Throwable ignored) {}
         rows.add(new Row("FeiPlay", "面向电视的媒体播放器 · 基于 Koreplay 二次开发", null));
         rows.add(new Row("版本", version + "（" + code + "）", null));
+        rows.add(new Row("检查更新", "查 GitHub 最新版，有新版再决定更不更新 ›",
+                () -> AppUpdater.check(this, true)));
         rows.add(new Row("包名", getPackageName(), null));
-        rows.add(new Row("项目主页", "github.com/wentuo121/FeiPlay-TV/tree/feiplay-tv ›",
-                () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/tree/feiplay-tv")));
+        rows.add(new Row("项目主页", "github.com/wentuo121/FeiPlay-TV/releases ›",
+                () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/releases")));
         rows.add(new Row("上游项目", "github.com/ingriddaleusag-dotcom/Koreplay ›",
                 () -> openUrl("https://github.com/ingriddaleusag-dotcom/Koreplay")));
-        rows.add(new Row("官网", "ingriddaleusag-dotcom.github.io/Koreplay-site ›",
-                () -> openUrl("https://ingriddaleusag-dotcom.github.io/Koreplay-site")));
         rows.add(new Row("开源协议", "AGPL-3.0 · 协议全文 ›",
                 () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/blob/feiplay-tv/LICENSE")));
         rows.add(new Row("版权与来源声明", "NOTICE ›",
                 () -> openUrl("https://github.com/wentuo121/FeiPlay-TV/blob/feiplay-tv/NOTICE")));
-        rows.add(new Row("千星开源公开信", "重新拆封阅读致同行者的一封信 ›",
-                () -> setStatus("公开信正文原生版还没搬，内容在原版「关于」里。")));
         rows.add(new Row("分发须知",
                 "保留版权与署名，按协议提供完整对应源码、标注修改并履行同许可义务。"
                         + "修改版提供远程网络交互时，须按协议向用户提供源码。"
@@ -6890,13 +8625,13 @@ public class SettingsActivity extends TvActivity {
                             backToRightList();
                             setStatus(pick == 0
                                     ? "经典：原有的控件布局，下次打开播放器生效。"
-                                    : "影院：中央大播放键 + 上下集，全宽进度条，下次打开播放器生效。");
+                                    : "影院：无底框悬浮胶囊 + 全宽进度条，下次打开播放器生效。");
                         })).choices(new String[]{"经典", "影院"}, controlStyle == 1 ? 1 : 0, pick -> {
                             Hawk.put("mobile_player_style", pick);
                             
                             setStatus(pick == 0
                                     ? "经典：原有的控件布局，下次打开播放器生效。"
-                                    : "影院：中央大播放键 + 上下集，全宽进度条，下次打开播放器生效。");
+                                    : "影院：无底框悬浮胶囊 + 全宽进度条，下次打开播放器生效。");
                         }));
         boolean ffmpegFirst = Prefs.bool(HawkConfig.EXO_FFMPEG_AUDIO, false);
         rows.add(new Row("FFmpeg 音频解码优先", onOff(ffmpegFirst), () -> {
@@ -7315,8 +9050,51 @@ public class SettingsActivity extends TvActivity {
         } catch (Throwable ignored) {}
     }
 
+    /** 焦点样式选上直接生效：写 themeConfig.focusStyle 并重建本页，
+     *  焦点回原行，框色当场变；其他页新建控件走 Ui.focusColor()。 */
+    private void applyFocusStyle(int pick) {
+        putThemeValue("focusStyle", pick == 1 ? "PINK" : "WHITE");
+        Ui.applyTheme();
+        markChanged();
+        int keep = rightRows.indexOf(getCurrentFocus());
+        buildRight("主题与外观");
+        if (keep >= 0 && keep < rightRows.size()) {
+            rightRows.get(keep).requestFocus();
+            scrollRightTo(rightRows.get(keep));
+        }
+        if (getWindow() != null) Ui.invalidateTree(getWindow().getDecorView());
+        setStatus("焦点样式：" + (pick == 1 ? "粉框" : "白框") + "，已生效。");
+    }
+
     private List<Row> themeExtraRows() {
         List<Row> rows = new ArrayList<>();
+        boolean playerBg = Prefs.bool("mobile_player_bg", true);
+        rows.add(new Row("播放背景", onOff(playerBg), () -> {
+            boolean now = !Prefs.bool("mobile_player_bg", true);
+            Hawk.put("mobile_player_bg", now);
+            rebuildKeepFocus("主题与外观");
+            setStatus(now ? "播放背景已开：封面垫在播放页底下"
+                    : "播放背景已关：播放页纯黑底");
+        }));
+        boolean homeClock = Prefs.bool("mobile_home_clock", true);
+        rows.add(new Row("首页时钟", onOff(homeClock), () -> {
+            boolean now = !Prefs.bool("mobile_home_clock", true);
+            Hawk.put("mobile_home_clock", now);
+            markChangedExternal();
+            rebuildKeepFocus("主题与外观");
+            setStatus(now ? "首页时钟已开：右上角时间胶囊显示"
+                    : "首页时钟已关：右上角时间胶囊隐藏，返回首页生效");
+        }));
+        boolean focusPink = "PINK".equals(Prefs.themeField("focusStyle", "WHITE"));
+        rows.add(new Row("焦点样式", (focusPink ? "粉框" : "白框") + " ›", () ->
+                showChoice("焦点样式", new String[]{"白框", "粉框"},
+                        focusPink ? 1 : 0, pick -> {
+                            applyFocusStyle(pick);
+                            backToRightList();
+                        })).choices(new String[]{"白框", "粉框"}, focusPink ? 1 : 0,
+                        this::applyFocusStyle));
+        // 焦点样式行值显当前选项（pv 行右值/下边行共用）
+        rows.get(rows.size() - 1).choiceIdx = focusPink ? 1 : 0;
         String layout = Prefs.themeField("homeLayout", "POSTER_WALL");
         int layoutIdx = 0;
         for (int i = 0; i < Prefs.HOME_LAYOUTS.length; i++) {
@@ -7336,18 +9114,18 @@ public class SettingsActivity extends TvActivity {
                     setStatus("首页布局：" + Prefs.HOME_LAYOUT_NAMES[pick] + "，返回首页生效。");
                 }));
         boolean cinemaDetail = Prefs.bool("detail_layout_cinema", true);
-        rows.add(new Row("详情样式", (cinemaDetail ? "上下影院" : "经典版") + " ›", () ->
-                showChoice("详情样式", new String[]{"上下影院", "经典版"},
+        rows.add(new Row("详情样式", (cinemaDetail ? "剧场版" : "经典版") + " ›", () ->
+                showChoice("详情样式", new String[]{"剧场版", "经典版"},
                         cinemaDetail ? 0 : 1, pick -> {
                             Hawk.put("detail_layout_cinema", pick == 0);
                             markChangedExternal();
                             backToRightList();
-                            setStatus("详情样式：" + (pick == 0 ? "上下影院" : "经典版")
+                            setStatus("详情样式：" + (pick == 0 ? "剧场版" : "经典版")
                                     + "，下次进详情生效；详情页操作行也能直接切。");
-                        })).choices(new String[]{"上下影院", "经典版"}, cinemaDetail ? 0 : 1, pick -> {
+                        })).choices(new String[]{"剧场版", "经典版"}, cinemaDetail ? 0 : 1, pick -> {
                     Hawk.put("detail_layout_cinema", pick == 0);
                     markChangedExternal();
-                    setStatus("详情样式：" + (pick == 0 ? "上下影院" : "经典版")
+                    setStatus("详情样式：" + (pick == 0 ? "剧场版" : "经典版")
                             + "，下次进详情生效；详情页操作行也能直接切。");
                 }));
         String fontScale = Prefs.themeField("fontScale", "NORMAL");
@@ -7600,6 +9378,10 @@ public class SettingsActivity extends TvActivity {
                 row.sec("播放行为").icon("衔", 0xFF22C55E)
                         .subtitle("尾帧直连下一集首帧，需开自动播放下一集");
                 break;
+            case "自动跳片头片尾":
+                row.sec("播放行为").icon("跳", 0xFFEC4899)
+                        .subtitle("与 TMDB「智能匹配片头片尾」同一个开关");
+                break;
             case "记忆播放进度":
                 row.sec("播放行为").icon("忆", 0xFF3B82F6);
                 break;
@@ -7650,8 +9432,90 @@ public class SettingsActivity extends TvActivity {
     // ------------------------------------------------------------ 短剧源归类（内嵌搜索+统计+勾选）
     // 照 A ShortDramaSourceAssignments：搜索框内嵌、统计三格、自动/手动分区、
     // 手动勾选框、自动对勾；搜索只重建分区容器保输入焦点，每区渲染上限防卡。
+    private int shortHeadCount = 2;
     private void buildShortDramaPane() {
-        addPaneHero("短剧源归类");
+        pvTitle("哪些源进短剧页", "自动归类中", ACC);
+        // 定版卡片墙：前6个真实站源，选中白卡粉勾，点卡加入/取消
+        try {
+            List<SourceBean> all = ApiConfig.get().getSourceBeanList();
+            List<String> manual0 = Prefs.shortDramaManualKeys();
+            if (all != null && !all.isEmpty()) {
+                int shown = 0;
+                for (int start = 0; start < Math.min(6, all.size()); start += 3) {
+                    LinearLayout crow = new LinearLayout(this);
+                    crow.setOrientation(LinearLayout.HORIZONTAL);
+                    for (int i = start; i < Math.min(start + 3, Math.min(6, all.size())); i++) {
+                        SourceBean b = all.get(i);
+                        boolean on = autoShort(b) || manual0.contains(b.getKey());
+                        LinearLayout tile = new LinearLayout(this);
+                        tile.setOrientation(LinearLayout.VERTICAL);
+                        tile.setFocusable(true); tile.setElevation(0);
+                        tile.setStateListAnimator(null);
+                        GradientDrawable bg = new GradientDrawable();
+                        bg.setColor(on ? Color.WHITE : P_CARD);
+                        bg.setCornerRadius(Ui.dp(this, 16));
+                        bg.setStroke(Math.max(1, Ui.dp(this, 0.7f)), P_LINE);
+                        GradientDrawable fg = Ui.focusDrawable();
+                        fg.setColor(Ui.focusColor());
+                        fg.setCornerRadius(Ui.dp(this, 16));
+                        android.graphics.drawable.StateListDrawable sd =
+                                new android.graphics.drawable.StateListDrawable();
+                        sd.addState(new int[]{android.R.attr.state_focused}, fg);
+                        sd.addState(new int[]{}, bg);
+                        tile.setBackground(sd);
+                        tile.setPadding(Ui.dp(this, 19), Ui.dp(this, 16),
+                                Ui.dp(this, 19), Ui.dp(this, 14));
+                        RowTag tag = new RowTag(null);
+                        tag.kind = "h:shortCard:3:" + (i % 3); tile.setTag(tag);
+                        TextView nm = heroText(b.getName(), 19,
+                                on ? 0xFF101115 : Color.WHITE, true);
+                        nm.setSingleLine(true);
+                        nm.setEllipsize(TextUtils.TruncateAt.END);
+                        tile.addView(nm);
+                        TextView subTv2 = heroText(on ? "已收进短剧页  ✓" : "留在首页  ＋",
+                                14, on ? 0xFF5A5E6A : P_MUTED, false);
+                        tile.addView(subTv2);
+                        // 聚焦底变白/粉时字必须变深，不然白底白字看不见（真机）
+                        tile.setOnFocusChangeListener((v, f) -> {
+                            nm.setTextColor(f || on ? 0xFF101115 : Color.WHITE);
+                            subTv2.setTextColor(f || on ? 0xFF454A57 : P_MUTED);
+                        });
+                        tile.setOnClickListener(v -> {
+                            if (autoShort(b)) {
+                                Hawk.put(Prefs.shortDramaScoped("selected"), b.getKey());
+                                setStatus("已设为当前短剧源：" + b.getName());
+                            } else {
+                                List<String> keys = new ArrayList<>(Prefs.shortDramaManualKeys());
+                                if (keys.contains(b.getKey())) keys.remove(b.getKey());
+                                else {
+                                    keys.add(b.getKey());
+                                    Hawk.put(Prefs.shortDramaScoped("selected"), b.getKey());
+                                }
+                                Hawk.put(Prefs.shortDramaScoped("assignments"),
+                                        new ArrayList<>(keys));
+                                setStatus(keys.contains(b.getKey())
+                                        ? "已手动归类：" + b.getName()
+                                        : "已取消手动归类：" + b.getName());
+                            }
+                            markChangedKeepCurrent();
+                            int keep = rightRows.indexOf(v);
+                            buildRight("短剧源归类");
+                            if (keep >= 0 && keep < rightRows.size()) {
+                                rightRows.get(keep).requestFocus();
+                                scrollRightTo(rightRows.get(keep));
+                            }
+                        });
+                        rightRows.add(tile);
+                        LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(0,
+                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                        if (i > start) tileLp.leftMargin = Ui.dp(this, 16);
+                        crow.addView(tile, tileLp);
+                        shown++;
+                    }
+                    pvAdd(crow, start == 0 ? 21 : 16);
+                }
+            }
+        } catch (Throwable ignored) {}
         LinearLayout searchRow = new LinearLayout(this);
         searchRow.setOrientation(LinearLayout.HORIZONTAL);
         searchRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -7723,7 +9587,7 @@ public class SettingsActivity extends TvActivity {
             cell.setBackground(solidBg(palette()[0], 16, alphaColor(palette()[2], 60)));
             cell.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
                     Ui.dp(this, 14), Ui.dp(this, 12));
-            TextView value = Ui.text(this, "0", 24, i == 0 ? Ui.PINK : Ui.TEXT);
+            TextView value = Ui.text(this, "0", 24, i == 0 ? ACC : Ui.TEXT);
             value.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             cell.addView(value);
             cell.addView(Ui.text(this, labels[i], 12, palette()[3]));
@@ -7733,6 +9597,7 @@ public class SettingsActivity extends TvActivity {
             if (i > 0) cellLp.leftMargin = Ui.dp(this, 10);
             stats.addView(cell, cellLp);
         }
+        shortHeadCount = rightRows.size();
         shortSections = new LinearLayout(this);
         shortSections.setOrientation(LinearLayout.VERTICAL);
         paneArea.addView(shortSections, new LinearLayout.LayoutParams(
@@ -7747,10 +9612,8 @@ public class SettingsActivity extends TvActivity {
         int keepFocus = rightRows.indexOf(getCurrentFocus());
         // 保留搜索行两个焦点件，其余行随分区重建
         List<View> head = new ArrayList<>();
-        if (rightRows.size() >= 2) {
-            head.add(rightRows.get(0));
-            head.add(rightRows.get(1));
-        }
+        for (int i = 0; i < Math.min(shortHeadCount, rightRows.size()); i++)
+            head.add(rightRows.get(i));
         LinearLayout savedPane = paneArea;
         LinearLayout savedGroup = currentGroup;
         String savedSection = currentSection;
@@ -7816,7 +9679,7 @@ public class SettingsActivity extends TvActivity {
         lastDivider = savedDivider;
         PaneCache c = paneCache.get("短剧源归类");
         if (c != null && c.area == savedPane) c.rows = new ArrayList<>(rightRows);
-        if (!firstBuild && keepFocus >= 2 && keepFocus < rightRows.size()
+        if (!firstBuild && keepFocus >= shortHeadCount && keepFocus < rightRows.size()
                 && getCurrentFocus() != shortSearchInput) {
             rightRows.get(keepFocus).requestFocus();
             scrollRightTo(rightRows.get(keepFocus));
@@ -7882,6 +9745,27 @@ public class SettingsActivity extends TvActivity {
     // ------------------------------------------------------------ 弹幕外观（色池/渐变/字体实样）
     // 照 A DanmakuStyleEditor：配色三选、保留彩色开关、随机色池圆32+预设chip、
     // 渐变块64×28+方向chip、字体实样行、描边样式chip；取色器 SV170+色相22+HEX。
+
+    /** LogVar 弹幕地址整组先从 rows 摘出，pvPane 建完预览卡后紧跟卡下边插入
+     *  （Koh 10:05 定：预览卡最上边、LogVar 在卡下边，不埋回最下边）。
+     *  添加地址行 + 尚未添加提示/已添加地址列表整组一起走。 */
+    private List<Row> extractLogvarRows(List<Row> rows) {
+        List<Row> logvar = new ArrayList<>();
+        for (int i = 0; i < rows.size(); i++) {
+            if ("LogVar 弹幕地址".equals(rows.get(i).title.trim())) {
+                logvar.add(rows.remove(i));
+                // 紧跟其后的就是尚未添加提示或已添加地址行（标题带全角空格前缀）
+                while (i < rows.size()
+                        && (rows.get(i).title.startsWith("　")
+                        || "尚未添加 LogVar 地址".equals(rows.get(i).title.trim()))) {
+                    logvar.add(rows.remove(i));
+                }
+                break;
+            }
+        }
+        return logvar;
+    }
+
     private void buildDanmakuPane(List<Row> rows) {
         java.util.Map<String, Row> byTitle = new java.util.HashMap<>();
         for (Row r : rows) byTitle.put(cleanTitle(r.title), r);
@@ -7917,9 +9801,7 @@ public class SettingsActivity extends TvActivity {
             addDanmakuRow(byTitle, t, "特效弹幕", "效", 0xFFF59E0B, null);
         }
         addDanmakuRow(byTitle, "恢复特效默认", "特效弹幕", "恢", 0xFF64748B, null);
-        // 服务
-        addDanmakuRow(byTitle, "LogVar 弹幕地址", "弹幕服务", "L", 0xFF3B82F6, null);
-        addDanmakuRow(byTitle, "尚未添加 LogVar 地址", "弹幕服务", "L", 0xFF64748B, null);
+        // LogVar 整组已插在预览卡下边（extractLogvarRows），这里只剩剩余行
         for (Row r : rows) {
             String t = cleanTitle(r.title);
             if (r.section == null && !byTitle.containsValue(r)) {
@@ -7968,10 +9850,10 @@ public class SettingsActivity extends TvActivity {
         v.setFocusable(true);
         v.setElevation(0);
         v.setStateListAnimator(null);
-        GradientDrawable focused = new GradientDrawable();
+        GradientDrawable focused = Ui.focusDrawable();
         focused.setColor(color);
         focused.setCornerRadius(Ui.dp(this, 999));
-        focused.setStroke(Ui.dp(this, 3), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(color);
         normal.setCornerRadius(Ui.dp(this, 999));
@@ -8092,7 +9974,7 @@ public class SettingsActivity extends TvActivity {
             chip.setBackground(chipBg(current));
             chip.setTextColor(new android.content.res.ColorStateList(
                     new int[][]{{android.R.attr.state_focused}, {}},
-                    new int[]{0xFF141433, current ? Ui.PINK : palette()[3]}));
+                    new int[]{0xFF141433, current ? ACC : palette()[3]}));
             RowTag tag = new RowTag(null);
             tag.kind = "h:colorPreset:4:" + i;
             chip.setTag(tag);
@@ -8119,10 +10001,9 @@ public class SettingsActivity extends TvActivity {
         v.setFocusable(true);
         v.setElevation(0);
         v.setStateListAnimator(null);
-        GradientDrawable focused = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT, stops);
+        GradientDrawable focused = Ui.focusGradient(stops);
         focused.setCornerRadius(Ui.dp(this, 8));
-        focused.setStroke(Ui.dp(this, 3), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT, stops);
         normal.setCornerRadius(Ui.dp(this, 8));
@@ -8201,7 +10082,7 @@ public class SettingsActivity extends TvActivity {
                 rightRows.add(block);
             }
         }
-        TextView restore = Ui.text(this, "恢复默认渐变", 12, Ui.PINK);
+        TextView restore = Ui.text(this, "恢复默认渐变", 12, ACC);
         restore.setFocusable(true);
         restore.setPadding(Ui.dp(this, 4), Ui.dp(this, 6),
                 Ui.dp(this, 4), Ui.dp(this, 6));
@@ -8357,7 +10238,7 @@ public class SettingsActivity extends TvActivity {
         TextView sample = Ui.text(this, "这是一条弹幕", 16, initial);
         sample.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         sample.setGravity(Gravity.CENTER);
-        sample.setBackground(solidBg(0xFF1F2430, 10, 0));
+        sample.setBackground(solidBg(P_CARD, 10, 0));
         sample.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
         LinearLayout.LayoutParams sampleLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -8470,7 +10351,7 @@ public class SettingsActivity extends TvActivity {
             preview.setTextSize(Ui.sp(this, 22));
             preview.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             preview.setGravity(Gravity.CENTER);
-            preview.setBackground(solidBg(0xFF1F2430, 12, 0));
+            preview.setBackground(solidBg(P_CARD, 12, 0));
             preview.post(() -> {
                 if (preview.getWidth() > 0) {
                     preview.getPaint().setShader(new android.graphics.LinearGradient(
@@ -8721,10 +10602,10 @@ public class SettingsActivity extends TvActivity {
         card.setStateListAnimator(null);
         card.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
                 Ui.dp(this, 16), Ui.dp(this, 16));
-        GradientDrawable focused = new GradientDrawable();
+        GradientDrawable focused = Ui.focusDrawable();
         focused.setColor(c[0]);
         focused.setCornerRadius(Ui.dp(this, 16));
-        focused.setStroke(Ui.dp(this, 3), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(c[0]);
         normal.setCornerRadius(Ui.dp(this, 16));
@@ -8789,10 +10670,10 @@ public class SettingsActivity extends TvActivity {
         liveLp.leftMargin = Ui.dp(this, 10);
         mini.addView(live, liveLp);
         View focusCard = new View(this);
-        GradientDrawable fc = new GradientDrawable();
+        GradientDrawable fc = Ui.focusDrawable();
         fc.setColor(c[2]);
         fc.setCornerRadius(Ui.dp(this, 8));
-        fc.setStroke(Math.max(1, Ui.dp(this, 2.5f)), Color.WHITE);
+        fc.setStroke(Math.max(1, Ui.dp(this, 2.5f)), Ui.focusColor());
         focusCard.setBackground(fc);
         LinearLayout.LayoutParams fcLp = new LinearLayout.LayoutParams(
                 Ui.dp(this, 52), Ui.dp(this, 34));
@@ -8810,10 +10691,10 @@ public class SettingsActivity extends TvActivity {
         card.setStateListAnimator(null);
         card.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
                 Ui.dp(this, 16), Ui.dp(this, 16));
-        GradientDrawable focused = new GradientDrawable();
+        GradientDrawable focused = Ui.focusDrawable();
         focused.setColor(pal[0]);
         focused.setCornerRadius(Ui.dp(this, 16));
-        focused.setStroke(Ui.dp(this, 3), Color.WHITE);
+        focused.setStroke(Ui.dp(this, 2), Ui.focusColor());
         GradientDrawable normal = new GradientDrawable();
         normal.setColor(pal[0]);
         normal.setCornerRadius(Ui.dp(this, 16));
@@ -8927,8 +10808,8 @@ public class SettingsActivity extends TvActivity {
             connect.setStateListAnimator(null);
             connect.setPadding(Ui.dp(this, 20), Ui.dp(this, 8),
                     Ui.dp(this, 20), Ui.dp(this, 8));
-            GradientDrawable cf = new GradientDrawable();
-            cf.setColor(Color.WHITE);
+            GradientDrawable cf = Ui.focusDrawable();
+            cf.setColor(Ui.focusColor());
             cf.setCornerRadius(Ui.dp(this, 999));
             GradientDrawable cn = new GradientDrawable();
             cn.setColor(0xFFED1C24);
@@ -9182,59 +11063,163 @@ public class SettingsActivity extends TvActivity {
     // 照 A ChangelogScreen：日期胶囊 primary14% + 条数、点10、竖线2、文14/20、
     // hash 等宽11。数据用现有 changelogRows 内容重组，不编造新版本。
     private void buildChangelogPane(List<Row> rows) {
-        String date = null;
-        List<Row> items = new ArrayList<>();
+        // 定版票据：内容只按原有 changelogRows 数据渲染，不加新版本条目
+        String date = "";
+        String verTitle = "v" + appVersionName() + " 原生版";
+        List<String> items = new ArrayList<>();
         for (Row r : rows) {
             String t = r.title.trim();
             if (t.startsWith("v") && t.contains("原生版")) {
-                date = r.value;
+                verTitle = t; date = r.value;
             } else if (t.startsWith("· ")) {
-                items.add(r);
-            } else if (t.equals("原版更新记录")) {
-                flushTimeline(date, items);
-                items.clear();
-                addText(r.value, 13, palette()[3]);
-            } else if (t.contains("次更新")) {
-                date = t;
+                items.add(t.substring(2).trim());
             }
         }
-        flushTimeline(date, items);
-        endGroup();
-    }
-
-    private void flushTimeline(String date, List<Row> items) {
-        if (date == null || items.isEmpty()) return;
-        LinearLayout head = new LinearLayout(this);
-        head.setOrientation(LinearLayout.HORIZONTAL);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView pill = heroText(date, 12, Ui.PINK, true);
-        pill.setPadding(Ui.dp(this, 10), Ui.dp(this, 3),
-                Ui.dp(this, 10), Ui.dp(this, 3));
-        pill.setBackground(solidBg(alphaColor(Ui.PINK, 36), 999, 0));
-        head.addView(pill);
-        TextView count = Ui.text(this, items.size() + " 条", 12, palette()[3]);
-        LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(
+        LinearLayout ticket = new LinearLayout(this);
+        ticket.setOrientation(LinearLayout.HORIZONTAL);
+        ticket.setElevation(0);
+        ticket.setStateListAnimator(null);
+        GradientDrawable tbg = new GradientDrawable();
+        tbg.setColor(0xFFEEECE6);
+        tbg.setCornerRadius(Ui.dp(this, 19));
+        ticket.setBackground(tbg);
+        ticket.setPadding(Ui.dp(this, 28), Ui.dp(this, 22),
+                Ui.dp(this, 28), Ui.dp(this, 22));
+        // 左票根
+        LinearLayout stub = new LinearLayout(this);
+        stub.setOrientation(LinearLayout.VERTICAL);
+        stub.setGravity(Gravity.CENTER_VERTICAL);
+        TextView stubName = heroText("FeiPlay", 29, 0xFF1C1D22, true);
+        stubName.setTypeface(android.graphics.Typeface.create(
+                android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD_ITALIC));
+        stub.addView(stubName);
+        // 定版左票根：v1.6.3 大字一行，下边「当前版本」小字；
+        // 原生版+日期并到小字行，不挤大字行
+        String verShort = verTitle.replace(" 原生版", "").trim();
+        TextView stubVer = heroText(verShort, 36, 0xFF1C1D22, true);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        countLp.leftMargin = Ui.dp(this, 8);
-        head.addView(count, countLp);
-        LinearLayout.LayoutParams headLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        headLp.topMargin = Ui.dp(this, 16);
-        headLp.bottomMargin = Ui.dp(this, 4);
-        paneArea.addView(head, headLp);
+        svLp.topMargin = Ui.dp(this, 8); stub.addView(stubVer, svLp);
+        stub.addView(heroText("当前版本 · 原生版"
+                + (date.isEmpty() ? "" : " · " + date), 12, 0xFF8A8171, false));
+        TextView stubCur = heroText("已是最新版", 16, Color.WHITE, true);
+        stubCur.setPadding(Ui.dp(this, 10), Ui.dp(this, 3),
+                Ui.dp(this, 10), Ui.dp(this, 3));
+        GradientDrawable curBg = new GradientDrawable();
+        curBg.setColor(0xFF1C1D22); curBg.setCornerRadius(Ui.dp(this, 999));
+        stubCur.setBackground(curBg);
+        LinearLayout.LayoutParams curLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        curLp.topMargin = Ui.dp(this, 10); stub.addView(stubCur, curLp);
+        ticket.addView(stub, new LinearLayout.LayoutParams(
+                Ui.dp(this, 232), ViewGroup.LayoutParams.MATCH_PARENT));
+        // 打孔线
+        TextView holes = heroText("●\n●\n●\n●\n●\n●\n●\n●\n●\n●", 9, 0xFF1C1D22, false);
+        holes.setLineSpacing(0, 2.1f);
+        holes.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams holesLp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 24), ViewGroup.LayoutParams.MATCH_PARENT);
+        holesLp.leftMargin = Ui.dp(this, 14);
+        holesLp.rightMargin = Ui.dp(this, 14);
+        ticket.addView(holes, holesLp);
+        // 右条目
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setGravity(Gravity.CENTER_VERTICAL);
+        // 定版右条目是 5 条短句；真实数据 7 条长句，字号行距收
+        // 到整卡一屏装下（旧版 19 号+24 间距，卡高过右栏下边
+        // 被剪、按钮贴底）。黑圆白勾+条间分隔线照定版。
         for (int i = 0; i < items.size(); i++) {
-            Row src = items.get(i);
-            Row row = new Row(src.title.substring(2).trim(), src.value, null)
-                    .kind(ROW_TIMELINE);
-            row.badge = i == items.size() - 1;
-            addRow(row);
+            if (i > 0) {
+                View div = new View(this);
+                div.setBackgroundColor(0xFFD8D2C4);
+                LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 0.8f)));
+                divLp.topMargin = Ui.dp(this, 11);
+                divLp.bottomMargin = Ui.dp(this, 11);
+                divLp.leftMargin = Ui.dp(this, 30);
+                list.addView(div, divLp);
+            }
+            LinearLayout ir = new LinearLayout(this);
+            ir.setOrientation(LinearLayout.HORIZONTAL);
+            TextView check = heroText("✓", 11, Color.WHITE, true);
+            check.setGravity(Gravity.CENTER);
+            GradientDrawable checkBg = new GradientDrawable();
+            checkBg.setColor(0xFF1C1D22);
+            checkBg.setCornerRadius(Ui.dp(this, 999));
+            check.setBackground(checkBg);
+            ir.addView(check, new LinearLayout.LayoutParams(
+                    Ui.dp(this, 20), Ui.dp(this, 20)));
+            TextView it = heroText(items.get(i), 15, 0xFF26272C, true);
+            it.setLineSpacing(0, 1.3f);
+            LinearLayout.LayoutParams itLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            itLp.leftMargin = Ui.dp(this, 10); ir.addView(it, itLp);
+            list.addView(ir, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        ticket.addView(list, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        paneArea.addView(ticket, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        pvBtnPair("检查更新", () -> AppUpdater.check(this, true),
+                "有新版提醒我", () -> AppUpdater.check(this, true), "updBtn");
     }
 
     // ------------------------------------------------------------ 免责声明（条款卡）
     // 照 A DisclaimerViews：卡圆角16、图标盒32色14%底、编号11+标题14、正文12.5/19、
     // 页脚注卡 accent8%底。文案与 disclaimerRows 一致。
     private void buildDisclaimerPane(List<Row> rows) {
+        // 定版：使用前看清三件事，工具/接口/数据三横排卡，条文在下全保留
+        TextView dTitle = Ui.text(this, "使用前看清三件事", 24, Color.WHITE);
+        dTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams dtLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dtLp.bottomMargin = Ui.dp(this, 12);
+        paneArea.addView(dTitle, dtLp);
+        LinearLayout three = new LinearLayout(this);
+        three.setOrientation(LinearLayout.HORIZONTAL);
+        paneArea.addView(three, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        String[][] cards = {
+                {"工具", "只播放浏览\n不存内容"},
+                {"接口", "自己填写\n来源自负"},
+                {"数据", "只存本机\n不上传"},
+        };
+        for (int i = 0; i < cards.length; i++) {
+            LinearLayout tile = new LinearLayout(this);
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setGravity(Gravity.CENTER);
+            tile.setBackground(solidBg(P_CARD, 19, i == 1 ? ACC : P_LINE));
+            tile.setPadding(Ui.dp(this, 20), Ui.dp(this, 20),
+                    Ui.dp(this, 20), Ui.dp(this, 20));
+            TextView cdIcon = heroText(new String[]{"盾","链","锁"}[i], 22, ACC, true);
+            cdIcon.setGravity(Gravity.CENTER);
+            GradientDrawable cdBg = new GradientDrawable();
+            cdBg.setColor(P_CHIP); cdBg.setCornerRadius(Ui.dp(this, 999));
+            cdIcon.setBackground(cdBg);
+            LinearLayout.LayoutParams cdIconLp = new LinearLayout.LayoutParams(Ui.dp(this,56), Ui.dp(this,56));
+            cdIconLp.gravity = Gravity.CENTER_HORIZONTAL;
+            tile.addView(cdIcon, cdIconLp);
+            TextView cdTitle = heroText(cards[i][0], 23, Color.WHITE, true);
+            cdTitle.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams cdTitleLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cdTitleLp.topMargin = Ui.dp(this, 16);
+            tile.addView(cdTitle, cdTitleLp);
+            TextView cd = heroText(cards[i][1], 16, P_MUTED, false);
+            cd.setGravity(Gravity.CENTER);
+            cd.setLineSpacing(0, 1.4f);
+            LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            cdLp.topMargin = Ui.dp(this, 12); tile.addView(cd, cdLp);
+            LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i > 0) tileLp.leftMargin = Ui.dp(this, 16);
+            three.addView(tile, tileLp);
+        }
         String[] icons = {"禁", "源", "责", "锁", "盾", "协", "信"};
         int[] colors = {0xFF64748B, 0xFF3B82F6, 0xFFF97316, 0xFF8B5CF6,
                 0xFF14B8A6, 0xFFEC4899, 0xFFA16207};
@@ -9247,8 +11232,8 @@ public class SettingsActivity extends TvActivity {
                     foot.setGravity(Gravity.CENTER_VERTICAL);
                     foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
                             Ui.dp(this, 14), Ui.dp(this, 12));
-                    foot.setBackground(solidBg(alphaColor(Ui.PINK, 20), 14, 0));
-                    foot.addView(iconTile("✓", Ui.PINK, 18),
+                    foot.setBackground(solidBg(alphaColor(ACC, 20), 14, 0));
+                    foot.addView(iconTile("✓", ACC, 18),
                             new LinearLayout.LayoutParams(
                                     Ui.dp(this, 18), Ui.dp(this, 18)));
                     TextView tv = Ui.text(this, r.title, 12.5f, Ui.TEXT);
@@ -9287,8 +11272,36 @@ public class SettingsActivity extends TvActivity {
 
     // ------------------------------------------------------------ 关于（链接组卡+协议卡）
     // 照 A AboutDialog：链接组圆角18、图标块32、分隔线、协议卡+AGPL徽章+双chip、
-    // 三条 hint、© 居中。千星公开信正文未搬，点按明说不摆设。
+    // 三条 hint、© 居中。
     private void buildAboutPane(List<Row> rows) {
+        // 定版：大号首页同款字标英雄卡，版本胶囊读真实版本
+        LinearLayout aboutHero = heroCard(0xFF0E7490);
+        aboutHero.setGravity(Gravity.CENTER_HORIZONTAL);
+        aboutHero.setPadding(Ui.dp(this, 27), Ui.dp(this, 30),
+                Ui.dp(this, 27), Ui.dp(this, 26));
+        // 大字标按比例真画，不缩放小图：缩放会溢出被剪、压住下边版本字（真机）
+        View wm = Ui.wordmark(this, 2.4f);
+        LinearLayout.LayoutParams wmLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        wmLp.gravity = Gravity.CENTER_HORIZONTAL;
+        aboutHero.addView(wm, wmLp);
+        TextView aboutSub = heroText("电视原生版 · " + appVersionName(), 16, P_MUTED, false);
+        aboutSub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams asLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        asLp.topMargin = Ui.dp(this, 6); aboutHero.addView(aboutSub, asLp);
+        LinearLayout aboutChips = new LinearLayout(this);
+        aboutChips.setOrientation(LinearLayout.HORIZONTAL);
+        aboutChips.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams acLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        acLp.topMargin = Ui.dp(this, 12); aboutHero.addView(aboutChips, acLp);
+        aboutChips.addView(heroChip("● 已是最新版", P_GREEN));
+        TextView agpl = heroChip("AGPL-3.0 开源", P_GREEN);
+        LinearLayout.LayoutParams agplLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        agplLp.leftMargin = Ui.dp(this, 8); aboutChips.addView(agpl, agplLp);
         java.util.Map<String, Row> byTitle = new java.util.HashMap<>();
         for (Row r : rows) byTitle.put(cleanTitle(r.title), r);
         Row version = byTitle.get("版本");
@@ -9297,6 +11310,11 @@ public class SettingsActivity extends TvActivity {
             addRow(new Row("版本", version.value, null)
                     .sec("版本信息").icon("版", 0xFF3B82F6));
         }
+        Row checkUpdate = byTitle.get("检查更新");
+        if (checkUpdate != null) {
+            addRow(new Row("检查更新", "有新版再决定更不更新", checkUpdate.click)
+                    .sec("版本信息").icon("新", 0xFF22C55E));
+        }
         if (pkg != null) {
             addRow(new Row("包名", pkg.value, () -> {
                 copyText("包名", pkg.value);
@@ -9304,10 +11322,8 @@ public class SettingsActivity extends TvActivity {
             }).sec("版本信息").icon("包", 0xFF64748B));
         }
         String[][] links = {
+                {"项目主页", "wentuo121/FeiPlay-TV · 源码、下载与更新日志", "码", "0xFF6366F1"},
                 {"上游项目", "ingriddaleusag-dotcom/Koreplay", "上", "0xFF14B8A6"},
-                {"项目主页", "源码、下载与更新日志", "码", "0xFF6366F1"},
-                {"官网", "ingriddaleusag-dotcom.github.io/Koreplay-site", "官", "0xFF06B6D4"},
-                {"千星开源公开信", "重新拆封阅读致同行者的一封信", "信", "0xFFF59E0B"},
         };
         for (String[] link : links) {
             Row src = byTitle.get(link[0]);
@@ -9378,7 +11394,7 @@ public class SettingsActivity extends TvActivity {
                     .icon(t.substring(0, 1), 0xFF64748B));
         }
         endGroup();
-        TextView copyright = Ui.text(this, "© 2026 wentuo121", 11,
+        TextView copyright = Ui.text(this, "© wentuo121 · 基于 Koreplay 二次开发\n内容来自你自己填写的接口", 14,
                 alphaColor(palette()[3], 179));
         copyright.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
@@ -9425,35 +11441,58 @@ public class SettingsActivity extends TvActivity {
             total += f.length();
             if (f.getName().startsWith("crash_")) crashCount++;
         }
-        // 状态条
-        int tint = crashCount > 0 ? 0xFFEF4444 : 0xFF22C55E;
-        LinearLayout status = new LinearLayout(this);
-        status.setOrientation(LinearLayout.HORIZONTAL);
-        status.setGravity(Gravity.CENTER_VERTICAL);
-        status.setPadding(Ui.dp(this, 14), Ui.dp(this, 14),
-                Ui.dp(this, 14), Ui.dp(this, 14));
-        status.setBackground(solidBg(alphaColor(tint, 26), 16,
-                alphaColor(tint, 56)));
-        status.addView(iconTile(crashCount > 0 ? "!" : "盾", tint, 38),
-                new LinearLayout.LayoutParams(Ui.dp(this, 38), Ui.dp(this, 38)));
-        LinearLayout statusTexts = new LinearLayout(this);
-        statusTexts.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        stLp.leftMargin = Ui.dp(this, 14);
-        status.addView(statusTexts, stLp);
-        TextView statusTitle = Ui.text(this, crashCount > 0
-                ? "发现 " + crashCount + " 次崩溃记录" : "运行稳定", 16, Ui.TEXT);
-        statusTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-        statusTexts.addView(statusTitle);
-        statusTexts.addView(Ui.text(this,
-                logs.size() + " 份日志 · " + fmtSize(total)
-                        + "，只保存在这台设备上", 12, palette()[3]));
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+        // 健康仪表四卡（定版图）：接口/直播/弹幕/崩溃，状态读真实配置与日志
+        TextView healthTitle = Ui.text(this, "最近记录", 19, Color.WHITE);
+        healthTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams htLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.topMargin = Ui.dp(this, 8);
-        statusLp.bottomMargin = Ui.dp(this, 4);
-        area.addView(status, statusLp);
+        htLp.topMargin = Ui.dp(this, 2);
+        htLp.bottomMargin = Ui.dp(this, 10);
+        area.addView(healthTitle, htLp);
+        LinearLayout healthRow = new LinearLayout(this);
+        healthRow.setOrientation(LinearLayout.HORIZONTAL);
+        area.addView(healthRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        boolean apiOk = !Prefs.str(HawkConfig.API_URL, "").isEmpty();
+        int liveN = 0;
+        try { liveN = liveConfigs().length(); } catch (Throwable ignored) {}
+        boolean danmuOn = Prefs.bool(HawkConfig.DANMU_OPEN, true);
+        String[][] health = {
+                {"接口", apiOk ? "已连接" : "未连接"},
+                {"直播", liveN > 0 ? "已添加" : "接口自带"},
+                {"弹幕", danmuOn ? "已开启" : "已关闭"},
+                {"崩溃", crashCount > 0 ? crashCount + " 次" : "无记录"},
+        };
+        boolean[] healthOk = {apiOk, true, danmuOn, crashCount == 0};
+        for (int i = 0; i < health.length; i++) {
+            LinearLayout tile = new LinearLayout(this);
+            tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setPadding(Ui.dp(this,18), Ui.dp(this,16), Ui.dp(this,18), Ui.dp(this,16));
+            tile.setBackground(solidBg(P_CARD, 16, P_LINE));
+            tile.addView(heroText((healthOk[i] ? "● " : "● ") + health[i][0], 15,
+                    healthOk[i] ? P_GREEN : 0xFFFFBE5A, false));
+            TextView hn = heroText(health[i][1], 24, Color.WHITE, true);
+            LinearLayout.LayoutParams hnLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hnLp.topMargin = Ui.dp(this, 4); tile.addView(hn, hnLp);
+            tile.addView(heroText(new String[]{"站源加载","频道与节目单","连接状态","崩溃记录"}[i], 13, P_MUTED, false));
+            LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            if (i > 0) tileLp.leftMargin = Ui.dp(this, 16);
+            healthRow.addView(tile, tileLp);
+        }
+        TextView logSum = Ui.text(this,
+                logs.size() + " 份日志 · " + fmtSize(total) + "，只保存在这台设备上",
+                12, palette()[3]);
+        LinearLayout.LayoutParams logSumLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        logSumLp.topMargin = Ui.dp(this, 10);
+        logSumLp.bottomMargin = Ui.dp(this, 4);
+        area.addView(logSum, logSumLp);
+        pvBtnPair("导出日志", this::exportLogs,
+                "重新诊断", () -> buildRight("日志与诊断"), "logBtn");
+        pvNote("日志里没账号密码，可以直接发出来排查");
         // 崩溃日志组
         boolean anyCrash = false;
         for (File f : logs) {
@@ -9557,7 +11596,22 @@ public class SettingsActivity extends TvActivity {
     }
 
 
+    /** 落点解析：目标是选项胶囊行时落当前选中那颗，不落第一颗。 */
+    private int landingIndex(int i) {
+        if (i < 0 || i >= rightRows.size()) return i;
+        RowTag raw = rawTag(rightRows.get(i));
+        if (raw != null && raw.chipIdx >= 0 && raw.owner != null
+                && raw.owner.row != null && raw.owner.row.choiceIdx >= 0
+                && raw.owner.row.choiceIdx < raw.owner.chipViews.size()) {
+            int idx = rightRows.indexOf(
+                    raw.owner.chipViews.get(raw.owner.row.choiceIdx));
+            if (idx >= 0) return idx;
+        }
+        return i;
+    }
+
     private void focusRight(int i) {
+        i = landingIndex(i);
         if (i < 0 || i >= rightRows.size()) return;
         rightRows.get(i).requestFocus();
         if (i == 0) rightScroll.scrollTo(0, 0); // 首行上方概览卡露全，不切顶
@@ -9598,6 +11652,11 @@ public class SettingsActivity extends TvActivity {
 
         if (mode == MODE_LEFT) {
             int i = leftRows.indexOf(cur);
+            if (i < 0 && dir) { // 焦点丢了：落回当前左项，不吞键卡死
+                leftRows.get(currentIndex).requestFocus();
+                scrollLeftTo(leftRows.get(currentIndex));
+                return true;
+            }
             if (i >= 0) {
                 if (code == KeyEvent.KEYCODE_DPAD_UP) {
                     if (i > 0) { leftRows.get(i - 1).requestFocus(); scrollLeftTo(leftRows.get(i - 1)); }
@@ -9616,14 +11675,49 @@ public class SettingsActivity extends TvActivity {
 
         if (mode == MODE_RIGHT) {
             int i = rightRows.indexOf(cur);
+            if (i < 0 && dir) { // 焦点丢了（重建删了控件）：左键回左栏，其余落右栏首件
+                if (code == KeyEvent.KEYCODE_DPAD_LEFT || rightRows.isEmpty()) backToLeft();
+                else focusRight(0);
+                return true;
+            }
             if (i >= 0) {
                 RowTag tag = rowTag(cur);
                 Row row = tag == null ? null : tag.row;
                 String kind = tagKind(cur);
                 String[] h = kind != null && kind.startsWith("h:")
                         ? kind.split(":") : null;
-                // 页内分段 chip：左右循环选段就地生效（照 A 分段选择），
-                // 首项左键回左栏、末项右键停；确认键仍开单选子界面兜底
+                // 选项胶囊本身拿焦点：左右移到哪颗哪颗生效，最左再左回左栏，
+                // 上下跳相邻行（落对方选中胶囊/控件），不整行焦点、不确认进层
+                RowTag raw = rawTag(cur);
+                if (raw != null && raw.chipIdx >= 0 && raw.owner != null && dir) {
+                    if (code == KeyEvent.KEYCODE_DPAD_LEFT
+                            || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                        int next = raw.chipIdx
+                                + (code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
+                        if (next < 0) { backToLeft(); return true; }
+                        if (next < raw.owner.chipViews.size()) {
+                            View chip = raw.owner.chipViews.get(next);
+                            chip.requestFocus();
+                            scrollRightTo(chip);
+                            applyChoice(raw.owner, next);
+                        }
+                        return true;
+                    }
+                    int step = code == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
+                    int j = i + step;
+                    while (j >= 0 && j < rightRows.size()) {
+                        RowTag jr = rawTag(rightRows.get(j));
+                        if (jr == null || jr.owner != raw.owner) break;
+                        j += step;
+                    }
+                    if (j >= 0 && j < rightRows.size()) {
+                        focusRight(step < 0 ? hGroupStart(j) : j);
+                    } else if (step < 0) {
+                        rightScroll.scrollTo(0, 0);
+                    }
+                    return true;
+                }
+                // 预览滑杆式单选行：左右选档就地生效，首档左键回左栏
                 if (row != null && row.choices != null
                         && (code == KeyEvent.KEYCODE_DPAD_LEFT
                                 || code == KeyEvent.KEYCODE_DPAD_RIGHT)) {
@@ -9634,6 +11728,10 @@ public class SettingsActivity extends TvActivity {
                         row.choiceIdx = next;
                         if (row.choicePick != null) row.choicePick.accept(next);
                         refreshChips(tag);
+                        if (tag.valueTv != null) tag.valueTv.setText(row.choices[next]);
+                        if (tag.shareView != null && row.choices.length > 1)
+                            tag.shareView.setShare(Math.max(0.02f,
+                                    (float) next / (row.choices.length - 1)));
                         markChangedKeepCurrent();
                     }
                     return true;
