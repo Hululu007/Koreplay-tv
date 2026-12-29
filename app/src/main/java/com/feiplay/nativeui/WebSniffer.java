@@ -58,7 +58,8 @@ import java.util.regex.Pattern;
  * 候选地址过配置规则（WebSniffRules：hosts/regex/exclude/script/click、
  * 旧版 host/rule/filter、ads）与内置媒体识别（扩展名/DefaultConfig），
  * 源爬虫声明 manualVideoCheck 时以源 isVideoFormat 为准。
- * 子播放器页（player.*https://…）再开子 WebView 深挖（上限 5 个）。
+ * 子播放器页（player.*https://…）再开子 WebView 深挖（上限 5 个，
+ * 32 位轻量档 2 个、超时减半，见 TIMEOUT_MS/MAX_CHILDREN）。
  * Cloudflare 验证：前台起播弹验证窗让用户完成（暂停超时），
  * 后台预载直接放弃该候选。成功/失败/超时/取消都销毁全部 WebView。
  * 与 A 的一处差异：不做 Range 字节 MIME 探测，避免烧掉一次性签名页地址，
@@ -84,14 +85,41 @@ final class WebSniffer {
         }
     }
 
-    private static final long TIMEOUT_MS = 20_000L;
+    // 32 位轻量档嗅探降档：单候选超时 10 秒（64 位 20 秒不变），
+    // 子播放器页最多再开 2 个 WebView（主+2=3 个同时，64 位主+5=6）。
+    // 每个 WebView 都是整套渲染进程内存，32 位堆里 6 个并存太重；
+    // 候选链顺序/规则判定不变，只是深挖面窄一点、放弃快一点。
+    private static final long TIMEOUT_MS = Ui.lite32() ? 10_000L : 20_000L;
+    private static final int MAX_CHILDREN = Ui.lite32() ? 2 : 5;
     private static final Set<Session> ACTIVE =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
+    // 32 位全局封顶：同时最多 2 条嗅探链、4 个 WebView（主+子合计）。
+    // 旧版每条链各开各的，详情+预载+换源叠起来 WebView 无上限，
+    // 每个都是整套渲染进程，32 位堆直接被吃满。64 位不封（照旧）。
+    private static final int MAX_ACTIVE_SESSIONS_LITE = 2;
+    private static final int MAX_BROWSERS_LITE = 4;
+    private static final java.util.concurrent.atomic.AtomicInteger BROWSER_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    /** 验证窗全局只许一个（主线程读写）：多会话各弹一个叠在一起，
+     *  焦点在哪个窗都说不清。后来者排队等，有界不无限等。 */
+    private static Session challengeOwner;
+    /** 验证窗总时限：旧版弹窗一开超时就摘掉，用户不点取消就无限挂着，
+     *  WebView 和会话永远不回收。2 分钟没完成判失败走下一候选。 */
+    private static final long CHALLENGE_LIMIT_MS = 120_000L;
+    private static final long CHALLENGE_WAIT_MS = 60_000L;
 
     private WebSniffer() {}
 
-    /** 依次试候选（默认解析在前由调用方排），任一成功即返回，全失败回最后错误。 */
-    static void sniffCandidates(Activity activity, List<Candidate> candidates,
+    /** 单次嗅探链的取消句柄：只摘自己这一轮，不误伤别的请求。 */
+    private static final class Chain {
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        volatile Session current;
+        long waitDeadline = 0; // 32 位全局封顶时排队等空位的截止时刻
+    }
+
+    /** 依次试候选（默认解析在前由调用方排），任一成功即返回，全失败回最后错误。
+     *  返回取消动作：取消后整条候选链停住、不再回调（调用方已作废这一轮）。 */
+    static Runnable sniffCandidates(Activity activity, List<Candidate> candidates,
                                 String sourceKey, boolean interactive, Callback cb) {
         List<Candidate> list = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -100,16 +128,24 @@ final class WebSniffer {
             if (seen.add(c.url)) list.add(c);
             if (list.size() >= 4) break;
         }
+        Chain chain = new Chain();
+        Runnable cancel = () -> {
+            if (!chain.cancelled.compareAndSet(false, true)) return;
+            Session s = chain.current;
+            if (s != null) s.cancel();
+        };
         if (list.isEmpty()) {
             cb.onResult(null, null, "没有可嗅探的网页地址");
-            return;
+            return cancel;
         }
-        sniffAt(activity, list, 0, sourceKey, interactive, cb, "网页嗅探没找到视频");
+        sniffAt(chain, activity, list, 0, sourceKey, interactive, cb, "网页嗅探没找到视频");
+        return cancel;
     }
 
-    private static void sniffAt(Activity activity, List<Candidate> list, int idx,
-                                String sourceKey, boolean interactive,
+    private static void sniffAt(Chain chain, Activity activity, List<Candidate> list,
+                                int idx, String sourceKey, boolean interactive,
                                 Callback cb, String lastError) {
+        if (chain.cancelled.get()) return;
         if (idx >= list.size()) {
             cb.onResult(null, null, lastError);
             return;
@@ -118,13 +154,30 @@ final class WebSniffer {
             cb.onResult(null, null, "页面已关闭，嗅探取消");
             return;
         }
+        // 32 位全局封顶：活跃链满了先排队等（最多等一条链的超时），
+        // 不硬开新 WebView 叠内存；等不到就报忙，调用方走直连/换源。
+        if (Ui.lite32() && ACTIVE.size() >= MAX_ACTIVE_SESSIONS_LITE) {
+            long now = SystemClock.uptimeMillis();
+            if (chain.waitDeadline == 0) chain.waitDeadline = now + TIMEOUT_MS;
+            if (now < chain.waitDeadline) {
+                new Handler(Looper.getMainLooper()).postDelayed(
+                        () -> sniffAt(chain, activity, list, idx, sourceKey,
+                                interactive, cb, lastError), 500);
+                return;
+            }
+            cb.onResult(null, null, "网页嗅探忙，请稍后重试");
+            return;
+        }
+        chain.waitDeadline = 0;
         Candidate c = list.get(idx);
         Session session = new Session(activity, sourceKey, c.click, interactive,
                 (url, headers, error) -> {
+                    if (chain.cancelled.get()) return;
                     if (url != null) cb.onResult(url, headers, null);
-                    else sniffAt(activity, list, idx + 1, sourceKey, interactive,
-                            cb, error == null ? lastError : error);
+                    else sniffAt(chain, activity, list, idx + 1, sourceKey,
+                            interactive, cb, error == null ? lastError : error);
                 });
+        chain.current = session;
         ACTIVE.add(session);
         session.start(c.url, c.headers);
     }
@@ -150,6 +203,8 @@ final class WebSniffer {
         boolean closed = false;
         AlertDialog dialog;
         Runnable automationCancel;
+        long challengeWaitSince = 0;
+        boolean challengeRetryScheduled = false;
 
         Browser(WebView view, String initialUrl, Map<String, String> headers,
                 boolean detect) {
@@ -182,6 +237,12 @@ final class WebSniffer {
         private volatile Spider spider;
         private volatile boolean spiderLoaded = false;
         private String sourceClick = "";
+        private Browser pendingChallenge; // 本会话已有验证窗时排队的第二个
+        private long challengeDeadlineAt = 0;
+        private final Runnable challengeTimeout = () ->
+                fail("网页验证超时，已跳过，请重试");
+        private final java.util.concurrent.atomic.AtomicInteger detectorPending =
+                new java.util.concurrent.atomic.AtomicInteger(0);
 
         Session(Activity activity, String sourceKey, String click,
                 boolean interactive, Callback cb) {
@@ -207,7 +268,13 @@ final class WebSniffer {
                     Collections.emptyMap(), ua,
                     CookieManager.getInstance().getCookie(url));
             handler.postDelayed(timeout, TIMEOUT_MS);
-            createBrowser(url, initial, true);
+            try {
+                createBrowser(url, initial, true);
+            } catch (Throwable e) {
+                // 建窗中途抛错也要回收已建的窗并回调失败，不挂会话
+                finish(null, null, "网页嗅探初始化失败（WebView 不可用）");
+                return;
+            }
             if (browsers.isEmpty())
                 finish(null, null, "网页嗅探初始化失败（WebView 不可用）");
         }
@@ -258,8 +325,18 @@ final class WebSniffer {
             if (!active.get() || mediaUrl(candidate) == null) return;
             if (rules.isAd(candidate) || rules.isExcluded(page, candidate)) return;
             if (!browser.checked.add(media + "\n" + page + "\n" + candidate)) return;
+            // 探测队列封顶：页面刷几千个请求时旧版全排进无界队列，
+            // 会话都结束了还在逐个判。满了先丢这一条并摘记账，
+            // 轮询下次还会再报这个媒体地址，不误杀。
+            int detectorCap = Ui.lite32() ? 64 : 128;
+            if (detectorPending.incrementAndGet() > detectorCap) {
+                detectorPending.decrementAndGet();
+                browser.checked.remove(media + "\n" + page + "\n" + candidate);
+                return;
+            }
             try {
                 detectors.execute(() -> {
+                    detectorPending.decrementAndGet();
                     if (!active.get()) return;
                     boolean accepted;
                     try {
@@ -284,7 +361,8 @@ final class WebSniffer {
                     });
                 });
             } catch (RejectedExecutionException ignored) {
-                // 会话销毁与并发拦截的交界，已无调用方等这个候选
+                detectorPending.decrementAndGet();
+                browser.checked.remove(media + "\n" + page + "\n" + candidate);
             }
         }
 
@@ -292,12 +370,19 @@ final class WebSniffer {
         private void createBrowser(String url, Map<String, String> headers,
                                    boolean detect) {
             if (!active.get()) return;
+            // 32 位 WebView 总量封顶：子播放器页开不出来就少挖一层，
+            // 主窗开不出来会话直接失败，不叠内存。
+            if (Ui.lite32() && BROWSER_COUNT.get() >= MAX_BROWSERS_LITE) {
+                if (detect) fail("网页嗅探忙，请稍后重试");
+                return;
+            }
             WebView view;
             try {
                 view = new WebView(activity.getApplicationContext());
             } catch (Throwable e) {
                 return;
             }
+            BROWSER_COUNT.incrementAndGet();
             Browser browser = new Browser(view, url, headers, detect);
             browsers.add(browser);
             WebSettings settings = view.getSettings();
@@ -368,7 +453,8 @@ final class WebSniffer {
                     Map<String, String> requestHeaders =
                             new HashMap<>(request.getRequestHeaders());
                     if (browser.detect && PLAYER.matcher(address).find()
-                            && children.size() < 5 && children.add(address)) {
+                            && children.size() < MAX_CHILDREN
+                            && children.add(address)) {
                         handler.post(() -> {
                             if (!browser.failed) createBrowser(address,
                                     playbackHeaders(browser.initialUrl, address,
@@ -469,6 +555,7 @@ final class WebSniffer {
                             }
                         });
                     }
+                    try {
                     browser.view.evaluateJavascript(MEDIA_SCRIPT, value -> {
                         if (!active.get() || browser.closed) return;
                         try {
@@ -484,6 +571,10 @@ final class WebSniffer {
                             }
                         } catch (Throwable ignored) {}
                     });
+                    } catch (Throwable ignored) {
+                        // evaluate 同步抛错也不能断轮询链（旧版一抛就停，
+                        // 会话只能等超时）；下一拍照常排。
+                    }
                     handler.postDelayed(this, 350);
                 }
             }, 350);
@@ -524,23 +615,34 @@ final class WebSniffer {
             AlertDialog dialog = browser.dialog;
             if (dialog == null) return;
             browser.dialog = null;
+            if (challengeOwner == this) challengeOwner = null;
             try {
                 if (browser.view.getParent() instanceof ViewGroup)
                     ((ViewGroup) browser.view.getParent())
                             .removeView(browser.view);
             } catch (Throwable ignored) {}
             try { dialog.dismiss(); } catch (Throwable ignored) {}
+            if (!active.get()) return;
+            // 本会话还有排队的验证（子播放器页也要验）：接着弹，
+            // 总时限从第一个窗起算，不因换窗重新计时无限延长。
+            Browser pending = pendingChallenge;
+            pendingChallenge = null;
+            if (pending != null && !pending.failed && !pending.closed
+                    && pending.dialog == null) {
+                showChallenge(pending);
+                return;
+            }
+            handler.removeCallbacks(challengeTimeout);
+            challengeDeadlineAt = 0;
             // 验证结束恢复超时；还有别的验证窗开着就不排
-            if (active.get()) {
-                boolean anyAlive = false, anyDialog = false;
-                for (Browser b : browsers) {
-                    if (!b.failed && !b.closed) anyAlive = true;
-                    if (b.dialog != null) anyDialog = true;
-                }
-                if (anyAlive && !anyDialog) {
-                    handler.removeCallbacks(timeout);
-                    handler.postDelayed(timeout, TIMEOUT_MS);
-                }
+            boolean anyAlive = false, anyDialog = false;
+            for (Browser b : browsers) {
+                if (!b.failed && !b.closed) anyAlive = true;
+                if (b.dialog != null) anyDialog = true;
+            }
+            if (anyAlive && !anyDialog) {
+                handler.removeCallbacks(timeout);
+                handler.postDelayed(timeout, TIMEOUT_MS);
             }
         }
 
@@ -555,35 +657,89 @@ final class WebSniffer {
                 fail("网页需要验证，请在播放页面重试");
                 return;
             }
+            // 本会话已有验证窗：这个排队，第一个验完接着弹，不叠窗
+            for (Browser b : browsers) {
+                if (b != browser && b.dialog != null) {
+                    pendingChallenge = browser;
+                    return;
+                }
+            }
+            // 别的会话正弹着验证窗：排队等它关（最多等 60 秒），不叠窗；
+            // 等待期间摘普通超时，免得排队中被判死，但总等待有界。
+            if (challengeOwner != null && challengeOwner != this) {
+                long now = SystemClock.uptimeMillis();
+                if (browser.challengeWaitSince == 0)
+                    browser.challengeWaitSince = now;
+                if (now - browser.challengeWaitSince > CHALLENGE_WAIT_MS) {
+                    fail("已有网页验证窗未完成，已跳过，请重试");
+                    return;
+                }
+                handler.removeCallbacks(timeout);
+                if (!browser.challengeRetryScheduled) {
+                    browser.challengeRetryScheduled = true;
+                    handler.postDelayed(() -> {
+                        browser.challengeRetryScheduled = false;
+                        showChallenge(browser);
+                    }, 1000);
+                }
+                return;
+            }
+            browser.challengeWaitSince = 0;
             handler.removeCallbacks(timeout);
+            // 验证总时限：到点判失败回收 WebView，不无限挂着
+            long now = SystemClock.uptimeMillis();
+            if (challengeDeadlineAt == 0)
+                challengeDeadlineAt = now + CHALLENGE_LIMIT_MS;
+            long remain = challengeDeadlineAt - now;
+            if (remain <= 0) {
+                fail("网页验证超时，已跳过，请重试");
+                return;
+            }
+            handler.removeCallbacks(challengeTimeout);
+            handler.postDelayed(challengeTimeout, remain);
             try {
                 if (browser.view.getParent() instanceof ViewGroup)
                     ((ViewGroup) browser.view.getParent())
                             .removeView(browser.view);
             } catch (Throwable ignored) {}
-            int viewportHeight = (int) (activity.getResources()
-                    .getDisplayMetrics().heightPixels * 0.7f);
-            FrameLayout container = new FrameLayout(activity);
-            container.setMinimumHeight(viewportHeight);
-            container.addView(browser.view, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, viewportHeight));
-            browser.dialog = new AlertDialog.Builder(activity)
-                    .setTitle("请完成网页验证")
-                    .setView(container)
-                    .setNegativeButton("取消",
-                            (d, w) -> fail("已取消网页验证"))
-                    .setOnCancelListener(d -> fail("已取消网页验证"))
-                    .create();
-            browser.dialog.show();
-            if (browser.dialog.getWindow() != null)
-                browser.dialog.getWindow().setLayout(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT);
+            try {
+                int viewportHeight = (int) (activity.getResources()
+                        .getDisplayMetrics().heightPixels * 0.7f);
+                FrameLayout container = new FrameLayout(activity);
+                container.setMinimumHeight(viewportHeight);
+                container.addView(browser.view, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, viewportHeight));
+                browser.dialog = new AlertDialog.Builder(activity)
+                        .setTitle("请完成网页验证")
+                        .setView(container)
+                        .setNegativeButton("取消",
+                                (d, w) -> fail("已取消网页验证"))
+                        .setOnCancelListener(d -> fail("已取消网页验证"))
+                        .create();
+                challengeOwner = this;
+                browser.dialog.show();
+                if (browser.dialog.getWindow() != null)
+                    browser.dialog.getWindow().setLayout(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT);
+                // 焦点落「取消」：遥控器一按返回/确认就能退出验证，
+                // 不落在 WebView 里找不到出口（要验再方向键进页面）。
+                android.widget.Button cancelBtn = browser.dialog
+                        .getButton(AlertDialog.BUTTON_NEGATIVE);
+                if (cancelBtn != null) cancelBtn.requestFocus();
+            } catch (Throwable e) {
+                // 弹窗建失败不能把会话挂死（超时已摘）：直接判失败回收
+                browser.dialog = null;
+                if (challengeOwner == this) challengeOwner = null;
+                fail("网页验证窗打开失败，请重试");
+            }
         }
 
         private void destroyBrowser(Browser browser) {
             if (browser.closed) return;
             browser.closed = true;
+            BROWSER_COUNT.decrementAndGet();
+            if (pendingChallenge == browser) pendingChallenge = null;
             if (browser.automationCancel != null) {
                 browser.automationCancel.run();
                 browser.automationCancel = null;
@@ -721,7 +877,10 @@ final class WebSniffer {
                         if (current()) click(index + 1, 0);
                     }, RETRY_DELAY_MS);
                 });
-            } catch (Throwable ignored) {}
+            } catch (Throwable e) {
+                // evaluate 同步抛错也要推进点击链，旧版吞掉后整条自动化停住
+                if (current()) click(index + 1, 0);
+            }
         }
 
         private void dispatchClick(float[] point) {

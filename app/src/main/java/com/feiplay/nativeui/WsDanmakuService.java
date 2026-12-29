@@ -8,7 +8,9 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -31,13 +33,18 @@ public class WsDanmakuService {
         String content; int mode; int color;
     }
 
+    /** 单条消息最多推多少条：旧版 512 条一次全塞主线程+屏上叠满，
+     *  直播高峰一包就卡一帧；64 条已超同屏上限，多了也是被轨道丢。 */
+    private static final int MAX_ITEMS_PER_MESSAGE = 64;
+    /** 单条文本上限：超长条目贴图画不了走文字直画，一条拖一帧。 */
+    private static final int MAX_TEXT_LENGTH = 120;
+
     private final Listener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final OkHttpClient client = new OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(30, TimeUnit.SECONDS)
-            .build();
+    // 客户端随连接生灭：close 时连调度线程池+连接池一起关（旧版只关
+    // WebSocket，OkHttp 调度线程和连接池一直留着，退页也不回收）；
+    // 下次 connect 再新建，关弹幕再开照常连。
+    private OkHttpClient client;
     private volatile WebSocket webSocket;
     private String currentUrl;
     private volatile long generation = 0;
@@ -64,7 +71,7 @@ public class WsDanmakuService {
         final long gen = generation;
         currentUrl = wsUrl;
         Request request = new Request.Builder().url(wsUrl).build();
-        webSocket = client.newWebSocket(request, new WebSocketListener() {
+        webSocket = client().newWebSocket(request, new WebSocketListener() {
             @Override public void onOpen(WebSocket ws, Response response) {
                 if (gen != generation) { ws.close(1000, null); return; }
                 mainHandler.post(() -> {
@@ -89,6 +96,7 @@ public class WsDanmakuService {
                     if (gen != generation || webSocket != ws) return;
                     webSocket = null;
                     currentUrl = null;
+                    shutdownClient();
                     listener.onState("WS弹幕连接异常");
                 });
             }
@@ -98,6 +106,7 @@ public class WsDanmakuService {
                     if (gen != generation || webSocket != ws) return;
                     webSocket = null;
                     currentUrl = null;
+                    shutdownClient();
                 });
             }
         });
@@ -111,6 +120,31 @@ public class WsDanmakuService {
         if (ws != null) {
             try { ws.close(1000, null); } catch (Throwable ignored) {}
         }
+        shutdownClient();
+    }
+
+    private OkHttpClient client() {
+        if (client == null) {
+            client = new OkHttpClient.Builder()
+                    .connectionPool(new okhttp3.ConnectionPool(
+                            1, 1, TimeUnit.MINUTES))
+                    .connectTimeout(10, TimeUnit.SECONDS)
+                    .readTimeout(0, TimeUnit.MILLISECONDS)
+                    .pingInterval(30, TimeUnit.SECONDS)
+                    .build();
+        }
+        return client;
+    }
+
+    /** 关调度线程池+连接池：只关 WebSocket 的话 OkHttp 的线程一直活着，
+     *  换集/退页/关弹幕都回收不掉（32 位线程和栈都金贵）。 */
+    private void shutdownClient() {
+        OkHttpClient c = client;
+        client = null;
+        if (c == null) return;
+        try { c.dispatcher().executorService().shutdown(); }
+        catch (Throwable ignored) {}
+        try { c.connectionPool().evictAll(); } catch (Throwable ignored) {}
     }
 
     // ---- 递归遍历并解码弹幕消息（照 A） ----
@@ -118,7 +152,14 @@ public class WsDanmakuService {
     private List<LiveItem> collectDanmakuItems(String raw) {
         List<LiveItem> out = new ArrayList<>();
         Object parsed = normalizeMessage(raw);
-        if (parsed != null) collect(parsed, out, 0);
+        if (parsed != null) {
+            // 同一包里同一条常在 data/message/content 等多个键下重复出现，
+            // 递归全收会一条变几条叠上屏；按内容+模式+颜色去重，
+            // 同一对象子树也只走一遍。
+            collect(parsed, out, 0, new HashSet<>(),
+                    java.util.Collections.newSetFromMap(
+                            new java.util.IdentityHashMap<>()));
+        }
         return out;
     }
 
@@ -134,30 +175,48 @@ public class WsDanmakuService {
         }
     }
 
-    private void collect(Object source, List<LiveItem> out, int depth) {
-        if (depth > 16 || out.size() >= 512 || source == null) return;
+    private void collect(Object source, List<LiveItem> out, int depth,
+                         Set<String> seen, Set<Object> visited) {
+        if (depth > 8 || out.size() >= MAX_ITEMS_PER_MESSAGE
+                || source == null) return;
         if (source instanceof JSONArray) {
+            if (!visited.add(source)) return;
             JSONArray arr = (JSONArray) source;
-            for (int i = 0; i < arr.length() && out.size() < 512; i++)
-                collect(arr.opt(i), out, depth + 1);
+            for (int i = 0; i < arr.length()
+                    && out.size() < MAX_ITEMS_PER_MESSAGE; i++)
+                collect(arr.opt(i), out, depth + 1, seen, visited);
         } else if (source instanceof String) {
-            String text = ((String) source).trim();
-            if (!text.isEmpty()) out.add(item(text, 1, 16777215));
+            addItem(out, seen, item(((String) source).trim(), 1, 16777215));
         } else if (source instanceof JSONObject) {
+            if (!visited.add(source)) return;
             JSONObject map = (JSONObject) source;
             LiveItem direct = buildFromMap(map);
-            if (direct != null) out.add(direct);
+            if (direct != null) addItem(out, seen, direct);
             String[] childKeys = {"data", "list", "items", "danmakus", "danmaku_list",
                     "messages", "message", "payload", "body", "msg", "content"};
             for (String key : childKeys) {
+                if (out.size() >= MAX_ITEMS_PER_MESSAGE) break;
                 if (!map.has(key)) continue;
                 Object child = map.opt(key);
                 if (direct != null && child instanceof String
                         && (key.equals("message") || key.equals("body")
                         || key.equals("msg") || key.equals("content"))) continue;
-                collect(child, out, depth + 1);
+                collect(child, out, depth + 1, seen, visited);
             }
         }
+    }
+
+    private void addItem(List<LiveItem> out, Set<String> seen, LiveItem it) {
+        if (it == null || it.content == null) return;
+        String text = it.content.trim();
+        if (text.isEmpty()) return;
+        if (text.length() > MAX_TEXT_LENGTH)
+            text = text.substring(0, MAX_TEXT_LENGTH);
+        it.content = text;
+        // 模式 6/7（逆向/定位）弹幕层按滚动画，归一成 1 去重口径一致
+        if (it.mode != 4 && it.mode != 5) it.mode = 1;
+        if (!seen.add(it.mode + "\n" + it.color + "\n" + text)) return;
+        if (out.size() < MAX_ITEMS_PER_MESSAGE) out.add(it);
     }
 
     private LiveItem buildFromMap(JSONObject map) {

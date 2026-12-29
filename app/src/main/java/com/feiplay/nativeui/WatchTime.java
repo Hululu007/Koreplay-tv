@@ -3,7 +3,6 @@ package com.feiplay.nativeui;
 import android.content.Context;
 import android.content.SharedPreferences;
 
-import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -16,7 +15,21 @@ final class WatchTime {
 
     private static final long SAVE_INTERVAL_MS = 15_000L;
     private static SharedPreferences preferences;
-    private static final Map<String, Counter> counters = new HashMap<>();
+    // 24：按接口地址封顶（旧版只增不清理），淘汰前落盘不丢累计
+    private static final int MAX_COUNTERS = 64;
+    private static final Map<String, Counter> counters =
+            new java.util.LinkedHashMap<String, Counter>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, Counter> e) {
+                    if (size() <= MAX_COUNTERS) return false;
+                    Counter old = e.getValue();
+                    if (preferences != null && old.saved != old.total) {
+                        preferences.edit().putLong(old.key, old.total).apply();
+                        old.saved = old.total;
+                    }
+                    return true;
+                }
+            };
 
     private static final class Counter {
         final String key;
