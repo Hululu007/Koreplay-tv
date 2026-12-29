@@ -49,13 +49,17 @@ final class HeroArt {
 
     private static final long DAY = 24L * 60 * 60 * 1000;
     private static final int MAX_ENTRIES = 400;
-    private static final ExecutorService IO = Executors.newFixedThreadPool(4);
+    // 32 位轻量档刮削并发 4->2（64 位不变）
+    private static final ExecutorService IO =
+            Executors.newFixedThreadPool(Ui.lite32() ? 2 : 4);
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<String, long[]> STAMPS = new LinkedHashMap<>();
     private static final Map<String, HeroArt> CACHE = new LinkedHashMap<>(64, 0.75f, true);
     private static final Set<String> IN_FLIGHT = new HashSet<>();
     private static final Map<String, Long> ATTEMPTS = new HashMap<>();
     private static boolean loaded = false;
+    private static boolean loadQueued = false;
+    private static boolean trailerPurgeQueued = false;
     // tmdb_saved_matches 是整表读-改-写：多线程刮削并发写会互相覆盖丢条目，
     // 读改写必须同一把锁串行（详情页同键写入不在本文件，仍可能与那边竞态）。
     private static final Object SAVED_LOCK = new Object();
@@ -83,27 +87,81 @@ final class HeroArt {
     }
 
     static HeroArt cached(Context c, String sourceKey, Movie.Video v) {
-        ensureLoaded(c);
+        ensureLoadedAsync(c);
         synchronized (CACHE) { return CACHE.get(keyOf(sourceKey, v)); }
     }
 
-    /** 只给缓存目录定位用（详情页/预取进门先调，响应缓存才能落盘）。 */
+    /** 只给缓存目录定位用（详情页/预取进门先调，响应缓存才能落盘）。
+     *  顺带后台预载素材缓存 + 一次性清掉带预告数据的旧响应缓存，
+     *  主线程绝不读盘（旧版 cached() 首调在主线程同步读 hero_art.json）。 */
     static void init(Context c) {
         if (c != null && appCtx == null) appCtx = c.getApplicationContext();
+        if (appCtx == null) return;
+        ensureLoadedAsync();
+        purgeTrailerCacheOnce();
+    }
+
+    /** 预告功能已删：旧详情响应缓存正文里带 videos 的整份删掉，
+     *  内存里 key 带 videos 的一并清。marker 防每次启动全扫；
+     *  全程后台线程，扫的只是本路 resp 目录（上限 400 文件）。 */
+    private static void purgeTrailerCacheOnce() {
+        synchronized (CACHE) {
+            if (trailerPurgeQueued) return;
+            trailerPurgeQueued = true;
+        }
+        IO.execute(() -> {
+            try {
+                synchronized (RESP_MEM) {
+                    RESP_MEM.keySet().removeIf(k -> k.contains("videos"));
+                }
+                File dir = new File(new File(appCtx.getCacheDir(), "tmdb"), "resp");
+                File marker = new File(dir.getParentFile(), ".trailer_purged_v1");
+                if (marker.isFile()) return;
+                File[] files = dir.listFiles((d, n) -> n.endsWith(".json"));
+                if (files != null) for (File f : files) {
+                    try {
+                        if (f.length() > 16L * 1024 * 1024) continue;
+                        StringBuilder sb = new StringBuilder();
+                        try (BufferedReader br = new BufferedReader(
+                                new InputStreamReader(new FileInputStream(f), "UTF-8"))) {
+                            String line;
+                            while ((line = br.readLine()) != null) sb.append(line);
+                        }
+                        String body = new JSONObject(sb.toString())
+                                .optString("body", "");
+                        if (!body.isEmpty()
+                                && new JSONObject(body).has("videos")) f.delete();
+                    } catch (Throwable ignored) {}
+                }
+                if (marker.getParentFile() != null)
+                    marker.getParentFile().mkdirs();
+                marker.createNewFile();
+            } catch (Throwable ignored) {}
+        });
     }
 
     /** 按站源条目键取已刮素材（详情页首帧种子：横图/logo/简介不用等详情回来）。 */
     static HeroArt cachedByKey(Context c, String sourceKey, String vodId) {
         if (sourceKey == null || vodId == null || vodId.isEmpty()) return null;
-        ensureLoaded(c);
+        ensureLoadedAsync(c);
         synchronized (CACHE) { return CACHE.get(sourceKey + ":" + vodId); }
     }
 
     /** 预取查到的素材写回同一缓存，详情页首帧直接用。 */
     static void putArt(Context c, String sourceKey, String vodId, HeroArt art) {
         if (art == null || sourceKey == null || vodId == null || vodId.isEmpty()) return;
+        if (!loaded && Looper.myLooper() == Looper.getMainLooper()) {
+            // 主线程不读盘：转后台先载入再写回，素材不丢
+            if (appCtx == null && c != null) appCtx = c.getApplicationContext();
+            IO.execute(() -> putArt(c, sourceKey, vodId, art));
+            return;
+        }
         ensureLoaded(c);
         String key = sourceKey + ":" + vodId;
+        // 预取素材不许覆盖手动校正过的匹配（savedAt 是手动选匹配才写的）：
+        // 预取串片固化进种子图，详情首帧就压错片图。
+        int manual = manualMatchId(key);
+        if (manual > 0 && art.tmdbId > 0 && art.tmdbId != manual) return;
         synchronized (CACHE) {
             CACHE.put(key, art);
             STAMPS.put(key, new long[]{System.currentTimeMillis()});
@@ -117,9 +175,58 @@ final class HeroArt {
     }
 
     /** 匹配记忆统一写入口（与刮削同一把锁，整表读-改-写不互相覆盖）。 */
+    // 匹配表整表解析缓存：旧版每次查手动匹配都把整表 JSON 重新
+    // 解析一遍（putArt 还连查两次）。raw 没变就用缓存，别路写了
+    // 同键 raw 会变、自动失效重解析。只供只读查询，写路径仍现解析。
+    private static String savedRawCache = null;
+    private static JSONObject savedMapCache = null;
+
+    private static JSONObject savedMapReadLocked() throws Exception {
+        String raw = Prefs.str("tmdb_saved_matches", "");
+        if (raw.equals(savedRawCache) && savedMapCache != null)
+            return savedMapCache;
+        JSONObject map = raw.isEmpty() ? new JSONObject() : new JSONObject(raw);
+        savedRawCache = raw;
+        savedMapCache = map;
+        return map;
+    }
+
+    /** 匹配表封顶：只增不减会把 Hawk 整表越写越大、每次读改写
+     *  越来越慢。超限先删自动匹配，手动校正（savedAt）最后才动。 */
+    private static void trimSavedMap(JSONObject map) {
+        int max = Ui.lite32() ? 300 : 600;
+        if (map.length() <= max) return;
+        java.util.Iterator<String> it = map.keys();
+        while (it.hasNext() && map.length() > max) {
+            String k = it.next();
+            JSONObject v = map.optJSONObject(k);
+            if (v == null || v.optLong("savedAt", 0) <= 0) it.remove();
+        }
+        it = map.keys();
+        while (it.hasNext() && map.length() > max) {
+            it.next();
+            it.remove();
+        }
+    }
+
+    /** 手动校正过的匹配 id（savedAt 标记），没有返回 0。 */
+    private static int manualMatchId(String key) {
+        try {
+            synchronized (SAVED_LOCK) {
+                JSONObject hit = savedMapReadLocked().optJSONObject(key);
+                if (hit != null && hit.optLong("savedAt", 0) > 0)
+                    return hit.optInt("tmdbId", 0);
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
     static void saveMatch(String key, int tmdbId, boolean isMovie,
                           String title, String posterPath) {
         if (key == null || key.isEmpty() || tmdbId <= 0) return;
+        // 自动/预取匹配不许覆盖手动校正（预取串片固化即此）
+        int manual = manualMatchId(key);
+        if (manual > 0 && manual != tmdbId) return;
         try {
             synchronized (SAVED_LOCK) {
                 String raw = Prefs.str("tmdb_saved_matches", "");
@@ -128,6 +235,7 @@ final class HeroArt {
                         .put("isMovie", isMovie)
                         .put("title", title == null ? "" : title)
                         .put("posterPath", posterPath == null ? "" : posterPath));
+                trimSavedMap(map);
                 Hawk.put("tmdb_saved_matches", map.toString());
             }
         } catch (Throwable ignored) {}
@@ -136,6 +244,12 @@ final class HeroArt {
     /** 批量补齐横幅+右侧素材；已新鲜的跳过，每查到一部回调一次。 */
     static void load(Context c, String sourceKey, List<Movie.Video> vods, Callback cb) {
         if (!active() || vods == null || vods.isEmpty()) return;
+        if (!loaded && Looper.myLooper() == Looper.getMainLooper()) {
+            if (appCtx == null && c != null) appCtx = c.getApplicationContext();
+            final List<Movie.Video> copy = new ArrayList<>(vods);
+            IO.execute(() -> load(c, sourceKey, copy, cb));
+            return;
+        }
         ensureLoaded(c);
         long freshMs = Math.max(1, Prefs.integer("kp_cache_tmdb_days", 7)) * DAY;
         long now = System.currentTimeMillis();
@@ -152,15 +266,47 @@ final class HeroArt {
                         && now - at[0] >= 0 && now - at[0] < freshMs) continue;
                 Long tried = ATTEMPTS.get(key);
                 if (!hasArt && tried != null && now - tried < 60 * 1000L) continue;
+                // 在途+排队总量封顶：IO 队列无界，旧版一口气把整墙
+                // 都塞进去排队。超限本轮跳过，首页续刮等在途降下来再补。
+                if (IN_FLIGHT.size() >= (Ui.lite32() ? 24 : 64)) break;
                 if (!IN_FLIGHT.add(key)) continue;
+                if (ATTEMPTS.size() > 512) {
+                    // 只清过期尝试记录，不整表清（整表清会让刚失败的
+                    // 一批立刻重试打爆上游）
+                    ATTEMPTS.entrySet().removeIf(
+                            e -> now - e.getValue() > 10 * 60 * 1000L);
+                    if (ATTEMPTS.size() > 1024) ATTEMPTS.clear();
+                }
                 ATTEMPTS.put(key, now);
             }
             final Movie.Video item = v;
             IO.execute(() -> {
                 HeroArt art = null;
-                try { art = resolve(sourceKey, item); } catch (Throwable ignored) {}
+                boolean noMatch = false;
+                try { art = resolve(sourceKey, item); noMatch = art == null; }
+                catch (Throwable ignored) {}
                 synchronized (CACHE) { IN_FLIGHT.remove(key); }
-                if (art == null) return;
+                if (art == null) {
+                    // 确定没匹配上（非网络异常）：清旧种子图并通知界面
+                    // 退回源封面/标题字，不让上一轮串片图常挂。
+                    // 网络异常不算失败不清，旧图继续垫底等重试。
+                    if (noMatch) {
+                        boolean had;
+                        synchronized (CACHE) {
+                            had = CACHE.remove(key) != null;
+                            STAMPS.remove(key);
+                        }
+                        if (had) {
+                            save();
+                            HeroArt empty = new HeroArt();
+                            MAIN.post(() -> {
+                                try { cb.onArt(key, empty); }
+                                catch (Throwable ignored) {}
+                            });
+                        }
+                    }
+                    return;
+                }
                 synchronized (CACHE) {
                     CACHE.put(key, art);
                     STAMPS.put(key, new long[]{System.currentTimeMillis()});
@@ -178,6 +324,11 @@ final class HeroArt {
                 });
             });
         }
+    }
+
+    /** 在途刮削数：分批续刮等它降下来再续，不往无界队列里堆。 */
+    static int inFlightCount() {
+        synchronized (CACHE) { return IN_FLIGHT.size(); }
     }
 
     private static HeroArt resolve(String sourceKey, Movie.Video v) throws Exception {
@@ -202,12 +353,20 @@ final class HeroArt {
         if (srcYear <= 0) srcYear = parseYear(v.name);
         Boolean preferMovie = null;
         String type = v.type == null ? "" : v.type;
-        if (type.contains("剧") || type.contains("动漫") || type.contains("综艺")
-                || type.contains("动画")) preferMovie = Boolean.FALSE;
+        if (type.contains("剧") || type.contains("综艺")) preferMovie = Boolean.FALSE;
         else if (type.contains("电影")) preferMovie = Boolean.TRUE;
+        // 动漫/动画可能是剧也可能是电影版，不拿它判类型（旧版一律判剧串片）
+
+        // 已固化匹配与站源类型明确冲突（预取 tv 优先串的）：不认旧固化，
+        // 按年份/类型重搜；手动校正过的除外，手动说了算。
+        if (savedId > 0 && preferMovie != null && preferMovie != savedMovie
+                && manualMatchId(key) != savedId) {
+            savedId = 0;
+        }
 
         int id;
         boolean isMovie;
+        boolean confident = savedId > 0;
         if (savedId > 0) {
             id = savedId;
             isMovie = savedMovie;
@@ -219,6 +378,7 @@ final class HeroArt {
             JSONObject best = null;
             boolean bestMovie = true;
             double bestScore = -1;
+            int bestYear = 0;
             Set<String> tried = new HashSet<>();
             for (String q : queries) {
                 if (q == null || q.isEmpty() || !tried.add(q)) continue;
@@ -238,7 +398,9 @@ final class HeroArt {
                     double score = matchScore(q, name, orig, srcYear, year,
                             o.optDouble("vote_average", 0), o.optInt("vote_count", 0),
                             movie, preferMovie);
-                    if (score > bestScore) { bestScore = score; best = o; bestMovie = movie; }
+                    if (score > bestScore) {
+                        bestScore = score; best = o; bestMovie = movie; bestYear = year;
+                    }
                 }
                 if (best != null && bestScore >= 30) break;
             }
@@ -253,6 +415,15 @@ final class HeroArt {
             id = best.optInt("id", 0);
             isMovie = bestMovie;
             if (id <= 0) return null;
+            // 年份+类型双冲突判定串片：同名翻拍/同名剧影年份差 3 年以上
+            // 又类型对不上，直接判没匹配，不拿错片图压标题。
+            boolean yearConflict = srcYear > 0 && bestYear > 0
+                    && Math.abs(srcYear - bestYear) > 2;
+            boolean typeConflict = preferMovie != null && preferMovie != bestMovie;
+            if (yearConflict && typeConflict) return null;
+            // 固化门槛比展示严：年份对得上（或站源没年份）且类型不冲突
+            // 才许写匹配记忆；不确定的只供本次展示，不固化串片。
+            confident = !yearConflict && !typeConflict && bestScore >= 40;
         }
         String mt = isMovie ? "movie" : "tv";
         // 详情走响应缓存（旧版每次刮都现拉，搜索+详情两段串行等
@@ -306,8 +477,11 @@ final class HeroArt {
                 }
             } catch (Throwable ignored) {}
         }
-        // 查到了记匹配记忆（照 A），下次轮播和详情页都不用再搜
-        if (savedId <= 0) {
+        // 查到了记匹配记忆（照 A），下次轮播和详情页都不用再搜；
+        // 不确定匹配/没图不固化，免得预取式串片锁死、种子图常挂错片
+        if (savedId <= 0 && confident
+                && (!art.backdrop.isEmpty() || !art.logo.isEmpty()
+                    || !art.poster.isEmpty())) {
             try {
                 synchronized (SAVED_LOCK) {
                     String raw = Prefs.str("tmdb_saved_matches", "");
@@ -315,6 +489,7 @@ final class HeroArt {
                     map.put(key, new JSONObject().put("tmdbId", id).put("isMovie", isMovie)
                             .put("title", d.optString("title", d.optString("name", "")))
                             .put("posterPath", d.optString("poster_path", "")));
+                    trimSavedMap(map);
                     Hawk.put("tmdb_saved_matches", map.toString());
                 }
             } catch (Throwable ignored) {}
@@ -381,9 +556,30 @@ final class HeroArt {
         return new File(new File(appCtx.getCacheDir(), "tmdb"), "hero_art.json");
     }
 
+    /** 主线程调用只排队后台载入、立即返回（缓存未就绪先给空，
+     *  刮削回调回来补图）；后台线程调用走同步载入。 */
+    private static void ensureLoadedAsync(Context c) {
+        if (appCtx == null && c != null) appCtx = c.getApplicationContext();
+        if (loaded || appCtx == null) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ensureLoaded(c);
+            return;
+        }
+        ensureLoadedAsync();
+    }
+
+    private static void ensureLoadedAsync() {
+        if (loaded || appCtx == null) return;
+        synchronized (CACHE) {
+            if (loaded || loadQueued) return;
+            loadQueued = true;
+        }
+        IO.execute(() -> ensureLoaded(null));
+    }
+
     private static void ensureLoaded(Context c) {
-        if (appCtx == null) appCtx = c.getApplicationContext();
-        if (loaded) return;
+        if (appCtx == null && c != null) appCtx = c.getApplicationContext();
+        if (loaded || appCtx == null) return;
         synchronized (CACHE) {
             if (loaded) return;
             loaded = true;
@@ -416,6 +612,13 @@ final class HeroArt {
                     CACHE.put(o.optString("k"), a);
                     STAMPS.put(o.optString("k"), new long[]{o.optLong("at", 0)});
                 }
+                // 旧文件可能超上限（上限调小/手工塞过）：载入即修剪，
+                // 时间戳表不留无主条目
+                while (CACHE.size() > MAX_ENTRIES) {
+                    String first = CACHE.keySet().iterator().next();
+                    CACHE.remove(first);
+                }
+                STAMPS.keySet().retainAll(CACHE.keySet());
             } catch (Throwable ignored) {}
         }
     }
@@ -468,10 +671,17 @@ final class HeroArt {
 
     // ---- 工具（与详情页 TMDB 同规则）----
     /** 照 A TmdbApi.apiUrl：代理没带 /3 自动补，带了不重复拼。 */
+    private static final java.util.regex.Pattern TRAILING_SLASH =
+            java.util.regex.Pattern.compile("/+$");
+    private static final java.util.regex.Pattern SIZE_SUFFIX =
+            java.util.regex.Pattern.compile(".*/(w\\d+|h\\d+|original)$");
+    private static final java.util.regex.Pattern YEAR_PATTERN =
+            java.util.regex.Pattern.compile("(19|20)\\d{2}");
+
     static String apiBase() {
         String proxy = Prefs.str("tmdbApiProxy", "").trim();
         if (proxy.isEmpty()) return "https://api.themoviedb.org/3";
-        String url = proxy.replaceAll("/+$", "");
+        String url = TRAILING_SLASH.matcher(proxy).replaceAll("");
         if (!url.endsWith("/3")) url += "/3";
         return url;
     }
@@ -479,11 +689,17 @@ final class HeroArt {
     /** 照 A TmdbApi.imageUrlBase：图片代理没带 /t/p 自动补。 */
     static String img(String path, String size) {
         if (path == null || path.isEmpty()) return "";
+        // 32 位轻量档 TMDB 图降一档下载（w1280->w780->w500->w342）
+        if (Ui.lite32()) {
+            if ("w1280".equals(size)) size = "w780";
+            else if ("w780".equals(size)) size = "w500";
+            else if ("w500".equals(size)) size = "w342";
+        }
         if (path.startsWith("http://") || path.startsWith("https://")) return path;
         String base = Prefs.str("tmdbImageProxy", "").trim();
         if (base.isEmpty()) base = "https://image.tmdb.org/t/p";
-        base = base.replaceAll("/+$", "");
-        if (base.matches(".*/(w\\d+|h\\d+|original)$")) return base + path;
+        base = TRAILING_SLASH.matcher(base).replaceAll("");
+        if (SIZE_SUFFIX.matcher(base).matches()) return base + path;
         if (!base.endsWith("/t/p")) base += "/t/p";
         return base + "/" + size + path;
     }
@@ -503,9 +719,11 @@ final class HeroArt {
     // 现在：保鲜期内直接给缓存不发请求；过保鲜期但可用期内先给旧的、
     // 后台悄悄换新（只写缓存不刷界面，下次进页就是新的，不闪）；
     // 同一请求并发只发一次（预取和进页撞上共用同一次）。
-    // key 只看路径+参数，不含 Token/代理，换代理缓存不作废。
+    // key 只看路径+参数。64 位另带令牌/代理指纹：换令牌或换代理
+    // 后旧响应不命中、自动重拉（旧条目靠目录封顶淘汰）；32 位键
+    // 不变不回退。指纹只存散列，不落令牌原文。
     private static final long RESP_USABLE_MS = 90 * DAY;
-    private static final int RESP_MEM_MAX = 64;
+    private static final int RESP_MEM_MAX = Ui.lite32() ? 24 : 64;
     private static final Map<String, Object[]> RESP_MEM =
             new LinkedHashMap<>(64, 0.75f, true); // key -> {savedAt, body}
     private static final Map<String, FutureTask<String>> RESP_INFLIGHT =
@@ -515,7 +733,7 @@ final class HeroArt {
     /** 详情页与预取共用同一详情路径，保证缓存 key 逐字一致。 */
     static String detailPath(boolean isMovie, int tmdbId) {
         return "/" + (isMovie ? "movie" : "tv") + "/" + tmdbId
-                + "?append_to_response=credits,aggregate_credits,videos,images,"
+                + "?append_to_response=credits,aggregate_credits,images,"
                 + "external_ids,recommendations,similar,keywords,"
                 + (isMovie ? "release_dates" : "content_ratings")
                 + "&include_image_language=zh,zh-CN,zh-HK,zh-TW,en,ja,ko,null";
@@ -599,10 +817,18 @@ final class HeroArt {
     private static void respTrim(File dir) {
         try {
             File[] files = dir == null ? null : dir.listFiles();
-            if (files == null || files.length <= 400) return;
+            if (files == null) return;
             java.util.Arrays.sort(files,
                     (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
-            for (int i = 0; i < files.length - 400; i++) files[i].delete();
+            long total = 0;
+            for (File f : files) total += f.length();
+            int remain = files.length;
+            for (File f : files) {
+                if (remain <= 400 && total <= 32L * 1024 * 1024) break;
+                total -= f.length();
+                remain--;
+                f.delete();
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -625,10 +851,27 @@ final class HeroArt {
         }
     }
 
+    /** 64：令牌+接口代理+图片代理指纹（散列前 12 位）。 */
+    private static String respKeySuffix() {
+        if (Ui.lite32()) return "";
+        try {
+            String raw = token() + "|" + apiBase() + "|"
+                    + Prefs.str("tmdbImageProxy", "").trim();
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(raw.getBytes("UTF-8"));
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < 6 && i < digest.length; i++)
+                hex.append(String.format("%02x", digest[i]));
+            return "|cfg:" + hex;
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
     /** 带缓存的 TMDB GET（path 形如 /tv/123?append_to_response=...）。 */
     static String tmdbGetCached(String path) throws Exception {
         String sep = path.contains("?") ? "&" : "?";
-        String key = path + sep + "language=zh-CN";
+        String key = path + sep + "language=zh-CN" + respKeySuffix();
         String url = apiBase() + key;
         Object[] cached = respRead(key);
         if (cached != null) {
@@ -637,7 +880,8 @@ final class HeroArt {
             if (age >= 0 && age < RESP_USABLE_MS) {
                 // 先给旧的，后台换新只写缓存：本次界面一次到位不分批刷
                 synchronized (RESP_REVALIDATING) {
-                    if (RESP_REVALIDATING.add(key)) {
+                    if (RESP_REVALIDATING.size() < 16
+                            && RESP_REVALIDATING.add(key)) {
                         IO.execute(() -> {
                             try { respFetch(key, url); } catch (Throwable ignored) {}
                             synchronized (RESP_REVALIDATING) {
@@ -663,17 +907,19 @@ final class HeroArt {
      *  不再现刮一遍、界面分批跳变。 */
     static String tmdbGetCachedFull(String path) throws Exception {
         String url = apiBase() + path;
-        Object[] cached = respRead(path);
+        String key = path + respKeySuffix();
+        Object[] cached = respRead(key);
         if (cached != null) {
             long age = System.currentTimeMillis() - (Long) cached[0];
             if (age >= 0 && age < respFreshMs(path)) { CacheStats.tmdbHit(); return (String) cached[1]; }
             if (age >= 0 && age < RESP_USABLE_MS) {
                 synchronized (RESP_REVALIDATING) {
-                    if (RESP_REVALIDATING.add(path)) {
+                    if (RESP_REVALIDATING.size() < 16
+                            && RESP_REVALIDATING.add(key)) {
                         IO.execute(() -> {
-                            try { respFetch(path, url); } catch (Throwable ignored) {}
+                            try { respFetch(key, url); } catch (Throwable ignored) {}
                             synchronized (RESP_REVALIDATING) {
-                                RESP_REVALIDATING.remove(path);
+                                RESP_REVALIDATING.remove(key);
                             }
                         });
                     }
@@ -683,7 +929,7 @@ final class HeroArt {
             }
         }
         try {
-            return respFetch(path, url);
+            return respFetch(key, url);
         } catch (Exception e) {
             if (cached != null) { CacheStats.tmdbStale(); return (String) cached[1]; }
             throw e;
@@ -704,7 +950,12 @@ final class HeroArt {
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
             String line;
-            while ((line = br.readLine()) != null) sb.append(line);
+            while ((line = br.readLine()) != null) {
+                sb.append(line);
+                // 正文限长：代理返回异常大正文不许直接吃堆（32 位更紧）
+                if (sb.length() > 8 * 1024 * 1024)
+                    throw new java.io.IOException("响应过大");
+            }
         }
         return sb.toString();
     }
@@ -738,7 +989,7 @@ final class HeroArt {
 
     private static int parseYear(String s) {
         if (s == null) return 0;
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(19|20)\\d{2}").matcher(s);
+        java.util.regex.Matcher m = YEAR_PATTERN.matcher(s);
         return m.find() ? parseInt(m.group()) : 0;
     }
 
@@ -764,11 +1015,14 @@ final class HeroArt {
         }
         if (qYear > 0 && rYear > 0) {
             int diff = Math.abs(qYear - rYear);
-            score += diff == 0 ? 20 : diff == 1 ? 15 : diff == 2 ? 10 : 0;
+            // 年份差大真扣分（旧版只不加分，同名翻拍靠片名分照样胜出串片）
+            score += diff == 0 ? 20 : diff == 1 ? 15 : diff == 2 ? 10
+                    : diff == 3 ? -15 : -25;
         }
         if (vote > 0) score += vote / 10 * 5;
         score += voteCount > 1000 ? 10 : voteCount > 100 ? 6 : voteCount > 10 ? 3 : 0;
-        if (preferMovie != null && preferMovie == isMovie) score += 15;
+        // 类型对不上真扣分（旧版只给对上加分，剧影同名照样串）
+        if (preferMovie != null) score += preferMovie == isMovie ? 15 : -20;
         return score;
     }
 }

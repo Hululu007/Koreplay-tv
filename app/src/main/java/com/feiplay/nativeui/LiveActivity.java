@@ -50,7 +50,6 @@ import java.text.SimpleDateFormat;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Calendar;
-import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,6 +63,7 @@ import java.util.regex.Pattern;
 
 import org.json.JSONObject;
 import xyz.doikki.videoplayer.exo.ExoMediaSourceHelper;
+import xyz.doikki.videoplayer.exo.MobileDecodeTrackSelector;
 import java.util.TimeZone;
 
 /**
@@ -167,6 +167,37 @@ public class LiveActivity extends TvActivity {
     private int epgSeq = 0;
     private LiveEpgNative.Token epgToken = null;
     private int liveLoadSeq = 0;
+    private int refreshSeq = 0; // 19 刷新接口代次，连按旧回调不盖新
+    private int lastFsBtnIndex = 1; // 34 全屏底栏上次按钮（默认「频道」）
+    private int lastCurrentProgramIdx = -2;
+    private final Runnable epgTick = new Runnable() {
+        @Override public void run() {
+            // 34：当前节目定时刷新——节目更替后条名/进度/高亮行
+            // 不再停在旧节目（旧版只在换台/数据回来时更新一次）
+            try {
+                updateStripProgram();
+                updateEpgProgress();
+                if (fsBarVisible) syncFsBar();
+                int idx = epgDayOffset == 0 ? currentProgramIndex() : -1;
+                if (idx != lastCurrentProgramIdx) {
+                    int old = lastCurrentProgramIdx;
+                    lastCurrentProgramIdx = idx;
+                    if (programAdapter != null) {
+                        if (old >= 0) programAdapter.notifyItemChanged(old);
+                        if (idx >= 0) programAdapter.notifyItemChanged(idx);
+                    }
+                    if (drawerOpen && drawerTab == 2 && drawerList != null
+                            && drawerList.getAdapter() != null) {
+                        if (old >= 0)
+                            drawerList.getAdapter().notifyItemChanged(old);
+                        if (idx >= 0)
+                            drawerList.getAdapter().notifyItemChanged(idx);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (activityResumed) main.postDelayed(this, 30000);
+        }
+    };
     private int browseGroup = -1;
     private int playingGroup = -1;
     private int playingChannel = -1;
@@ -174,8 +205,16 @@ public class LiveActivity extends TvActivity {
     private int triedLines = 0;
     private boolean lineReady = false;
     private boolean statusNotice = false;
+    // 提示过期恢复：statusNotice 一置位就挡节目名，旧版除起播
+    // 成功外没人清它，一条旧提示能把节目名挡到换台。现提示
+    // 显示 8 秒后自动过期、节目名回来（见 stripSub 文字监听）。
+    private Runnable statusNoticeExpiry = null;
     private boolean fullscreen = false;
     private int entryFocus = ENTRY_CHANNEL;
+    // 从收藏组进全屏时记下的组/行：出来回收藏组原行，
+    // 不被进全屏时切到正在播分组冲掉。
+    private boolean entryFromFav = false;
+    private int entryFavRow = -1;
     private boolean firstLoadDone = false;
     private boolean wasPlayingBeforePause = false;
     // 前后台守卫（审计 12）：后台一切自动恢复（看门狗/切线/加载完成
@@ -219,8 +258,6 @@ public class LiveActivity extends TvActivity {
     private String prefetchUrl = "";
     private long prefetchAt = 0;
     private Runnable pendingPrefetch = null;
-    // EPG 调试轨迹：节目单为空时把选中/默认两源结果显示在空状态里。
-    private String epgDebugText = "";
     private boolean liveReadyOnce = false;
     private long lastKeySeq = 0;
     // 回看焦点落点：0 频道行 1 节目单行 2 信息行 3 抽屉节目行。
@@ -307,6 +344,7 @@ public class LiveActivity extends TvActivity {
     /** 中文空状态：字段可能还没建好（buildUi 中途失败），逐个判空。 */
     private void showLiveEmpty(String title, String msg) {
         if (stripName != null) stripName.setText(title);
+        statusNotice = false; // 空状态是常驻说明，不走提示过期
         if (stripSub != null) stripSub.setText(msg);
         if (channelEmpty != null) {
             channelEmpty.setText(msg);
@@ -329,13 +367,13 @@ public class LiveActivity extends TvActivity {
             TextView title = new TextView(this);
             title.setText("直播暂时打不开");
             title.setTextColor(Color.WHITE);
-            title.setTextSize(22);
+            title.setTextSize(Ui.sp(this, 22));
             title.setGravity(Gravity.CENTER);
             col.addView(title);
             TextView msg = new TextView(this);
             msg.setText("直播界面初始化失败，返回首页后重新进直播试试。");
             msg.setTextColor(Ui.MUTED);
-            msg.setTextSize(15);
+            msg.setTextSize(Ui.sp(this, 15));
             msg.setGravity(Gravity.CENTER);
             col.addView(msg);
             Button back = new Button(this);
@@ -374,7 +412,8 @@ public class LiveActivity extends TvActivity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 28), 0);
+        // 顶栏左右距对称（旧版左 16 右 28，标题与右钮离边不一致）
+        header.setPadding(Ui.dp(this, 28), 0, Ui.dp(this, 28), 0);
         TextView title = Ui.text(this, "直播", 22, Ui.TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         header.addView(title);
@@ -383,8 +422,10 @@ public class LiveActivity extends TvActivity {
         sourceBtn.setEllipsize(TextUtils.TruncateAt.END);
         sourceBtn.setMaxWidth(Ui.dp(this, 240));
         sourceBtn.setOnClickListener(v -> showVariantPicker());
+        // 顶栏胶囊等高：直播源与刷新/配置/设置同为 36dp
+        // （旧版源胶囊 WRAP_CONTENT，比右边三颗矮一截）
         LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 36));
         srcLp.leftMargin = Ui.dp(this, 16);
         header.addView(sourceBtn, srcLp);
         View hSpacer = new View(this);
@@ -453,6 +494,35 @@ public class LiveActivity extends TvActivity {
         stripSub = Ui.text(this, "", 12, Ui.MUTED);
         stripSub.setSingleLine(true);
         stripSub.setEllipsize(TextUtils.TruncateAt.END);
+        // 提示统一过期：各处都是先 statusNotice=true 再写 stripSub，
+        // 在这里一处监听计时，不逐个调用点改。8 秒后若还是这条
+        // 提示就清掉挡节目名的标记并恢复节目名；期间换台/起播
+        // 写了新文字（statusNotice 已清）就取消旧计时。
+        stripSub.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(android.text.Editable e) {
+                if (statusNoticeExpiry != null) {
+                    main.removeCallbacks(statusNoticeExpiry);
+                    statusNoticeExpiry = null;
+                }
+                if (!statusNotice || e == null || e.length() == 0) return;
+                final String notice = e.toString();
+                statusNoticeExpiry = () -> {
+                    statusNoticeExpiry = null;
+                    if (!statusNotice || stripSub == null
+                            || !notice.equals(stripSub.getText().toString())) return;
+                    statusNotice = false;
+                    updateStripProgram();
+                    // 没节目单可恢复时也别把旧提示留着
+                    if (notice.equals(stripSub.getText().toString())) {
+                        stripSub.setText(playingChannel >= 0
+                                ? "正在播放 · " + lineLabel() : "");
+                    }
+                };
+                main.postDelayed(statusNoticeExpiry, 8000);
+            }
+        });
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = Ui.dp(this, 2);
@@ -512,9 +582,7 @@ public class LiveActivity extends TvActivity {
         programArea.addView(programList, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         programEmpty = Ui.text(this, "节目单加载中…", 13, Ui.MUTED);
-        // 顶部对齐：空状态带多行调试轨迹时居中会把兜底行/结果行
-        // 裁出区域外（真机照片只见默认/订阅行、无兜底行）
-        programEmpty.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        programEmpty.setGravity(Gravity.CENTER);
         programEmpty.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
                 Ui.dp(this, 12), Ui.dp(this, 8));
         programArea.addView(programEmpty, new FrameLayout.LayoutParams(
@@ -690,26 +758,42 @@ public class LiveActivity extends TvActivity {
     /** 刷新接口：真重拉接口配置（照首页 reloadConfig），再重载直播；
      *  只填了直播源没填接口时直接重载直播。 */
     private void refreshInterface() {
+        // 19：连按刷新只认最后一轮，旧轮配置/jar 回调回来不许
+        // 再 loadLive 盖掉新一轮（旧版无代次、叠轮旧盖新）
+        final int seq = ++refreshSeq;
         String apiUrl = Prefs.str(HawkConfig.API_URL, "");
         if (TextUtils.isEmpty(apiUrl)) { loadLive(true); return; }
         Toast.makeText(this, "正在刷新接口…", Toast.LENGTH_SHORT).show();
+        statusNotice = false;
         if (stripSub != null) stripSub.setText("正在刷新接口…");
         new Thread(() -> ApiConfig.get().loadConfig(true, new ApiConfig.LoadConfigCallback() {
             @Override public void success() {
+                if (seq != refreshSeq) return;
                 String spider = ApiConfig.get().getSpider();
                 if (!TextUtils.isEmpty(spider)) {
                     ApiConfig.get().loadJar(true, spider, new ApiConfig.LoadConfigCallback() {
-                        @Override public void success() { main.post(() -> loadLive(true)); }
-                        @Override public void error(String msg) { main.post(() -> loadLive(true)); }
+                        @Override public void success() {
+                            main.post(() -> {
+                                if (seq == refreshSeq) loadLive(true);
+                            });
+                        }
+                        @Override public void error(String msg) {
+                            main.post(() -> {
+                                if (seq == refreshSeq) loadLive(true);
+                            });
+                        }
                         @Override public void notice(String msg) {}
                     });
                 } else {
-                    main.post(() -> loadLive(true));
+                    main.post(() -> {
+                        if (seq == refreshSeq) loadLive(true);
+                    });
                 }
             }
             @Override public void error(String msg) {
                 main.post(() -> {
-                    if (isFinishing() || isDestroyed()) return;
+                    if (seq != refreshSeq || isFinishing() || isDestroyed())
+                        return;
                     showLiveEmpty("接口刷新失败", "接口加载失败，按「刷新接口」重试，或到设置检查接口地址。");
                 });
             }
@@ -780,6 +864,7 @@ public class LiveActivity extends TvActivity {
             showLiveEmpty("还没有直播源", "到「设置」添加直播，或填接口地址后再来。");
             return;
         }
+        statusNotice = false;
         if (stripSub != null) stripSub.setText("正在加载直播…");
         if (channelEmpty != null) channelEmpty.setVisibility(View.GONE);
         final int seq = ++liveLoadSeq;
@@ -824,6 +909,20 @@ public class LiveActivity extends TvActivity {
     }
 
     private void onLiveReady(LiveLoader.Result r, boolean autoplay) {
+        // 19：整表刷新前记抽屉焦点（页签+各列表行），刷完焦点丢了
+        // 落回抽屉原位；旧版只恢复小窗频道行、全屏抽屉刷新必丢焦
+        final boolean drawerWasOpen = drawerOpen;
+        final int drawerTabBefore = drawerTab;
+        View focusBeforeReady = getCurrentFocus();
+        final int drawerGroupPos = drawerGroupList == null ? -1
+                : focusedAdapterPos(drawerGroupList, focusBeforeReady);
+        final int drawerChannelPos = drawerChannelList == null ? -1
+                : focusedAdapterPos(drawerChannelList, focusBeforeReady);
+        final int drawerListPos = drawerList == null ? -1
+                : focusedAdapterPos(drawerList, focusBeforeReady);
+        final boolean focusInDrawer = drawer != null
+                && focusBeforeReady != null
+                && isDescendantView(drawer, focusBeforeReady);
         if (r == null) {
             stopPlaybackForEmpty();
             showLiveEmpty("直播源加载失败", "直播数据有问题，按「刷新接口」重试，或换个直播源。");
@@ -879,7 +978,34 @@ public class LiveActivity extends TvActivity {
                         || f == refreshBtn || f == sourceBtn
                         || focusedAdapterPos(channelList, f) >= 0
                         || focusedAdapterPos(groupList, f) >= 0);
-                if (restore) {
+                if (drawerWasOpen && focusInDrawer) {
+                    // 抽屉开着刷新：焦点丢了落回原页签原行，不抢小窗
+                    main.post(() -> {
+                        if (!drawerOpen || isFinishing() || isDestroyed())
+                            return;
+                        View f2 = getCurrentFocus();
+                        if (f2 != null && f2.isShown()
+                                && isDescendantView(drawer, f2)) return;
+                        if (drawerTabBefore == 0) {
+                            if (drawerChannelPos >= 0)
+                                focusRow(drawerChannelList,
+                                        drawerChannelPos, 50);
+                            else if (drawerGroupPos >= 0)
+                                focusRow(drawerGroupList,
+                                        drawerGroupPos, 46);
+                            else if (drawerTabs[0] != null)
+                                drawerTabs[0].requestFocus();
+                        } else if (drawerTabBefore == 1
+                                || drawerTabBefore == 2) {
+                            if (drawerListPos >= 0)
+                                focusRow(drawerList, drawerListPos, 46);
+                            else if (drawerTabs[drawerTabBefore] != null)
+                                drawerTabs[drawerTabBefore].requestFocus();
+                        } else if (drawerTabs[3] != null) {
+                            drawerTabs[3].requestFocus();
+                        }
+                    });
+                } else if (restore) {
                     channelList.post(() -> focusChannelRow(browseRowOfPlaying()));
                 }
             }
@@ -1018,8 +1144,12 @@ public class LiveActivity extends TvActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         llp.topMargin = Ui.dp(this, 10);
         panel.addView(pickerList, llp);
+        float density = getResources().getDisplayMetrics().density;
+        int screenDp = density > 0
+                ? (int) (Ui.realMetrics(this).heightPixels / density) : 720;
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 228), Ui.dp(this, 520));
+                Ui.dp(this, 228),
+                Ui.dp(this, Math.max(280, Math.min(520, screenDp - 64))));
         plp.gravity = Gravity.CENTER;
         pickerPanel.addView(panel, plp);
         root.addView(pickerPanel, new FrameLayout.LayoutParams(
@@ -1090,6 +1220,7 @@ public class LiveActivity extends TvActivity {
             return;
         }
         if (pos == variantIndex) { sourceBtn.requestFocus(); return; }
+        statusNotice = false;
         if (stripSub != null) stripSub.setText("正在切换直播源…");
         final int seq = ++liveLoadSeq;
         new Thread(() -> {
@@ -1430,8 +1561,11 @@ public class LiveActivity extends TvActivity {
                     Ui.dp(LiveActivity.this, 36), Ui.dp(LiveActivity.this, 32)));
             h.number = Ui.text(LiveActivity.this, "", 11, Ui.MUTED);
             h.number.setTypeface(Typeface.DEFAULT_BOLD);
+            h.number.setSingleLine(true);
+            h.number.setGravity(Gravity.CENTER);
+            // 频道号定宽：001 与 1000 同宽，台名起点不随号位漂
             LinearLayout.LayoutParams numLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    Ui.dp(LiveActivity.this, 32), ViewGroup.LayoutParams.WRAP_CONTENT);
             numLp.leftMargin = Ui.dp(LiveActivity.this, 8);
             row.addView(h.number, numLp);
             h.name = Ui.text(LiveActivity.this, "", 15, Ui.TEXT);
@@ -1570,7 +1704,9 @@ public class LiveActivity extends TvActivity {
         if (offset == 0) return "今天";
         if (offset == 1) return "昨天";
         if (offset == 2) return "前天";
-        Calendar cal = Calendar.getInstance();
+        // 日期胶囊与节目单切片同走 GMT+8：设备时区不同/午夜
+        // 前后胶囊日期与单子日期不许错一天。
+        Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("GMT+8:00"));
         cal.add(Calendar.DAY_OF_YEAR, -offset);
         return String.format(Locale.ROOT, "%02d-%02d",
                 cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH));
@@ -1633,7 +1769,9 @@ public class LiveActivity extends TvActivity {
         }
     }
 
-    private void selectEpgDay(int offset, boolean focusList) {
+    // scrollToCurrent 只给切天传 true；后台补齐/整份发布传 false，
+    // 正在看的单不许被拽回当前节目。首次出单（发布前为空）仍定位。
+    private void selectEpgDay(int offset, boolean scrollToCurrent) {
         epgDayOffset = Math.max(0, Math.min(6, offset));
         syncDayChips();
         View focusBefore = getCurrentFocus();
@@ -1649,20 +1787,16 @@ public class LiveActivity extends TvActivity {
             drawerList.getAdapter().notifyDataSetChanged();
         }
         if (programEmpty != null) {
+            // 空节目单只说人话：调试轨迹只进日志（LiveEpgNative
+            // 已 Log.i），不露在界面上吓用户。
             programEmpty.setText(day == null ? "节目单加载中…"
                     : supportsCatchup() ? "这一天暂无节目单" : "这一天暂无节目单（当前频道暂不支持回看）");
-            // 空单下方显示调试轨迹（选中/默认/直连/兜底/结果五行）：
-            // 字号调小防兜底行被裁出节目单区域（真机照片裁过）
-            boolean showDebug = day != null && programs.isEmpty()
-                    && !TextUtils.isEmpty(epgDebugText);
-            programEmpty.setTextSize(Ui.sp(this, showDebug ? 11 : 13));
-            if (showDebug) {
-                programEmpty.setText(programEmpty.getText() + "\n" + epgDebugText);
-            }
+            programEmpty.setTextSize(Ui.sp(this, 13));
             programEmpty.setVisibility(programs.isEmpty() ? View.VISIBLE : View.GONE);
         }
         int target = drawerTargetRow();
-        if (!programs.isEmpty() && programList != null) {
+        if (!programs.isEmpty() && programList != null
+                && (scrollToCurrent || wasEmpty)) {
             programList.scrollToPosition(Math.max(0, target - 1));
             if (drawerOpen && drawerTab == 2) {
                 drawerList.scrollToPosition(Math.max(0, target));
@@ -1690,8 +1824,9 @@ public class LiveActivity extends TvActivity {
         cancelPrefetchForEpg(channelName);
         final LiveEpgNative.Token token = new LiveEpgNative.Token();
         epgToken = token;
-        epgDebugText = "";
-        epgDayOffset = 0;
+        // 34：换台保留用户选的节目单日期（旧版每次换台切回今天，
+        // 看昨天单子换个台就被拽回今天）；新台该日数据回来
+        // publishEpgAll 按当前 offset 发布
         dayCache.clear();
         todayPrograms = new ArrayList<>();
         View focusBeforeClear = getCurrentFocus();
@@ -1719,14 +1854,8 @@ public class LiveActivity extends TvActivity {
         }
         updateEpgProgress();
         updateStripProgram();
-        // 原版 playChannel 先摆缓存节目单，loadEpg 命中缓存直接返回
-        // 缓存键带源队列签名：换源/改自填后不串旧单（审计批 3）
-        LiveEpgNative.init(this);
-        List<LiveEpgNative.Program> hit = LiveEpgNative.cached(channelName, configEpg);
-        if (hit != null) {
-            publishEpgAll(hit);
-            return;
-        }
+        // 先定频道身份（tag/tvg）再查缓存：缓存键带 tvg 身份，
+        // 同名不同 tvg 的台不串单（旧版只按台名查，查完才取 tvg）。
         String tagName = channelName == null ? "" : channelName;
         try {
             String[] resolved = LiveEpgNative.resolveLogoAndTag(channelName, channelLogo, logoTemplate);
@@ -1738,6 +1867,15 @@ public class LiveActivity extends TvActivity {
         final String cfgEpg = configEpg;
         final String tvgId = item == null ? "" : item.getChannelTvgId();
         final String tvgName = item == null ? "" : item.getChannelTvgName();
+        // 原版 playChannel 先摆缓存节目单，loadEpg 命中缓存直接返回
+        // 缓存键带源队列签名+tvg 身份：换源/改自填/同名异台不串旧单
+        LiveEpgNative.init(this);
+        List<LiveEpgNative.Program> hit =
+                LiveEpgNative.cached(channelName, tag, configEpg, tvgId, tvgName);
+        if (hit != null) {
+            publishEpgAll(hit);
+            return;
+        }
         new Thread(() -> {
             try {
                 // 快速连续换台时不为每一台都发 EPG 请求，300ms 合并连按
@@ -1747,14 +1885,12 @@ public class LiveActivity extends TvActivity {
                         LiveEpgNative.session(channelName, tag, cfgEpg, token, tvgId, tvgName);
                 List<LiveEpgNative.Program> today = session.today();
                 if (seq != epgSeq || token.cancelled) return;
-                final String debugResult = token.debugText == null ? "" : token.debugText;
                 final List<LiveEpgNative.Program> todayResult =
                         today == null ? new ArrayList<>() : today;
-                // 审计批 2：今天为空也立即发布空单+轨迹，
+                // 审计批 2：今天为空也立即发布空单，
                 // 过去六天在下面后台补齐，不拖住空单展示
                 main.post(() -> {
                     if (seq != epgSeq || isFinishing() || isDestroyed()) return;
-                    epgDebugText = debugResult;
                     todayPrograms = todayResult;
                     dayCache.put(0, todayPrograms);
                     if (epgDayOffset == 0) selectEpgDay(0, false);
@@ -1764,23 +1900,15 @@ public class LiveActivity extends TvActivity {
                 });
                 List<LiveEpgNative.Program> all = session.rest(todayResult);
                 if (all == null || seq != epgSeq || token.cancelled) return;
-                // rest() 已把补齐过程轨迹刷新进 token，取最新一份
-                final String restDebug = token.debugText == null
-                        || token.debugText.isEmpty() ? debugResult : token.debugText;
                 main.post(() -> {
                     if (seq != epgSeq || isFinishing() || isDestroyed()) return;
-                    epgDebugText = restDebug;
                     publishEpgAll(all);
                 });
             } catch (Throwable th) {
                 // 节目单拉不到只留空状态，绝不拖崩播放
                 if (seq != epgSeq || token.cancelled) return;
-                final String failDebug = token.debugText == null
-                        || token.debugText.isEmpty()
-                        ? "调试：节目单加载异常" : token.debugText;
                 main.post(() -> {
                     if (seq != epgSeq || isFinishing() || isDestroyed()) return;
-                    epgDebugText = failDebug;
                     todayPrograms = new ArrayList<>();
                     dayCache.put(0, todayPrograms);
                     if (epgDayOffset == 0) selectEpgDay(0, false);
@@ -2414,6 +2542,8 @@ public class LiveActivity extends TvActivity {
                 .setEnableDecoderFallback(true)
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON);
         player = new ExoPlayer.Builder(this, renderers)
+                // 与详情同款选轨器：多音轨默认先语言再 AAC 优先
+                .setTrackSelector(new MobileDecodeTrackSelector(this))
                 .setLoadControl(Ui.playerLoadControl())
                 .build();
         bindRenderView();
@@ -2522,10 +2652,11 @@ public class LiveActivity extends TvActivity {
             // groupPassword，加密分组点开照常播放等于没加密）
             String msg = "「" + groupName(group)
                     + "」是加密分组，密码解锁还没搬过来，暂时不能播放。";
+            // 只弹一处：小窗看信息行、全屏看底栏上方提示，
+            // 不再叠 Toast 三处同文。
             statusNotice = true;
             if (stripSub != null) stripSub.setText(msg);
             showFsInfo(msg);
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
             return;
         }
         triedLines = 1;
@@ -3363,7 +3494,10 @@ public class LiveActivity extends TvActivity {
     private String catchupTime(long ms, String pattern) {
         if ("timestamp".equals(pattern)) return String.valueOf(ms / 1000);
         try {
-            return new SimpleDateFormat(pattern, Locale.getDefault()).format(new Date(ms));
+            // 回看时间串与节目单同走 GMT+8，设备时区不同不串时
+            SimpleDateFormat f = new SimpleDateFormat(pattern, Locale.getDefault());
+            f.setTimeZone(TimeZone.getTimeZone("GMT+8:00"));
+            return f.format(new Date(ms));
         } catch (Throwable e) { return ""; }
     }
 
@@ -3576,6 +3710,10 @@ public class LiveActivity extends TvActivity {
         Button b = Ui.capsule(this, text);
         b.setSingleLine(true);
         b.setOnClickListener(click);
+        final int index = fsBtns.size();
+        b.setOnFocusChangeListener((v, focused) -> {
+            if (focused) lastFsBtnIndex = index; // 34 记底栏原位
+        });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = Ui.dp(this, 8);
@@ -3594,9 +3732,22 @@ public class LiveActivity extends TvActivity {
         main.removeCallbacks(hideFsBar);
         main.postDelayed(hideFsBar, 5000);
         if (focus) {
-            for (Button b : fsBtns) {
-                if (b.getVisibility() == View.VISIBLE) { b.requestFocus(); break; }
+            // 34：回上次底栏按钮（旧版每次落第一个可见钮）；
+            // 上次钮已隐藏（如返回直播）才退第一个可见钮
+            Button target = lastFsBtnIndex >= 0
+                    && lastFsBtnIndex < fsBtns.size()
+                    && fsBtns.get(lastFsBtnIndex).getVisibility()
+                            == View.VISIBLE
+                    ? fsBtns.get(lastFsBtnIndex) : null;
+            if (target == null) {
+                for (Button b : fsBtns) {
+                    if (b.getVisibility() == View.VISIBLE) {
+                        target = b;
+                        break;
+                    }
+                }
             }
+            if (target != null) target.requestFocus();
         }
     }
 
@@ -3709,11 +3860,6 @@ public class LiveActivity extends TvActivity {
             applySurfaceScale();
             rebuildSettingsKeepingFocus(0, idx);
         });
-        TextView decoder = Ui.text(this, "解码方式 · EXO（TV 版只用 EXO）", 13, Ui.MUTED);
-        LinearLayout.LayoutParams decLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        decLp.topMargin = Ui.dp(this, 14);
-        drawerSettingsCol.addView(decoder, decLp);
         String[] timeoutLabels = {"5s", "10s", "15s", "20s", "25s", "30s"};
         int timeoutIdx = Math.max(0, Math.min(5,
                 Prefs.integer(HawkConfig.LIVE_CONNECT_TIMEOUT, 1)));
@@ -3744,18 +3890,6 @@ public class LiveActivity extends TvActivity {
                         toggleFavorite(playingGroup, playingChannel);
                     }
                     rebuildSettingsKeepingFocus(4, 0);
-                });
-        String url = replayProgram != null ? buildCatchupUrl(replayProgram) : currentLineUrl();
-        addSettingRow("播放地址（点按复制）",
-                new String[]{TextUtils.isEmpty(url) ? "暂无地址" : url}, -1, idx -> {
-                    if (!TextUtils.isEmpty(url)) {
-                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                                getSystemService(CLIPBOARD_SERVICE);
-                        if (cm != null) {
-                            cm.setPrimaryClip(android.content.ClipData.newPlainText("live", url));
-                            setStatus("播放地址已复制");
-                        }
-                    }
                 });
     }
 
@@ -3800,7 +3934,14 @@ public class LiveActivity extends TvActivity {
 
     private void enterFullscreen(int entry) {
         entryFocus = entry;
-        if (browseGroup != playingGroup && playingGroup >= 0) selectGroup(playingGroup);
+        // 收藏组进全屏：记组和行、浏览组不切走（旧版一律
+        // selectGroup(playingGroup)，出来就回正在播的分组，
+        // 收藏组和刚才那行全丢）。抽屉频道页也顺势看收藏组。
+        entryFromFav = browseGroup == FAV_GROUP;
+        entryFavRow = entryFromFav ? browseRowOfPlaying() : -1;
+        if (!entryFromFav && browseGroup != playingGroup && playingGroup >= 0) {
+            selectGroup(playingGroup);
+        }
         setFullscreen(true);
     }
 
@@ -3831,12 +3972,39 @@ public class LiveActivity extends TvActivity {
             playerFrame.setClipToOutline(true);
             placePlayerSmall();
             applySurfaceScale();
+            // 从收藏组进的：出来先回收藏组（全屏里上下换台/
+            // 抽屉切组把 browseGroup 切走过也恢复），行落正在播
+            // 那台在收藏里的位置；已取消收藏/换到非收藏台则落
+            // 进全屏记下的行（钳到现列表范围）。
+            int favRestoreRow = -1;
+            if (entryFromFav) {
+                if (browseGroup != FAV_GROUP) selectGroup(FAV_GROUP);
+                List<int[]> favEntries = browseEntries();
+                for (int i = 0; i < favEntries.size(); i++) {
+                    if (favEntries.get(i)[0] == playingGroup
+                            && favEntries.get(i)[1] == playingChannel) {
+                        favRestoreRow = i;
+                        break;
+                    }
+                }
+                if (favRestoreRow < 0 && !favEntries.isEmpty()) {
+                    favRestoreRow = Math.max(0,
+                            Math.min(entryFavRow, favEntries.size() - 1));
+                }
+                entryFromFav = false;
+                entryFavRow = -1;
+            }
             // 焦点回进全屏前位置（照现版），不落回首页/分组
             if (entryFocus == ENTRY_STRIP && stripRow != null) stripRow.requestFocus();
             else if (entryFocus == ENTRY_PROGRAM && programs != null && !programs.isEmpty()) {
                 focusProgramRow(replayProgramRow());
             } else if (channelList != null) {
-                channelList.post(() -> focusChannelRow(browseRowOfPlaying()));
+                final int row = favRestoreRow;
+                channelList.post(() -> {
+                    if (row >= 0) focusChannelRow(row);
+                    else if (browseEntries().isEmpty()) focusGroupRow(0);
+                    else focusChannelRow(browseRowOfPlaying());
+                });
             }
         }
     }
@@ -3881,6 +4049,16 @@ public class LiveActivity extends TvActivity {
     private void focusGroupRow(int row) { focusRow(groupList, row, 46); }
     private void focusChannelRow(int row) { focusRow(channelList, row, 50); }
     private void focusProgramRow(int row) { focusRow(programList, row, 54); }
+
+    private boolean isDescendantView(View parent, View child) {
+        View v = child;
+        while (v != null) {
+            if (v == parent) return true;
+            android.view.ViewParent par = v.getParent();
+            v = par instanceof View ? (View) par : null;
+        }
+        return false;
+    }
 
     private int focusedAdapterPos(RecyclerView rv, View focused) {
         View v = focused;
@@ -3933,6 +4111,17 @@ public class LiveActivity extends TvActivity {
             }
             if (code == KeyEvent.KEYCODE_MENU) {
                 if (fsBarVisible) hideFsBar(); else showFsBar(true);
+                return true;
+            }
+            // 底栏有焦点时上下键与专用频道上下键都先归底栏（单行无
+            // 上下目标，只续自动隐藏计时，同左右键），不换台；
+            // 无焦点时照旧换台。
+            if (barFocused && (code == KeyEvent.KEYCODE_DPAD_UP
+                    || code == KeyEvent.KEYCODE_DPAD_DOWN
+                    || code == KeyEvent.KEYCODE_CHANNEL_UP
+                    || code == KeyEvent.KEYCODE_CHANNEL_DOWN)) {
+                main.removeCallbacks(hideFsBar);
+                main.postDelayed(hideFsBar, 8000);
                 return true;
             }
             if (code == KeyEvent.KEYCODE_DPAD_UP
@@ -4347,7 +4536,7 @@ public class LiveActivity extends TvActivity {
                         // 焦点落对应胶囊，下键回节目列表
                         int nextDay = Math.max(0, Math.min(6, epgDayOffset + delta));
                         if (nextDay != epgDayOffset) {
-                            selectEpgDay(nextDay, false);
+                            selectEpgDay(nextDay, true);
                             if (drawerDayChips[nextDay] != null) {
                                 drawerDayChips[nextDay].requestFocus();
                             }
@@ -4370,6 +4559,7 @@ public class LiveActivity extends TvActivity {
     protected void onPause() {
         super.onPause();
         activityResumed = false;
+        main.removeCallbacks(epgTick);
         // 审计 12：旧版只暂停「正在播」，缓冲中（playWhenReady 为
         // 真但 isPlaying 为假）不暂停，缓冲完在后台出声；看门狗
         // 到点切线也会把播放拉起来。现记播放意图后无条件暂停，
@@ -4402,6 +4592,8 @@ public class LiveActivity extends TvActivity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        main.removeCallbacks(epgTick);
+        main.postDelayed(epgTick, 30000); // 34 当前节目定时刷新
         // 从设置添加直播回来：源变了就重新加载（审计 11）。旧版
         // 首次无源时 firstLoadDone 没置位，onResume 直接把新戳
         // 覆盖掉、永不重载；现只比版本戳（首次 onResume 戳为空
@@ -4527,7 +4719,8 @@ public class LiveActivity extends TvActivity {
             iv.setImageDrawable(null);
         } else {
             Glide.with(this).load(model)
-                    .override(Ui.dp(this, 96), Ui.dp(this, 96))
+                    .override(Ui.imgDim(Ui.dp(this, 96)),
+                            Ui.imgDim(Ui.dp(this, 96)))
                     .transform(ICON_CROP)
                     .dontAnimate().fitCenter()
                     .listener(new RequestListener<android.graphics.drawable.Drawable>() {
@@ -4657,8 +4850,11 @@ public class LiveActivity extends TvActivity {
                     Ui.dp(LiveActivity.this, 36), Ui.dp(LiveActivity.this, 32)));
             h.number = Ui.text(LiveActivity.this, "", 11, Ui.MUTED);
             h.number.setTypeface(Typeface.DEFAULT_BOLD);
+            h.number.setSingleLine(true);
+            h.number.setGravity(Gravity.CENTER);
+            // 频道号定宽：001 与 1000 同宽，台名起点不随号位漂
             LinearLayout.LayoutParams numLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    Ui.dp(LiveActivity.this, 32), ViewGroup.LayoutParams.WRAP_CONTENT);
             numLp.leftMargin = Ui.dp(LiveActivity.this, 8);
             row.addView(h.number, numLp);
             h.name = Ui.text(LiveActivity.this, "", 15, Ui.TEXT);

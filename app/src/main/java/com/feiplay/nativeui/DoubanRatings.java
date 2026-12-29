@@ -23,7 +23,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -57,7 +56,44 @@ private static final String USER_AGENT =
 + "Rexxar/1.2.151 platform/mobile 1.2.151";
 
 private static final long DAY = 24L * 60 * 60 * 1000;
-private static final ConcurrentHashMap<String, String> MEMORY = new ConcurrentHashMap<>();
+// 24：内存缓存有界 LRU + 带时间戳（旧版无界且命中绕过可用期，
+// 进程常驻永不过期）。值 {savedAt, body}，命中先验可用期。
+private static final int MEMORY_MAX = Ui.lite32() ? 80 : 200;
+private static final LinkedHashMap<String, String[]> MEMORY =
+new LinkedHashMap<String, String[]>(64, 0.75f, true) {
+@Override protected boolean removeEldestEntry(
+Map.Entry<String, String[]> e) { return size() > MEMORY_MAX; }
+};
+private static int writeCount = 0;
+
+private static void memoryPut(String key, long savedAt, String body) {
+synchronized (MEMORY) {
+MEMORY.put(key, new String[]{String.valueOf(savedAt), body});
+}
+}
+
+private static String memoryGet(String key) {
+synchronized (MEMORY) {
+String[] v = MEMORY.get(key);
+if (v == null) return null;
+long age = System.currentTimeMillis() - parseLong(v[0]);
+if (age < 0 || age >= usableMs()) { MEMORY.remove(key); return null; }
+return v[1];
+}
+}
+
+/** 24：磁盘缓存数量封顶，写后偶尔清最旧（只清本前缀）。 */
+private static void trimDisk(Context c) {
+try {
+File dir = new File(c.getCacheDir(), "tmdb");
+File[] files = dir.listFiles((d, n) -> n.startsWith("douban_"));
+int max = Ui.lite32() ? 300 : 800;
+if (files == null || files.length <= max) return;
+java.util.Arrays.sort(files,
+java.util.Comparator.comparingLong(File::lastModified));
+for (int i = 0; i < files.length - max; i++) files[i].delete();
+} catch (Throwable ignored) {}
+}
 
 private static String cacheKey(int tmdbId, boolean isMovie, String title, String year) {
 if (tmdbId > 0) return "/douban/match/" + (isMovie? "movie": "tv") + "/" + tmdbId + ":v1";
@@ -115,7 +151,8 @@ try {
 try (FileOutputStream out = new FileOutputStream(cacheFile(c, key))) {
 out.write((System.currentTimeMillis() + "\n" + body).getBytes(StandardCharsets.UTF_8));
 }
-MEMORY.put(key, body);
+memoryPut(key, System.currentTimeMillis(), body);
+if (++writeCount % 32 == 0) trimDisk(c);
 } catch (Throwable ignored) {}
 }
 
@@ -142,14 +179,14 @@ return null;
 /** 首帧暖缓存（照 A cachedRatingItem）：可用期内直接给，不发请求。 */
 static JSONObject cachedItem(Context c, int tmdbId, boolean isMovie, String title, String year) {
 String key = cacheKey(tmdbId, isMovie, title, year);
-String body = MEMORY.get(key);
+String body = memoryGet(key);
 if (body == null) {
 String[] disk = readDisk(c, key);
 if (disk == null) return null;
 long age = System.currentTimeMillis() - parseLong(disk[0]);
 if (age < 0 || age >= usableMs()) return null;
 body = disk[1];
-MEMORY.put(key, body);
+memoryPut(key, parseLong(disk[0]), body);
 }
 return toRatingItem(body);
 }

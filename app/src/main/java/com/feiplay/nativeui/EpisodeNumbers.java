@@ -4,7 +4,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -67,11 +66,31 @@ final class EpisodeNumbers {
     private static final Pattern DIGITS =
             Pattern.compile("(?<![\\d.])(\\d{1,4})(?![\\d.])");
 
-    /** 编译缓存：选集卡绑格热路径不重复编译；写坏的规则缓存 null 不拖累其它。 */
-    private static final Map<String, Pattern> COMPILED = new HashMap<>();
-    /** 自定义规则快照：存储串变了才重读，绑格不反复读 Hawk/解析 JSON。 */
+    /** 编译缓存：选集卡绑格热路径不重复编译；写坏的规则缓存 null 不拖累其它。
+     * 44：封顶 128，自定义规则反复改也不无界长。 */
+    private static final Map<String, Pattern> COMPILED =
+            new java.util.LinkedHashMap<String, Pattern>(32, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, Pattern> e) {
+                    return size() > 128;
+                }
+            };
+    /** 44：预制规则类加载时预编译，热路径不查表拼 key。 */
+    private static final Pattern[] PRESET_PATTERNS = new Pattern[PRESETS.length];
+    static {
+        for (int i = 0; i < PRESETS.length; i++) {
+            try {
+                PRESET_PATTERNS[i] = Pattern.compile(PRESETS[i].pattern,
+                        PRESETS[i].ignoreCase ? Pattern.CASE_INSENSITIVE : 0);
+            } catch (Throwable ignored) { PRESET_PATTERNS[i] = null; }
+        }
+    }
+    private static final Pattern SPACES = Pattern.compile("\\s+");
+    /** 自定义规则快照：存储串变了才重读，绑格不反复读 Hawk/解析 JSON。
+     * 44：有序表（自定义+预制）整体缓存不可变快照，存储串不变
+     * 直接返回同一份，不再每次新建列表复制。 */
     private static String customRaw = null;
-    private static List<Rule> customRules = new ArrayList<>();
+    private static List<Rule> orderedRules = null;
 
     private EpisodeNumbers() {}
 
@@ -97,13 +116,13 @@ final class EpisodeNumbers {
     private static List<Rule> ordered() {
         String raw = Prefs.str("episode_number_rules", "");
         synchronized (EpisodeNumbers.class) {
-            if (!raw.equals(customRaw)) {
+            if (!raw.equals(customRaw) || orderedRules == null) {
                 customRaw = raw;
-                customRules = loadCustom(raw);
+                List<Rule> out = new ArrayList<>(loadCustom(raw));
+                for (Rule preset : PRESETS) out.add(preset);
+                orderedRules = java.util.Collections.unmodifiableList(out);
             }
-            List<Rule> out = new ArrayList<>(customRules);
-            for (Rule preset : PRESETS) out.add(preset);
-            return out;
+            return orderedRules;
         }
     }
 
@@ -134,7 +153,11 @@ final class EpisodeNumbers {
     }
 
     private static int applyRule(Rule rule, String text) {
-        Pattern pattern = compiled(rule);
+        Pattern pattern = null;
+        for (int i = 0; i < PRESETS.length; i++) {
+            if (rule == PRESETS[i]) { pattern = PRESET_PATTERNS[i]; break; }
+        }
+        if (pattern == null && !isPreset(rule)) pattern = compiled(rule);
         if (pattern == null) return -1;
         Matcher m = pattern.matcher(text);
         if (!m.find()) return -1;
@@ -144,6 +167,11 @@ final class EpisodeNumbers {
         int number = containsChineseNumeral(value)
                 ? chineseNumber(value) : parseInt(value);
         return plausible(number) ? number : -1;
+    }
+
+    private static boolean isPreset(Rule rule) {
+        for (Rule preset : PRESETS) if (rule == preset) return true;
+        return false;
     }
 
     private static Pattern compiled(Rule rule) {
@@ -165,7 +193,7 @@ final class EpisodeNumbers {
     private static String clean(String raw) {
         String text = BRACKETED.matcher(raw).replaceAll(" ");
         for (Pattern noise : NOISE) text = noise.matcher(text).replaceAll(" ");
-        return text.replaceAll("\\s+", " ").trim();
+        return SPACES.matcher(text).replaceAll(" ").trim();
     }
 
     private static int pick(String text) {
@@ -183,12 +211,13 @@ final class EpisodeNumbers {
         return last;
     }
 
-    /** 集号上限 2000（2026 这类是年份），分辨率数字一律不算。 */
+    /** 集号上限 2000（2026 这类是年份）。720/1080 是真集号（长剧/综艺
+     *  第720集、第1080集）不许当分辨率排除：带 p 的 720p/1080p 已在
+     *  NOISE 清洗里摘掉，裸数字到这里就是集号。其余分辨率档保留排除。 */
     static boolean plausible(int number) {
         return number >= 1 && number <= 2000
                 && number != 360 && number != 480 && number != 576
-                && number != 720 && number != 1080 && number != 1440
-                && number != 2160 && number != 4320;
+                && number != 1440 && number != 2160 && number != 4320;
     }
 
     private static int parseInt(String value) {

@@ -11,13 +11,11 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
-import com.bumptech.glide.Glide;
 import com.github.tvbox.osc.bean.AbsXml;
 import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.viewmodel.SourceViewModel;
@@ -55,6 +53,11 @@ public class FolderActivity extends TvActivity {
     // ViewModel 只建一次：旧版每页新建 VM+observeForever，观察者越积越多，
     // 旧页结果还会串进新页。单 VM 后靠代次+站源身份校验丢旧结果。
     private SourceViewModel vm;
+    // 观察者存字段：旧版 observeForever(this::onListResult) 方法引用
+    // 每次新对象、销毁不摘，页面关了观察者还挂在 VM 上收结果（21）
+    private final androidx.lifecycle.Observer<AbsXml> listObserver =
+            this::onListResult;
+    private long lastPageFailMs = 0; // 翻页失败节流，防滚动回调疯狂重试
     private int lastPos = -1;
     private String lastKey = "";
 
@@ -83,7 +86,15 @@ public class FolderActivity extends TvActivity {
             }
         }
         int target = pos;
-        grid.post(() -> Ui.focusGridItem(grid, target));
+        final long keyAtResume = keySeq;
+        grid.post(() -> {
+            // 30：回前台这帧用户已按键就不延迟抢回旧海报
+            if (keySeq != keyAtResume) return;
+            View cur = getCurrentFocus();
+            if (cur != null && cur.isShown() && cur.isFocusable()
+                    && cur != grid && !isDescendant(grid, cur)) return;
+            Ui.focusGridItem(grid, target);
+        });
     }
 
     private String keyOf(Movie.Video v) {
@@ -110,8 +121,12 @@ public class FolderActivity extends TvActivity {
         header.addView(titleTv, tlp);
         root.addView(header);
         statusTv = Ui.text(this, "", 14, Ui.MUTED);
+        statusTv.setSingleLine(true);
+        // 状态行定高占位：「已到底/加载中」出现消失不顶海报墙上下跳
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusTv.setMinHeight(Ui.dp(this, 20)); // 48：定高改最小高，字体放大不裁
         slp.topMargin = Ui.dp(this, 8);
         root.addView(statusTv, slp);
         grid = new RecyclerView(this);
@@ -140,6 +155,9 @@ public class FolderActivity extends TvActivity {
 
     private void loadNext() {
         Level cur = stack.peekLast();
+        // 翻页刚失败 3 秒内不重试（滚动回调连触发），过后可再试，
+        // 不再一次瞬时失败就永久封死翻页（21）
+        if (System.currentTimeMillis() - lastPageFailMs < 3000) return;
         if (cur != null && !loading && cur.page < cur.pageCount) loadPage(cur.page + 1, false);
     }
 
@@ -148,7 +166,7 @@ public class FolderActivity extends TvActivity {
         if (cur == null || (loading && !replace)) return;
         if (vm == null) {
             vm = new SourceViewModel();
-            vm.listResult.observeForever(this::onListResult);
+            vm.listResult.observeForever(listObserver);
         }
         if (loading) vm.cancelList(cur.sourceKey); // 刷新顶掉在飞的旧页请求
         loading = true;
@@ -173,16 +191,27 @@ public class FolderActivity extends TvActivity {
             final int targetPage = pendingPage;
             final boolean replace = pendingReplace;
             if (gen != generation || isFinishing() || isDestroyed()) return;
-            // 身份校验：结果站源必须与发出请求时一致，旧结果不串新分类
+            // 身份校验：结果站源必须与发出请求时一致，旧结果不串新分类。
+            // 21：旧版不一致直接 return 但 loading 不复位，之后翻页/
+            // 加载永久失效。迟到旧结果丢弃的同时解除 loading，
+            // 当前分类可重新触发加载（去重防重复追加）。
             if (data != null && data.sourceKey != null && !data.sourceKey.isEmpty()
-                    && !data.sourceKey.equals(pendingSourceKey)) return;
+                    && !data.sourceKey.equals(pendingSourceKey)) {
+                loading = false;
+                return;
+            }
             loading = false;
             Level level = stack.peekLast();
             if (level == null || !pendingCategoryId.equals(level.categoryId)
                     || !pendingSourceKey.equals(level.sourceKey)) return;
             if (data == null || data.movie == null || data.movie.videoList == null) {
                 if (replace) statusTv.setText("「" + level.title + "」加载失败或为空，返回换一个试试");
-                else level.pageCount = level.page;
+                else {
+                    // 21：翻页瞬时失败不把 pageCount 封死到当前页，
+                    // 只记失败时刻节流，滚动到底可重试下一页
+                    lastPageFailMs = System.currentTimeMillis();
+                    statusTv.setText("下一页加载失败，继续下滑重试");
+                }
                 return;
             }
             List<Movie.Video> incoming = data.movie.videoList;
@@ -214,7 +243,13 @@ public class FolderActivity extends TvActivity {
     @Override protected void onDestroy() {
         generation++;
         Level cur = stack.peekLast();
-        if (vm != null && cur != null) vm.cancelList(cur.sourceKey);
+        if (vm != null) {
+            // 21：摘观察者，关页后旧结果不再回调本页
+            try { vm.listResult.removeObserver(listObserver); }
+            catch (Throwable ignored) {}
+            if (cur != null) vm.cancelList(cur.sourceKey);
+        }
+        Ui.releaseGridPark(grid); // 23：停靠封锁不残留
         super.onDestroy();
     }
 
@@ -246,6 +281,7 @@ public class FolderActivity extends TvActivity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        noteUserKey(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_BACK) {
@@ -297,9 +333,29 @@ public class FolderActivity extends TvActivity {
     private class Adapter extends RecyclerView.Adapter<Adapter.Holder> {
         private final List<Movie.Video> items = new ArrayList<>();
         void setItems(List<Movie.Video> list) {
+            // 焦点在海报墙里整表替换：先停靠到列表本身，
+            // 焦点格被回收时系统不甩到别处闪一帧，换完落首格/原格。
+            View cur = getCurrentFocus();
+            boolean park = cur != null && cur != grid && isDescendant(grid, cur);
+            if (park) Ui.parkGridFocus(grid);
             items.clear();
             if (list != null) items.addAll(list);
             notifyDataSetChanged();
+            if (park) {
+                final long keyAtPark = keySeq;
+                grid.post(() -> {
+                    // 23/30：焦点已被用户移走/已按键就放弃落焦，
+                    // 但必须解除停靠封锁，旧版直接 return 让
+                    // FOCUS_BLOCK_DESCENDANTS 残留、海报墙再也进不去
+                    if (getCurrentFocus() != grid || keySeq != keyAtPark) {
+                        Ui.releaseGridPark(grid);
+                        return;
+                    }
+                    if (getItemCount() > 0) Ui.focusGridItem(grid,
+                            Math.min(Math.max(lastPos, 0), getItemCount() - 1));
+                    else Ui.releaseGridPark(grid); // 空表停原地不甩
+                });
+            }
         }
         void appendItems(List<Movie.Video> list) {
             int start = items.size();
@@ -327,6 +383,14 @@ public class FolderActivity extends TvActivity {
             lp.setMargins(m, m, m, m);
             card.setLayoutParams(lp);
             FrameLayout frame = new FrameLayout(FolderActivity.this);
+            // 海报图方角不戳圆角框：整框按焦点框外圆角裁切
+            frame.setClipToOutline(true);
+            frame.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override public void getOutline(View v, android.graphics.Outline o) {
+                    o.setRoundRect(0, 0, v.getWidth(), v.getHeight(),
+                            Ui.dp(FolderActivity.this, Ui.cornerDp(10)));
+                }
+            });
             frame.setDuplicateParentStateEnabled(true);
             ImageView img = new ImageView(FolderActivity.this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);

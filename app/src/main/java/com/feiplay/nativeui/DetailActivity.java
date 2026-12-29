@@ -10,7 +10,6 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.drawable.GradientDrawable;
-import android.net.ConnectivityManager;
 import android.net.TrafficStats;
 import android.os.StatFs;
 import android.net.Uri;
@@ -56,8 +55,6 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.api.DanmakuApi;
 import com.github.tvbox.osc.bean.Danmu;
-import com.github.tvbox.osc.bean.ParseBean;
-import com.github.tvbox.osc.util.parser.JsonParallel;
 import com.github.tvbox.osc.bean.Movie;
 import com.github.tvbox.osc.bean.VodInfo;
 import com.github.tvbox.osc.cache.RoomDataManger;
@@ -114,7 +111,6 @@ public class DetailActivity extends TvActivity {
     private final List<Button> panelBtnPool = new ArrayList<>();
     private String resumeFlag;
     private TextView titleTv, metaTv, descTv, statusTv, peopleTv;
-    private ScrollView descScrollView;
     private boolean descExpanded = false;
     // 原版详情：左下海报信息、右页签/信息卡/合集
     private ImageView posterIv;
@@ -152,7 +148,7 @@ public class DetailActivity extends TvActivity {
     private boolean epReverse = false;
     private String tmdbBackdrop = "", tmdbPoster = "";
     private final List<String[]> tmdbRecommend = new ArrayList<>();
-    // TMDB 真数据（匹配校验后才填，防串片）：id/类型/简介/演职/分集/预告/Logo
+    // TMDB 真数据（匹配校验后才填，防串片）：id/类型/简介/演职/分集/Logo
     private int tmdbId = 0;
     private boolean tmdbMovie = false, tmdbMatched = false, tmdbFetchStarted = false;
     // 首帧种子：已刮素材（HeroArt 落盘缓存）先上屏，TMDB 正式回来只换同位内容，
@@ -170,11 +166,9 @@ public class DetailActivity extends TvActivity {
     private final java.util.TreeMap<Integer, String> tmdbSeasonOverview = new java.util.TreeMap<>();
     private final java.util.TreeMap<Integer, List<String[]>> tmdbSeasonCast = new java.util.TreeMap<>();
     private int tmdbRuntime = 0;
-    private final List<String[]> tmdbTrailers = new ArrayList<>(); // {名, YouTube key, 类型}
     private final List<String[]> tmdbReviews = new ArrayList<>(); // {作者, 评分, 正文, 日期}
     private final List<String[]> doubanReviews = new ArrayList<>(); // 豆瓣短评+长评
     private boolean doubanReviewsStarted = false, doubanReviewsDone = false;
-    private Button trailerBtn;
     private ImageView style2BackdropIv, logoIv, titleLogoIv, watermarkIv;
     private LinearLayout leftTexts; // 左下文本列（简介展开按其高度算可放行数）
     private String appliedLogoUrl = "";
@@ -182,12 +176,34 @@ public class DetailActivity extends TvActivity {
     private Button segmentBtn, segmentCancelBtn;
     private android.graphics.drawable.ClipDrawable segmentFill;
     private GradientDrawable segmentFillShape;
-    private boolean trailerMode = false;
-    private long trailerSavedPos = 0;
-    private int trailerSavedEpisode = -1;
     // 画质（playerContent 成对数组）与外挂字幕（解析结果 subtitle* 字段）
     private final List<String[]> qualityOptions = new ArrayList<>(); // {画质名, url}
+    private final List<Map<String, String>> qualityOptionHeaders = new ArrayList<>(); // 与 qualityOptions 同序，每档自己的请求头
     private int qualityIndex = 0;
+    // 画质记忆（照上游带画质名走）：手动选的画质名记住，换集/预载/换源/
+    // 重解析按名匹配同档，找不到回第一档；旧版每集下标清零回第一档。
+    private String preferredQualityName = "";
+    // 共用解析的独立取消令牌：换集/退页只取消自己这一轮，不串别的请求
+    private PlayResolve.Token playResolveToken;
+    private PlayResolve.Token preloadResolveToken;
+    // 自动换源续播（照上游 2.0.0，Koh 定开关默认开）：起播/缓冲超时或报错恢复
+    // 不了时去别的站源搜同一部、按集号对上同一集、带位置+画质接着播。
+    private boolean autoSwitching = false;
+    private int autoSwitchGen = 0;
+    /** 退后台时挂起的自动换源：后台绝不搜源起播，回前台再接着换。 */
+    private String pendingAutoSwitchReason;
+    private long backgroundSince = 0;
+    private long lastWatchdogAt = 0;
+    private long startupSince = 0;      // 本集起播请求发出时刻（解析也算等待）
+    private boolean awaitingStart = false; // 还没出画（解析/起播缓冲中）
+    private long bufferingSince = 0;    // 播放中进入缓冲的时刻，0=没在缓冲
+    private int errorStage = 0;         // 出错恢复阶梯：0自恢复 1重解析 2换源
+    private boolean keepErrorStage = false; // 内部重解析/换源起播不重置阶梯
+    private long playingStableSince = 0;
+    private Runnable errorRecoverRunnable;
+    // 失败过的站源/线路记账（10 分钟内不再重复试，防换源循环）
+    private final java.util.Map<String, Long> failedSourceAt = new HashMap<>();
+    private final java.util.Map<String, Long> failedLineAt = new HashMap<>();
     private final List<String[]> externalSubs = new ArrayList<>(); // {标签, url}
     private String currentPlayUrl = "";
     private Map<String, String> currentPlayHeaders = null;
@@ -233,6 +249,7 @@ public class DetailActivity extends TvActivity {
     private TextView seamlessTip; // 右下角「无缝衔接成功」提示（不抢焦点，4 秒自动消失）
     private final Runnable hideSeamlessTip = () -> {
         if (seamlessTip == null) return;
+        if (Ui.lite32()) { seamlessTip.setVisibility(View.GONE); return; }
         seamlessTip.animate().cancel();
         seamlessTip.animate().alpha(0f).setDuration(300)
                 .withEndAction(() -> {
@@ -241,6 +258,13 @@ public class DetailActivity extends TvActivity {
     };
     private SeekHud seekHud;
     private long pendingSeekTarget = -1;
+    private long skipCheckScheduledFor = -1;
+    private final Runnable skipCheck = this::runSkipCheck;
+    private void runSkipCheck() {
+        skipCheckScheduledFor = -1;
+        if (player != null && resumed && !destroyed)
+            autoSkip(player.getCurrentPosition(), player.getDuration());
+    }
     private final Runnable commitSeekRunnable = this::commitPendingSeek;
     private final Runnable hideSeekHudRunnable = () -> {
         if (seekHud != null) seekHud.setVisibility(View.GONE);
@@ -303,11 +327,18 @@ public class DetailActivity extends TvActivity {
     private int preloadGeneration = 0;
     // 预载失败退避：同一集最多试 4 次，间隔 2/4/8/16 秒，不许 500ms 刷解析
     private int preloadFailForIdx = -1;
+    private int preloadQueueFailedFor = -1; // 入队抛错的集，本集不再反复试入队
     private int preloadFailCount = 0;
     private long preloadRetryAt = 0;
     private long preloadResolveStartedAt = 0;
+    private long preloadExpiresAt = 0;   // 照 A PlayUrlExpiry：预载地址过期时刻，过期重解析
+    private int preloadRefreshForIdx = -1;
+    private int preloadRefreshCount = 0; // 照 A 同一集过期刷新最多 2 次
+    private volatile boolean precacheFailed = false;
+    private volatile boolean precacheDone = false; // 预缓存真下完（片头后整段落盘），入队不许提前停它
     // 无缝接力交接：预载集的画质/外挂字幕随接力一起换，不串上一集的
     private final List<String[]> preloadQualities = new ArrayList<>();
+    private final List<Map<String, String>> preloadQualityHeaders = new ArrayList<>();
     private final List<String[]> preloadSubs = new ArrayList<>();
     private int preloadQualityIndex = 0;
     private int seamlessAdoptedIdx = -1; // 刚无缝接力的集（起播即出错时重解析恢复一次）
@@ -320,27 +351,36 @@ public class DetailActivity extends TvActivity {
     // 累计观看采样（照 A PlaybackWatchTimer：墙钟、只算真在播的时段）
     private long watchLastSampleAt = 0;
     private boolean watchWasPlaying = false;
-    private boolean meteredHinted = false;
-    private android.content.BroadcastReceiver noisyReceiver;
-    private android.content.BroadcastReceiver pipReceiver;
-    private static final String PIP_ACTION = "com.feiplay.tv.native.PIP_ACTION";
+    private String watchApiCache = null;
     private final Runnable watchTick = new Runnable() {
         @Override public void run() {
             if (destroyed) return;
-            long now = System.currentTimeMillis();
-            boolean playing = player != null && player.isPlaying()
-                    && episodeIndex >= 0 && !trailerMode;
-            if (watchWasPlaying && watchLastSampleAt > 0) {
-                long delta = now - watchLastSampleAt;
-                // 睡眠/进程冻结的大间隔不算观看，单拍封顶 2 秒
-                if (delta > 0)
-                    WatchTime.add(DetailActivity.this,
-                            RoomDataManger.currentHistoryApi(),
-                            Math.min(delta, 2000L));
+            try {
+                long now = System.currentTimeMillis();
+                boolean playing = player != null && player.isPlaying()
+                        && episodeIndex >= 0;
+                if (watchWasPlaying && watchLastSampleAt > 0) {
+                    long delta = now - watchLastSampleAt;
+                    // 睡眠/进程冻结的大间隔不算观看，单拍封顶 2 秒。
+                    // 接口只读一次缓存：以前每 500ms 读 Hawk 解密，
+                    // Hawk 存储一坏就每拍抛异常带崩详情页（真机栈）。
+                    if (delta > 0) {
+                        if (watchApiCache == null)
+                            watchApiCache = RoomDataManger.currentHistoryApi();
+                        WatchTime.add(DetailActivity.this, watchApiCache,
+                                Math.min(delta, 2000L));
+                    }
+                }
+                watchLastSampleAt = now;
+                watchWasPlaying = playing;
+            } catch (Throwable ignored) {
+                // 计时采样失败不许带崩播放，下一拍继续
             }
-            watchLastSampleAt = now;
-            watchWasPlaying = playing;
-            main.postDelayed(this, 500);
+            // 没在播就降拍：暂停时 500ms 空转采样纯浪费（32 位更明显），
+            // 播起来 onIsPlayingChanged 立刻唤醒，不漏计。
+            boolean playingNow = player != null && player.isPlaying();
+            main.postDelayed(this, playingNow ? 500
+                    : Ui.lite32() ? 5000 : 1000);
         }
     };
     private final List<Runnable> observerCleanups = new ArrayList<>();
@@ -350,6 +390,23 @@ public class DetailActivity extends TvActivity {
     private String playErrorText = ""; // 全屏控件栏常驻错误提示，起播成功清掉
     private long playStartedAt = 0;
     private boolean danmakuUserOff = false;
+    // 弹幕加载中状态+代次：加载中再按关=取消，回来不许自己亮；
+    // 代次防取消后旧搜索/旧拉取回调盖掉新一轮。
+    private boolean danmakuLoading = false;
+    private int danmakuLoadGen = 0;
+    // 弹幕开关：本集搜过一次就记住结果，开/关只显隐不重复搜；换集换线路才重搜
+    private String danmakuSearchedKey = "";
+    private String danmakuFailReason = "";
+    /** 弹幕拉取共用小池：旧版每次 new 线程、换集旧拉取还在跑，
+     *  连换几集就攒几条线程同时拉。池封顶 2，排队中的旧任务可取消，
+     *  跑着的靠代次作废结果。 */
+    private static final java.util.concurrent.ExecutorService DANMAKU_POOL =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "danmaku-load");
+                t.setDaemon(true);
+                return t;
+            });
+    private java.util.concurrent.Future<?> danmakuLoadFuture;
     // 跳过片头/片尾（秒，按剧名存，各集共用，逻辑照现版 PlayerSession）
     private int skipIntro = 0, skipOutro = 0;
     private boolean introApplied = false, outroStopped = false;
@@ -361,9 +418,6 @@ public class DetailActivity extends TvActivity {
     private String netSpeedText = "";
     private final Runnable hideControls = () -> setControlsVisible(false);
     private int sleepMinutes = 0;
-    private boolean mirrored = false, flipY = false, audioOnly = false;
-    private float brightnessLevel = 1f; // C 版默认全亮（A 基准 50% 带 15% 黑遮罩，不照搬免变暗）
-    private View dimOverlay;
     private LinearLayout chromeBottom;
     private FrameLayout.LayoutParams chromeBottomLp;
     private LinearLayout chromeTimeRow, chromeDockRow;
@@ -374,30 +428,50 @@ public class DetailActivity extends TvActivity {
         Toast.makeText(this, "定时关闭：已暂停", Toast.LENGTH_SHORT).show();
     };
     private final SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
-    private long osdPrefsAt = 0;
-    private boolean osdShowSpeed = true, osdShowTime = true;
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (destroyed) return;
-            // 后台不跑 tick：不自动跳集/不起播下一集，回前台 onResume 再续
-            if (!resumed) { main.postDelayed(this, 1000); return; }
+            boolean lite = Ui.lite32();
+            // 后台不跑 tick：不自动跳集/不起播下一集，回前台 onResume 再续。
+            // 32 位轻量档后台不续排（onPause 本就摘 tick、onResume 重挂），
+            // 不留 1 秒空转；64 位照旧续排等回前台。
+            if (!resumed) {
+                if (!lite) main.postDelayed(this, 1000);
+                return;
+            }
             if (player != null) {
                 long pos = player.getCurrentPosition();
                 long dur = player.getDuration();
                 danmaku.setPosition(pos, player.isPlaying(), speed);
+                checkPlayWatchdog();
                 autoSkip(pos, dur);
                 if (fullscreen && controlsVisible) updateChrome(pos, dur);
                 updateMiniProgress(pos, dur);
                 // 预载窗口/智能片段拉取/水印都是秒级事，1 秒一拍足够；
                 // 旧版全家桶挤在 500ms tick 里每拍读一串 Prefs/Hawk。
                 // 片段胶囊倒计时有自己的 100ms segmentTick，不受影响。
-                if ((++tickCount & 1) == 0) {
+                // 32 位 tick 本身降到 1 秒一拍（见下），这一组变 2 秒
+                // 一拍（窗口都是几十秒级，够用）；用户暂停时整组跳过
+                // 不空转（缓冲中 playWhenReady=true 不算暂停，照跑）。
+                boolean userPaused = lite && !player.isPlaying()
+                        && !player.getPlayWhenReady();
+                boolean evenTick = (++tickCount & 1) == 0;
+                // 临近片尾（55 秒内）预载每拍都查：32 位 tick 1 秒、
+                // 隔拍就是 2 秒，L3 入队/25 秒死线窗口容易被隔过去。
+                boolean nearEnd = dur > 0 && dur - pos <= 55_000;
+                if (!userPaused && (evenTick || nearEnd))
                     maybePreloadNext(pos, dur);
+                if (!userPaused && evenTick) {
                     syncSmartSegments(pos, dur);
                     updateWatermark();
                 }
             }
-            main.postDelayed(this, 500);
+            // 32 位轻量档 1000ms 一拍（64 位 500ms 不变）；用户暂停时
+            // 32 位真降到 5 秒一拍（旧版暂停仍 1 秒空转），播起来
+            // onIsPlayingChanged 立刻唤醒 tick，不等这 5 秒。
+            boolean pausedLite = lite && player != null
+                    && !player.isPlaying() && !player.getPlayWhenReady();
+            main.postDelayed(this, pausedLite ? 5000 : lite ? 1000 : 500);
         }
     };
 
@@ -410,7 +484,9 @@ public class DetailActivity extends TvActivity {
                 new android.graphics.drawable.ColorDrawable(Ui.BG));
         sourceKey = getIntent().getStringExtra("sourceKey");
         vodId = getIntent().getStringExtra("vodId");
-        vodName = getIntent().getStringExtra("name");
+        // 工具名数据入口清：种子名是站源工具条目（摸鱼弹幕搜索）直接丢，
+        // 不进 vodName，后面标题/历史/搜索全链都拿不到它。
+        vodName = cleanDisplayName(getIntent().getStringExtra("name"));
         vodPic = getIntent().getStringExtra("pic");
         resumeEpisode = getIntent().getIntExtra("episodeIndex", -1);
         wantSeason = getIntent().getIntExtra("episodeSeason", -1);
@@ -420,6 +496,9 @@ public class DetailActivity extends TvActivity {
         danmakuUserOff = getIntent().getBooleanExtra("danmakuUserOff", false)
                 || !DanmuHelper.isOpen();
         resumeFlag = getIntent().getStringExtra("playFlag");
+        if (resumeFlag != null
+                && Movie.Video.UrlBean.UrlInfo.isToolFlag(resumeFlag))
+            resumeFlag = null; // 工具伪线路不作续播线路
         resumePos = Hawk.get("mobile_resume_progress", true) ? getIntent().getLongExtra("resumePos", 0) : 0;
         resumeForEpisode = resumeEpisode;
         dramaMode = getIntent().getBooleanExtra("drama", false);
@@ -436,6 +515,10 @@ public class DetailActivity extends TvActivity {
         cinemaLayout = !dramaMode && Prefs.bool("detail_layout_cinema", true);
         cinemaEpGrid = Prefs.bool("detail_cinema_ep_grid", false);
         loadSkip();
+        // 预告片功能已删（Koh 定，64/32 都删）：旧自动播开关缓存清掉，
+        // 每片的「上次看的预告」键在 TMDB 匹配到 IMDb 号时清（见刮削回调）。
+        try { Hawk.delete("tmdbTrailerAutoplayEnabled"); }
+        catch (Throwable ignored) {}
         buildUi();
         // 进页数据慢（Koh：等约2秒才刷出来）：详情请求先发、与播放器
         // 初始化并行，种子片名/海报首帧已显，不等播放器建完才要数据。
@@ -444,119 +527,12 @@ public class DetailActivity extends TvActivity {
         resumed = true;
         main.post(tick);
         main.post(watchTick);
-        registerNoisyReceiver();
-        registerPipReceiver();
-    }
-
-    /** 耳机断开时暂停真消费（mobile_noisy_pause，照 A noisyReceiver）。 */
-    private void registerNoisyReceiver() {
-        noisyReceiver = new BroadcastReceiver() {
-            @Override public void onReceive(Context context, Intent intent) {
-                if (Prefs.bool("mobile_noisy_pause", true)
-                        && player != null && player.isPlaying()) {
-                    player.pause();
-                    syncDock();
-                }
-            }
-        };
-        try {
-            registerReceiver(noisyReceiver, new IntentFilter(
-                    android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY));
-        } catch (Throwable ignored) {}
-    }
-
-    /** 小窗控制按钮真消费（mobile_pip_actions）：上一集/播放暂停/下一集，
-     *  单集时换快退/快进（设置副标题口径）。 */
-    private void registerPipReceiver() {
-        pipReceiver = new BroadcastReceiver() {
-            @Override public void onReceive(Context context, Intent intent) {
-                if (player == null) return;
-                int action = intent.getIntExtra("action", -1);
-                switch (action) {
-                    case 0:
-                        if (episodes().size() > 1) playEpisode(episodeIndex - 1);
-                        else player.seekTo(Math.max(0,
-                                player.getCurrentPosition() - 10_000));
-                        break;
-                    case 1:
-                        if (player.isPlaying()) player.pause();
-                        else player.play();
-                        syncDock();
-                        updatePipActions();
-                        break;
-                    case 2:
-                        if (episodes().size() > 1) playEpisode(episodeIndex + 1);
-                        else player.seekTo(player.getCurrentPosition() + 10_000);
-                        break;
-                    default:
-                        break;
-                }
-            }
-        };
-        try {
-            registerReceiver(pipReceiver, new IntentFilter(PIP_ACTION));
-        } catch (Throwable ignored) {}
-    }
-
-    private java.util.List<android.app.RemoteAction> pipActions() {
-        java.util.List<android.app.RemoteAction> actions = new ArrayList<>();
-        boolean multi = episodes().size() > 1;
-        int[] icons = {
-                multi ? android.R.drawable.ic_media_previous
-                        : android.R.drawable.ic_media_rew,
-                player != null && player.isPlaying()
-                        ? android.R.drawable.ic_media_pause
-                        : android.R.drawable.ic_media_play,
-                multi ? android.R.drawable.ic_media_next
-                        : android.R.drawable.ic_media_ff};
-        String[] titles = {multi ? "上一集" : "快退", "播放/暂停",
-                multi ? "下一集" : "快进"};
-        for (int i = 0; i < 3; i++) {
-            Intent intent = new Intent(PIP_ACTION).setPackage(getPackageName())
-                    .putExtra("action", i);
-            android.app.PendingIntent pending = android.app.PendingIntent
-                    .getBroadcast(this, i, intent,
-                            android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                                    | android.app.PendingIntent.FLAG_IMMUTABLE);
-            actions.add(new android.app.RemoteAction(
-                    android.graphics.drawable.Icon.createWithResource(
-                            this, icons[i]),
-                    titles[i], titles[i], pending));
-        }
-        return actions;
-    }
-
-    /** 小窗里播放状态变了刷新按钮图标（暂停↔播放）。 */
-    private void updatePipActions() {
-        if (!isInPictureInPictureMode()
-                || !Prefs.bool("mobile_pip_actions", true)) return;
-        try {
-            setPictureInPictureParams(
-                    new android.app.PictureInPictureParams.Builder()
-                            .setActions(pipActions()).build());
-        } catch (Throwable ignored) {}
     }
 
     /** 弹幕提示真消费（mobile_danmaku_toast）：关时弹幕相关 Toast 全静音。 */
     private void danmakuToast(String text) {
         if (!Prefs.bool("mobile_danmaku_toast", true)) return;
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
-    }
-
-    /** 移动网络提醒真消费（mobile_cellular_hint，照 A：每页只提示一次，
-     *  本地/局域网地址不算）。 */
-    private void hintMeteredNetwork(String url) {
-        if (meteredHinted || !Prefs.bool("mobile_cellular_hint", true)) return;
-        if (url == null) return;
-        String lower = url.toLowerCase(Locale.ROOT);
-        if (!lower.startsWith("http") || lower.contains("://127.0.0.1")
-                || lower.contains("://localhost")) return;
-        ConnectivityManager cm = (ConnectivityManager)
-                getSystemService(CONNECTIVITY_SERVICE);
-        if (cm == null || !cm.isActiveNetworkMetered()) return;
-        meteredHinted = true;
-        Toast.makeText(this, "正在使用移动数据播放，注意流量消耗",
-                Toast.LENGTH_SHORT).show();
     }
 
     // ------------------------------------------------------------ 详情页布局（照原版 A）
@@ -623,7 +599,7 @@ public class DetailActivity extends TvActivity {
             appliedPoster = vodPic;
             Object m = Ui.picModel(vodPic);
             if (m != null) com.bumptech.glide.Glide.with(this).load(m)
-                    .override(posterW, posterH).dontAnimate().centerCrop().into(posterIv);
+                    .override(Ui.imgDim(posterW), Ui.imgDim(posterH)).dontAnimate().centerCrop().into(posterIv);
         }
         leftTexts = new LinearLayout(this);
         leftTexts.setOrientation(LinearLayout.VERTICAL);
@@ -666,11 +642,14 @@ public class DetailActivity extends TvActivity {
         descLp.topMargin = Ui.dp(this, 10);
         leftTexts.addView(descTv, descLp);
         statusTv = Ui.text(this, "", 13, Ui.MUTED);
+        statusTv.setMaxLines(2);
+        statusTv.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams st2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         st2Lp.topMargin = Ui.dp(this, 6);
         leftTexts.addView(statusTv, st2Lp);
         leftInfo.addView(leftTexts, ltLp);
+        if (!cinemaLayout) leftTexts.post(this::applyDescLines);
         left.addView(leftInfo, liLp);
         content.addView(left, new LinearLayout.LayoutParams(leftW0,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -685,7 +664,9 @@ public class DetailActivity extends TvActivity {
         LinearLayout tabRow = new LinearLayout(this);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
         tabRow.setGravity(Gravity.TOP);
-        tabRow.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 4), 0);
+        // 经典版左缘统一基线：右栏内边距 12 已是基线，页签行不再叠一层
+        // 12，页签容器左缘与信息卡/操作行/线路/合集头/选集格同线。
+        tabRow.setPadding(0, 0, Ui.dp(this, 4), 0);
         String[] tabs = {"简介", "剧情", "追更", "剧评", "推荐", "快搜"};
         for (int i = 0; i < tabs.length; i++) {
             final int idx = i;
@@ -719,7 +700,7 @@ public class DetailActivity extends TvActivity {
                 }
                 // 焦点白药丸深字（照原版），落焦即切页签
                 GradientDrawable bg = new GradientDrawable();
-                bg.setColor(has ? Color.WHITE : Color.TRANSPARENT);
+                bg.setColor(has ? Ui.focusColor() : Color.TRANSPARENT);
                 bg.setCornerRadius(Ui.dp(this, 999));
                 tab.setBackground(bg);
                 if (has) selectTab(idx, false);
@@ -819,6 +800,9 @@ public class DetailActivity extends TvActivity {
         card.addView(mdbRowHost, mdbLp);
         peopleTv = Ui.text(this, "", 13, Ui.MUTED);
         peopleTv.setMaxLines(2);
+        // 首帧占满两行高：演职晚到只填字，不把操作行/选集顶下去跳一截；
+        // 没演职时空占位（INVISIBLE 口径在填数据处保持，不折高）。
+        peopleTv.setMinLines(2);
         peopleTv.setEllipsize(TextUtils.TruncateAt.END);
         card.addView(peopleTv, tmLp);
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
@@ -845,7 +829,7 @@ public class DetailActivity extends TvActivity {
         actionRow.addView(collectBtn, ablp);
         collectBtn.setOnClickListener(v -> toggleCollect());
         descBtn = Ui.capsule(this, "简介");
-        // 简介/预告两版都不要（Koh 2026-12-27 经典版点名删简介/摸鱼/预告）：
+        // 简介两版都不要（Koh 2026-12-27 经典版点名删简介/摸鱼）：
         // 根本不进操作行。经典只剩播放中/收藏/上下影院，影院四颗。
         descBtn.setVisibility(View.GONE);
         descBtn.setFocusable(false);
@@ -854,10 +838,6 @@ public class DetailActivity extends TvActivity {
             applyDescLines();
             descBtn.setText(descExpanded ? "收起简介" : "简介");
         });
-        trailerBtn = Ui.capsule(this, "预告");
-        trailerBtn.setVisibility(View.GONE);
-        trailerBtn.setFocusable(false);
-        trailerBtn.setOnClickListener(v -> playTrailer(true));
         // 操作行定高：选集滚动/焦点变化不许带动它上下抖（Koh 真机）
         LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44));
@@ -996,7 +976,7 @@ public class DetailActivity extends TvActivity {
         if (!cinemaLayout) {
             actionRow.addView(layoutBtn, ablp);
             // 经典操作行绘制前强制三颗（播放中/收藏/上下影院），
-            // 简介/摸鱼/预告画出来之前摘掉，不闪现。
+            // 简介/摸鱼画出来之前摘掉，不闪现。
             actionRow.getViewTreeObserver().addOnPreDrawListener(() -> {
                 if (!destroyed && !cinemaLayout) {
                     Button[] keep = {continueBtn, collectBtn, layoutBtn};
@@ -1077,19 +1057,19 @@ public class DetailActivity extends TvActivity {
             castLp.topMargin = Ui.dp(this, 12);
             card.addView(cinemaCastRow, peopleIdx + 1, castLp);
             peopleTv.setMaxLines(1);
+            // 占位高与主演头像行总高（32+上距12，扣本行上距6）对齐：
+            // 头像行出来换掉本行时卡高不变，操作行不先挤后折。
+            peopleTv.setMinHeight(Ui.dp(this, 38));
             peopleTv.setTextSize(Ui.sp(this, 14));
             infoCol.addView(card, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             // 上下影院操作行只留播放中/收藏/弹幕/经典版四颗，整行重建：
             // Koh 真机那颗长钮「摸鱼弹幕搜索」不要了（2026-12-27 两次点名），
             // 不靠 removeView 猜哪颗，行里只加这四颗，经典版不再被挤竖排。
-            // 预告在全屏更多设置里还有入口，经典版操作行原样保留。
             descBtn.setVisibility(View.GONE);
-            trailerBtn.setVisibility(View.GONE);
             descBtn.setFocusable(false);
-            trailerBtn.setFocusable(false);
             // 文案写死：站源伪线路名（摸鱼弹幕搜索）不许借任何钮上屏
-            danmakuBtn.setText("弹幕");
+            danmakuBtn.setText("弹幕 " + (danmaku != null && danmaku.isEnabled2() ? "开" : "关"));
             layoutBtn.setText("经典版");
             actionRow.removeAllViews();
             actionRow.addView(continueBtn);
@@ -1135,7 +1115,8 @@ public class DetailActivity extends TvActivity {
                 }
                 return true;
             });
-            statusTv.setMaxLines(1);
+            // 剧场版长错误两行看全（旧版单行省略号，长原因看不全）
+            statusTv.setMaxLines(2);
             statusTv.setEllipsize(TextUtils.TruncateAt.END);
             LinearLayout.LayoutParams statusCinemaLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1395,14 +1376,17 @@ public class DetailActivity extends TvActivity {
             remarkTv.setVisibility(!descExpanded
                     && !TextUtils.isEmpty(remarkTv.getText())
                     ? View.VISIBLE : View.GONE);
-        if (!descExpanded) { descTv.setMaxLines(7); return; }
-        int lines = 12;
+        int cap = descExpanded ? 12 : 7;
+        int lines = cap;
         if (leftTexts != null && leftTexts.getHeight() > 0) {
             int used = 0;
             for (int i = 0; i < leftTexts.getChildCount(); i++) {
                 View c = leftTexts.getChildAt(i);
                 if (c == descTv || c.getVisibility() == View.GONE) continue;
-                used += c.getHeight();
+                // 状态行按两行预留：错误文案变两行时简介不把状态挤出
+                used += c == statusTv
+                        ? Math.max(c.getHeight(), statusTv.getLineHeight() * 2)
+                        : c.getHeight();
                 ViewGroup.LayoutParams lp = c.getLayoutParams();
                 if (lp instanceof ViewGroup.MarginLayoutParams)
                     used += ((ViewGroup.MarginLayoutParams) lp).topMargin
@@ -1413,7 +1397,9 @@ public class DetailActivity extends TvActivity {
                 used += ((ViewGroup.MarginLayoutParams) dlp).topMargin;
             int lh = Math.max(1, descTv.getLineHeight());
             int fit = (leftTexts.getHeight() - used) / lh;
-            lines = Math.max(7, Math.min(12, fit));
+            // 默认 7 行也按实测剩余高收：小屏/备注+Logo 都在时
+            // 旧版简介 7 行把底部状态行挤出左栏看不见。
+            lines = Math.max(2, Math.min(cap, fit));
         }
         descTv.setMaxLines(lines);
     }
@@ -1593,8 +1579,13 @@ public class DetailActivity extends TvActivity {
         for (int i = 0; i < pages; i++) {
             final int pg = i;
             int firstPos = i * 50, lastPos = Math.min(count - 1, firstPos + 49);
-            int firstNum = (epReverse ? count - 1 - firstPos : firstPos) + 1;
-            int lastNum = (epReverse ? count - 1 - lastPos : lastPos) + 1;
+            // 分段标签用真集号（源名解析，含 720/1080），解析不出才退序号；
+            // 倒序时首尾随显示序翻（如 1080-1031）。
+            int firstReal = realPos(firstPos), lastReal = realPos(lastPos);
+            int firstNum = parseEpisodeNum(episodes().get(firstReal).name);
+            if (firstNum <= 0) firstNum = firstReal + 1;
+            int lastNum = parseEpisodeNum(episodes().get(lastReal).name);
+            if (lastNum <= 0) lastNum = lastReal + 1;
             Button chip = Ui.capsule(this,
                     firstNum == lastNum ? String.valueOf(firstNum) : firstNum + "-" + lastNum);
             chip.setTextSize(Ui.sp(this, 12));
@@ -1839,11 +1830,13 @@ public class DetailActivity extends TvActivity {
                 android.graphics.drawable.StateListDrawable bg =
                         new android.graphics.drawable.StateListDrawable();
                 GradientDrawable focused = Ui.focusDrawable();
-                focused.setColor(Color.argb(82, 255, 255, 255));
+                focused.setColor(Color.argb(82, Color.red(Ui.focusColor()),
+                        Color.green(Ui.focusColor()), Color.blue(Ui.focusColor())));
                 focused.setCornerRadius(Ui.dp(DetailActivity.this, 10));
                 focused.setStroke(Math.max(1, Ui.dp(DetailActivity.this, 1.5f)), Ui.focusColor());
                 GradientDrawable normal = new GradientDrawable();
-                normal.setColor(Color.argb(77, 35, 43, 56));
+                normal.setColor(Color.argb(77, Color.red(Ui.PANEL),
+                        Color.green(Ui.PANEL), Color.blue(Ui.PANEL)));
                 normal.setCornerRadius(Ui.dp(DetailActivity.this, 10));
                 bg.addState(new int[]{android.R.attr.state_focused}, focused);
                 bg.addState(new int[]{}, normal);
@@ -1883,10 +1876,12 @@ public class DetailActivity extends TvActivity {
             LinearLayout box = new LinearLayout(DetailActivity.this);
             box.setOrientation(LinearLayout.VERTICAL);
             box.setFocusable(true);
-            box.setForeground(Ui.posterFrame(DetailActivity.this));
             ImageView iv = new ImageView(DetailActivity.this);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
             iv.setBackgroundColor(Ui.PANEL);
+            // 焦点框只圈图不圈字：框挂图片前景，状态跟随整卡焦点
+            iv.setDuplicateParentStateEnabled(true);
+            iv.setForeground(Ui.posterFrame(DetailActivity.this));
             box.addView(iv, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(DetailActivity.this, 110)));
             TextView tv = Ui.text(DetailActivity.this, "", 13, Ui.TEXT);
@@ -1895,12 +1890,15 @@ public class DetailActivity extends TvActivity {
             box.addView(tv);
             TextView sub = Ui.text(DetailActivity.this, "", 12, Ui.MUTED);
             sub.setMaxLines(2);
+            // 副题空占位：恒占两行高，同排卡等高不塌
+            sub.setMinLines(2);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             box.addView(sub);
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            int m = Ui.dp(DetailActivity.this, 5);
-            lp.setMargins(m, m, m, m);
+            // 左缘与标题同基线（左距0）、列间10、末列右距在绑格时清零
+            lp.setMargins(0, Ui.dp(DetailActivity.this, 5),
+                    Ui.dp(DetailActivity.this, 10), Ui.dp(DetailActivity.this, 5));
             box.setLayoutParams(lp);
             return new Holder(box, iv, tv, sub, null);
         }
@@ -1909,8 +1907,21 @@ public class DetailActivity extends TvActivity {
             String action = it.length > 2 ? it[2] : "";
             h.tv.setText(it[0]);
             if (h.sub != null) {
-                h.sub.setText(it.length > 3 ? it[3] : "");
-                h.sub.setVisibility(it.length > 3 && !it[3].isEmpty() ? View.VISIBLE : View.GONE);
+                boolean hasSub = it.length > 3 && !it[3].isEmpty();
+                h.sub.setText(hasSub ? it[3] : "");
+                // 海报格副题空也占位等高；单列行空副题照旧收起不留空行
+                h.sub.setVisibility(hasSub || getItemViewType(pos) == 0
+                        ? View.VISIBLE : View.GONE);
+            }
+            if (getItemViewType(pos) == 0
+                    && h.box.getLayoutParams() instanceof RecyclerView.LayoutParams) {
+                RecyclerView.LayoutParams lp =
+                        (RecyclerView.LayoutParams) h.box.getLayoutParams();
+                int right = pos % 4 == 3 ? 0 : Ui.dp(DetailActivity.this, 10);
+                if (lp.rightMargin != right) {
+                    lp.rightMargin = right;
+                    h.box.setLayoutParams(lp);
+                }
             }
             if (h.iv != null) {
                 boolean avatar = action.startsWith("cast:") || action.startsWith("dreview:")
@@ -2228,6 +2239,8 @@ public class DetailActivity extends TvActivity {
         } else {
             Object m = Ui.picModel(pic);
             if (m != null) com.bumptech.glide.Glide.with(this).load(m)
+                    .override(Ui.imgDim(1280), Ui.imgDim(720))
+                    .format(com.bumptech.glide.load.DecodeFormat.PREFER_RGB_565)
                     .dontAnimate().centerCrop().into(playerBgIv);
         }
     }
@@ -2276,6 +2289,11 @@ public class DetailActivity extends TvActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         chromeStatus = Ui.text(this, "", 13, Color.WHITE);
         chromeStatus.setShadowLayer(Ui.dp(this, 3), 0f, 1f, Color.argb(115, 0, 0, 0));
+        // 长错误限宽两行看全，不把左标题挤没、也不溢出屏外
+        chromeStatus.setMaxLines(2);
+        chromeStatus.setEllipsize(TextUtils.TruncateAt.END);
+        chromeStatus.setGravity(Gravity.END);
+        chromeStatus.setMaxWidth(Ui.realMetrics(this).widthPixels * 45 / 100);
         top.addView(chromeStatus);
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2363,15 +2381,6 @@ public class DetailActivity extends TvActivity {
         miniLp.gravity = Gravity.BOTTOM;
         miniLp.setMargins(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
         playerFrame.addView(miniProgress, miniLp);
-        // 亮度黑遮罩：盖视频层、控件/弹幕在其上（照 A PlayerDimOverlay 像素乘法）
-        dimOverlay = new View(this);
-        dimOverlay.setBackgroundColor(Color.BLACK);
-        dimOverlay.setAlpha(0f);
-        dimOverlay.setVisibility(View.GONE);
-        playerFrame.addView(dimOverlay, Math.min(1, playerFrame.getChildCount()),
-                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-        applyOsd();
         applyControlStyle();
         applySubtitleStyle();
         syncDock();
@@ -2467,7 +2476,7 @@ public class DetailActivity extends TvActivity {
             float u = Ui.dp(getContext(), 1);
             if (isFocused()) {
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(Color.WHITE);
+                paint.setColor(Ui.focusColor());
                 canvas.drawRoundRect(cx - 18 * u, cy - 18 * u, cx + 18 * u, cy + 18 * u,
                         18 * u, 18 * u, paint);
             }
@@ -2502,6 +2511,8 @@ public class DetailActivity extends TvActivity {
 
     private void syncDock() {
         syncTabIcons();
+        if (danmakuBtn != null)
+            danmakuBtn.setText("弹幕 " + (danmaku != null && danmaku.isEnabled2() ? "开" : "关"));
         boolean playing = player != null && player.isPlaying();
         String[] labels = {
                 playing ? "暂停" : "播放",
@@ -2521,6 +2532,17 @@ public class DetailActivity extends TvActivity {
             if (dock[i] == null) continue;
             dock[i].setText(labels[i]);
             dock[i].setTextSize(Ui.sp(DetailActivity.this, labels[i].length() > 5 ? 13 : 15));
+            // 字号档调大时胶囊高跟着字走，不裁字脚（定高 40 只作下限）
+            ViewGroup.LayoutParams dockLp = dock[i].getLayoutParams();
+            if (dockLp != null) {
+                int needH = Math.max(Ui.dp(this, 40),
+                        (int) Math.ceil(dock[i].getTextSize() * 1.6f)
+                                + Ui.dp(this, 12));
+                if (dockLp.height != needH) {
+                    dockLp.height = needH;
+                    dock[i].setLayoutParams(dockLp);
+                }
+            }
             boolean dim = (i == 2 && episodeIndex <= 0)
                     || (i == 3 && episodeIndex >= episodes().size() - 1)
                     || (i == 6 && !subtitleOn)
@@ -2578,20 +2600,14 @@ public class DetailActivity extends TvActivity {
         }
         if (rx != TrafficStats.UNSUPPORTED) { lastRxBytes = rx; lastRxTime = now; }
         String clock = clockFmt.format(new Date(now));
-        if (now - osdPrefsAt > 5000) {
-            osdPrefsAt = now;
-            osdShowSpeed = Prefs.bool("mobile_osd_speed", true);
-            osdShowTime = Prefs.bool("mobile_osd_time", true);
-        }
-        boolean showSpeed = osdShowSpeed;
-        boolean showTime = osdShowTime;
         StringBuilder st = new StringBuilder();
         if (!playErrorText.isEmpty()) st.append(playErrorText);
-        if (showSpeed && !netSpeedText.isEmpty()) {
+        if (!netSpeedText.isEmpty()) {
             if (st.length() > 0) st.append("  ");
             st.append(netSpeedText);
         }
-        if (showTime) { if (st.length() > 0) st.append("  "); st.append(clock); }
+        if (st.length() > 0) st.append("  ");
+        st.append(clock);
         chromeStatus.setText(st.toString());
         chromeStatus.setVisibility(st.length() > 0 ? View.VISIBLE : View.GONE);
     }
@@ -2605,7 +2621,6 @@ public class DetailActivity extends TvActivity {
                 syncDock();
                 break;
             case 1:
-                if (trailerMode) { exitTrailer(); break; }
                 if (episodeIndex < 0) {
                     Toast.makeText(this, "先选一集再刷新", Toast.LENGTH_SHORT).show();
                     break;
@@ -2729,7 +2744,7 @@ public class DetailActivity extends TvActivity {
         }
     }
 
-    /** 数值行填充比例：亮度 100% 满、50% 半，其余按各自量程。 */
+    /** 数值行填充比例：百分比按百分之百，其余按各自量程。 */
     private float panelFillFraction(String label) {
         if (label == null) return 0f;
         java.util.regex.Matcher m = java.util.regex.Pattern
@@ -2740,7 +2755,6 @@ public class DetailActivity extends TvActivity {
         if (!found) return 0f;
         float f;
         if (label.contains("%")) f = v / 100f;
-        else if (label.contains("屏显·字号")) f = (v - 8) / 16f;
         else if (label.contains("字幕字号")) f = (v - 16) / 32f;
         else if (label.contains("定时关闭")) f = v / 60f;
         else if (label.contains("倍速")) f = (v - 0.5f) / 2.5f;
@@ -2776,7 +2790,9 @@ public class DetailActivity extends TvActivity {
             return;
         }
         int from = clip.getLevel();
-        if (!animate || from == target) { clip.setLevel(target); return; }
+        if (!animate || Ui.lite32() || from == target) {
+            clip.setLevel(target); return;
+        }
         android.animation.ValueAnimator anim =
                 android.animation.ValueAnimator.ofInt(from, target);
         anim.setDuration(140);
@@ -2804,42 +2820,8 @@ public class DetailActivity extends TvActivity {
     }
 
     // ------------------------------------------------------------ 更多设置（照原版全搬）
-    // 分组/行序照 A ModernPlayerSettings：快捷 / 播放 / 弹幕 / 屏显 / 音视频 / 信息；
-    // C 版已有的画质/倍速/比例/画中画/预告保留并入对应组，不丢项。
+    // 分组：播放 / 弹幕 / 音视频 / 信息。
     private String onOff(boolean on) { return on ? "开" : "关"; }
-
-    private String repeatMode() {
-        String m = Prefs.str("mobile_play_repeat", "Order");
-        return "Loop".equals(m) || "One".equals(m) ? m : "Order";
-    }
-
-    private String repeatLabel() {
-        String m = repeatMode();
-        return "Loop".equals(m) ? "列表循环" : "One".equals(m) ? "单集循环" : "顺序播放";
-    }
-
-    private int osdFontSize() {
-        return Math.max(8, Math.min(24, Prefs.integer("mobile_osd_font", 12)));
-    }
-
-    /** 屏显真消费：标题/进度显隐 + 字号（时间/网速在 updateChrome 里按开关拼）。 */
-    private void applyOsd() {
-        if (chromeTitle == null) return;
-        int fs = osdFontSize();
-        chromeTitle.setVisibility(Prefs.bool("mobile_osd_title", true)
-                ? View.VISIBLE : View.GONE);
-        chromeTitle.setTextSize(Ui.sp(this, fs + 4));
-        chromeStatus.setTextSize(Ui.sp(this, fs + 1));
-        boolean prog = Prefs.bool("mobile_osd_progress", true);
-        elapsedTv.setVisibility(prog ? View.VISIBLE : View.GONE);
-        remainTv.setVisibility(prog ? View.VISIBLE : View.GONE);
-        if (progressView != null)
-            progressView.setVisibility(prog ? View.VISIBLE : View.GONE);
-        elapsedTv.setTextSize(Ui.sp(this, fs + 2));
-        remainTv.setTextSize(Ui.sp(this, fs + 2));
-        if (player != null && fullscreen && controlsVisible)
-            updateChrome(player.getCurrentPosition(), player.getDuration());
-    }
 
     /** 控件样式真消费：经典=底部整条深底+内缩进度；影院=无底框悬浮胶囊
      *  + 全宽进度条（时间/胶囊行仍内缩对齐）。中央不放控件，电视只用底栏。 */
@@ -2868,40 +2850,12 @@ public class DetailActivity extends TvActivity {
             chromeDockRow.setPadding(rowPad, 0, rowPad, 0);
     }
 
-    private void applyFlip() {
-        if (surface == null) return;
-        surface.setScaleX(mirrored ? -1f : 1f);
-        surface.setScaleY(flipY ? -1f : 1f);
-    }
-
-    private void applyAudioOnly() {
-        if (surface != null) surface.setVisibility(audioOnly ? View.INVISIBLE : View.VISIBLE);
-        if (danmaku != null && audioOnly) danmaku.setVisibility(View.GONE);
-        else if (danmaku != null && danmaku.isEnabled2()) danmaku.setVisibility(View.VISIBLE);
-    }
-
-    private void applyBrightness() {
-        if (dimOverlay == null) return;
-        float level = brightnessLevel;
-        float alpha;
-        if (level >= 1f) alpha = 0f;
-        else if (level > 0.5f) alpha = 0.15f * (1f - level) / 0.5f;
-        else alpha = 0.15f + (0.5f - Math.max(0f, level)) / 0.48f * 0.73f;
-        alpha = Math.max(0f, Math.min(0.88f, alpha));
-        dimOverlay.setAlpha(alpha);
-        dimOverlay.setVisibility(alpha > 0.001f ? View.VISIBLE : View.GONE);
-    }
-
     private void applySubtitleStyle() {
         if (subtitleTv == null) return;
         int size = Math.max(12, Math.min(72, Prefs.integer("mobile_sub_text_size", 24)));
         subtitleTv.setTextSize(Ui.sp(this, size));
-        int color = Prefs.integer("mobile_sub_color", 0);
-        subtitleTv.setTextColor(color == 1 ? Color.YELLOW
-                : color == 2 ? Color.parseColor("#FF9EC6") : Color.WHITE);
-        if (Prefs.bool("mobile_sub_stroke", false))
-            subtitleTv.setShadowLayer(Ui.dp(this, 4), 0f, 0f, Color.BLACK);
-        else subtitleTv.setShadowLayer(Ui.dp(this, 3), 1f, 1f, Color.BLACK);
+        subtitleTv.setTextColor(Color.WHITE);
+        subtitleTv.setShadowLayer(Ui.dp(this, 3), 1f, 1f, Color.BLACK);
         int offset = Math.max(0, Math.min(60,
                 Prefs.integer("mobile_sub_offset_percent", 0)));
         ViewGroup.LayoutParams raw = subtitleTv.getLayoutParams();
@@ -2924,66 +2878,25 @@ public class DetailActivity extends TvActivity {
         java.util.function.IntFunction<Runnable> backRow =
                 row -> () -> showMoreSettings(backTo, row);
 
-        // —— 快捷 ——
-        boolean canMirror = renderMode() == 0;
-        add.accept("左右翻转  " + (canMirror ? onOff(mirrored) : "需 TextureView 渲染"), () -> {
-            if (!canMirror) {
-                Toast.makeText(this, "左右翻转需先在「播放与解码」切 TextureView",
-                        Toast.LENGTH_SHORT).show();
-                return;
-            }
-            mirrored = !mirrored;
-            applyFlip();
-            showMoreSettings(backTo, 0);
-        });
-        add.accept("上下翻转  " + (canMirror ? onOff(flipY) : "需 TextureView 渲染"), () -> {
-            if (!canMirror) {
-                Toast.makeText(this, "上下翻转需先在「播放与解码」切 TextureView",
-                        Toast.LENGTH_SHORT).show();
-                return;
-            }
-            flipY = !flipY;
-            applyFlip();
-            showMoreSettings(backTo, 1);
-        });
-        add.accept("听视频  " + onOff(audioOnly), () -> {
-            audioOnly = !audioOnly;
-            applyAudioOnly();
-            showMoreSettings(backTo, 2);
-        });
-        add.accept("后台播放  " + onOff(Prefs.bool("mobile_bg_play", false)), () -> {
-            boolean on = !Prefs.bool("mobile_bg_play", false);
-            Hawk.put("mobile_bg_play", on);
-            if (player != null) player.setWakeMode(on
-                    ? C.WAKE_MODE_NETWORK : C.WAKE_MODE_NONE);
-            Toast.makeText(this, "后台播放" + (on ? "已开：退到后台继续播" : "已关"),
-                    Toast.LENGTH_SHORT).show();
-            showMoreSettings(backTo, 3);
-        });
-
         // —— 播放 ——
         int r0 = labels.size();
         add.accept("定时关闭  " + (sleepMinutes > 0 ? sleepMinutes + " 分钟" : "未开启"),
                 () -> showSleepTimer(backRow.apply(r0)));
-        add.accept("播放顺序  " + repeatLabel(), () -> showRepeat(backRow.apply(r0 + 1)));
         loadSkip();
         add.accept("跳过片头片尾  " + (skipIntro > 0 || skipOutro > 0
                         ? skipIntro + "s / " + skipOutro + "s" : "未设置"),
-                () -> showSkipPage(backRow.apply(r0 + 2)));
+                () -> showSkipPage(backRow.apply(r0 + 1)));
         add.accept("长按倍速  " + speedLabel(longPressSpeed()),
-                () -> showLongPressSpeed(backRow.apply(r0 + 3)));
-        add.accept("播放内核  EXO", () -> showEngine(backRow.apply(r0 + 4)));
+                () -> showLongPressSpeed(backRow.apply(r0 + 2)));
         add.accept("控件样式  " + (Prefs.integer("mobile_player_style", 0) == 1
                         ? "影院" : "经典"),
-                () -> showControlStyle(backRow.apply(r0 + 5)));
+                () -> showControlStyle(backRow.apply(r0 + 3)));
         add.accept("倍速选择  " + speedLabel(speed),
-                () -> showSpeed(dock[11], backRow.apply(r0 + 6)));
+                () -> showSpeed(dock[11], backRow.apply(r0 + 4)));
         add.accept("画质选择  " + qualityLabel(),
-                () -> showQuality(backRow.apply(r0 + 7)));
+                () -> showQuality(backRow.apply(r0 + 5)));
         add.accept("画面比例  " + scaleName(scaleMode()),
-                () -> showScale(backRow.apply(r0 + 8)));
-        add.accept("画中画", () -> enterPip(true));
-        add.accept("预告片", () -> playTrailer(true));
+                () -> showScale(backRow.apply(r0 + 6)));
 
         // —— 弹幕 ——
         int d0 = labels.size();
@@ -2993,48 +2906,24 @@ public class DetailActivity extends TvActivity {
         });
         add.accept("弹幕设置", () -> showDanmakuSettings(backRow.apply(d0 + 1)));
 
-        // —— 屏显 ——
+        // —— 屏显只留迷你进度条 ——
         int o0 = labels.size();
-        String[][] osd = {
-                {"时间", "mobile_osd_time"}, {"网速", "mobile_osd_speed"},
-                {"进度", "mobile_osd_progress"}, {"标题", "mobile_osd_title"}};
-        for (int i = 0; i < osd.length; i++) {
-            final int at = o0 + i;
-            final String key = osd[i][1];
-            add.accept("屏显·" + osd[i][0] + "  " + onOff(Prefs.bool(key, true)), () -> {
-                Hawk.put(key, !Prefs.bool(key, true));
-                applyOsd();
-                showMoreSettings(backTo, at);
-            });
-        }
-        add.accept("屏显·字号  " + osdFontSize(), () -> {
-            int next = osdFontSize() >= 24 ? 8 : osdFontSize() + 2;
-            Hawk.put("mobile_osd_font", next);
-            applyOsd();
-            showMoreSettings(backTo, o0 + 4);
-        });
         add.accept("迷你进度条  " + bottomProgressLabel(bottomProgressMode()),
-                () -> showBottomProgress(backRow.apply(o0 + 5)));
+                () -> showBottomProgress(backRow.apply(o0)));
 
         // —— 音视频 ——
         int a0 = labels.size();
         add.accept("播放与解码", () -> showDecodeMenu(backRow.apply(a0)));
-        add.accept("亮度  " + Math.round(brightnessLevel * 100) + "%",
-                () -> showBrightness(backRow.apply(a0 + 1)));
         add.accept("音轨  " + audioTrackCount + " 条",
-                () -> showAudioTracks(dock[11], backRow.apply(a0 + 2)));
-        add.accept("视轨  " + qualityLabel(),
-                () -> showQuality(backRow.apply(a0 + 3)));
+                () -> showAudioTracks(dock[11], backRow.apply(a0 + 1)));
         add.accept("字幕  " + (subtitleOn ? "已开启" : "关闭")
                         + (externalSubs.isEmpty() ? "" : " · 外挂" + externalSubs.size() + "条"),
-                () -> showSubtitles(dock[11], backRow.apply(a0 + 4)));
+                () -> showSubtitles(dock[11], backRow.apply(a0 + 2)));
         add.accept("字幕设置  字号、时间轴",
-                () -> showSubtitleSettings(backRow.apply(a0 + 5)));
+                () -> showSubtitleSettings(backRow.apply(a0 + 3)));
 
         // —— 信息 ——
         int i0 = labels.size();
-        add.accept("播放地址", () -> showPlayUrl(backRow.apply(i0)));
-        add.accept("播放信息", () -> showPlayerInfo(backRow.apply(i0 + 1)));
         add.accept("重载视频", () -> {
             if (episodeIndex >= 0) playEpisode(episodeIndex, true);
             else Toast.makeText(this, "还没开始播放", Toast.LENGTH_SHORT).show();
@@ -3053,7 +2942,7 @@ public class DetailActivity extends TvActivity {
             if (sleepMinutes > 0) main.postDelayed(sleepPause, sleepMinutes * 60_000L);
             return "定时关闭  " + (sleepMinutes > 0 ? sleepMinutes + " 分钟" : "未开启");
         });
-        adj.put(r0 + 3, dir -> { // 长按倍速 2/3/4
+        adj.put(r0 + 2, dir -> { // 长按倍速 2/3/4
             float[] vals = {2f, 3f, 4f};
             int at = 1;
             for (int i = 0; i < vals.length; i++) if (vals[i] == longPressSpeed()) at = i;
@@ -3061,7 +2950,7 @@ public class DetailActivity extends TvActivity {
             Hawk.put("mobile_long_press_speed", vals[at]);
             return "长按倍速  " + speedLabel(vals[at]);
         });
-        adj.put(r0 + 6, dir -> { // 倍速
+        adj.put(r0 + 4, dir -> { // 倍速
             float[] speeds = {0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f};
             int at = 2;
             for (int i = 0; i < speeds.length; i++) if (speeds[i] == speed) at = i;
@@ -3072,36 +2961,7 @@ public class DetailActivity extends TvActivity {
             syncDock();
             return "倍速选择  " + speedLabel(speed);
         });
-        adj.put(o0 + 4, dir -> { // 屏显字号 8-24 步进2
-            int next = Math.max(8, Math.min(24, osdFontSize() + dir * 2));
-            Hawk.put("mobile_osd_font", next);
-            applyOsd();
-            return "屏显·字号  " + next;
-        });
-        adj.put(a0 + 1, dir -> { // 亮度 10-100 步进5
-            int next = Math.max(10, Math.min(100,
-                    Math.round(brightnessLevel * 100) + dir * 5));
-            brightnessLevel = next / 100f;
-            applyBrightness();
-            return "亮度  " + next + "%";
-        });
         showPanel(dock[11], labels, -1, idx -> actions.get(idx).run(), backTo, focusRow, adj);
-    }
-
-    private void showRepeat(Runnable backTo) {
-        String[] modes = {"Order", "Loop", "One"};
-        String[] names = {"顺序播放", "列表循环", "单集循环"};
-        List<String> labels = new ArrayList<>();
-        int sel = 0;
-        for (int i = 0; i < modes.length; i++) {
-            labels.add(names[i]);
-            if (modes[i].equals(repeatMode())) sel = i;
-        }
-        showPanel(dock[11], labels, sel, idx -> {
-            Hawk.put("mobile_play_repeat", modes[idx]);
-            if ("One".equals(modes[idx]) && preloadQueued) cancelPreload();
-            Toast.makeText(this, "播放顺序：" + names[idx], Toast.LENGTH_SHORT).show();
-        }, backTo);
     }
 
     private void showSkipPage(Runnable backTo) {
@@ -3125,13 +2985,6 @@ public class DetailActivity extends TvActivity {
             });
         }
         showPanel(dock[11], labels, -1, idx -> actions.get(idx).run(), backTo);
-    }
-
-    private void showEngine(Runnable backTo) {
-        List<String> labels = new ArrayList<>();
-        labels.add("EXO 播放器（TV 版只用 EXO，IJK 已删）");
-        showPanel(dock[11], labels, 0, idx ->
-                Toast.makeText(this, "播放内核：EXO", Toast.LENGTH_SHORT).show(), backTo);
     }
 
     private void showControlStyle(Runnable backTo) {
@@ -3159,20 +3012,6 @@ public class DetailActivity extends TvActivity {
         labels.add("Dolby Vision  " + (dvMode() == 2 ? "兼容输出" : "自动检测"));
         actions.add(() -> showDv(() -> showDecodeMenu(backTo)));
         showPanel(dock[11], labels, -1, idx -> actions.get(idx).run(), backTo);
-    }
-
-    private void showBrightness(Runnable backTo) {
-        int[] vals = {10, 25, 50, 75, 100};
-        List<String> labels = new ArrayList<>();
-        int sel = -1;
-        for (int i = 0; i < vals.length; i++) {
-            labels.add(vals[i] + "%");
-            if (Math.round(brightnessLevel * 100) == vals[i]) sel = i;
-        }
-        showPanel(dock[11], labels, sel, idx -> {
-            brightnessLevel = vals[idx] / 100f;
-            applyBrightness();
-        }, backTo);
     }
 
     private void showDanmakuSettings(Runnable backTo) {
@@ -3233,8 +3072,8 @@ public class DetailActivity extends TvActivity {
             if (danmaku != null) danmaku.refreshParams();
             showDanmakuSettings(backTo);
         });
-        add.accept("外观细调（色池/字体/特效）在设置·弹幕外观", () ->
-                Toast.makeText(this, "色池、字体、特效在 设置 → 弹幕外观 里改",
+        add.accept("外观细调（字体/配色）在设置·弹幕外观", () ->
+                Toast.makeText(this, "字体、配色在 设置 → 弹幕外观 里改",
                         Toast.LENGTH_LONG).show());
         java.util.Map<Integer, java.util.function.IntFunction<String>> adj =
                 new java.util.HashMap<>();
@@ -3296,17 +3135,6 @@ public class DetailActivity extends TvActivity {
             applySubtitleStyle();
             showSubtitleSettings(backTo);
         });
-        int color = Prefs.integer("mobile_sub_color", 0);
-        add.accept("字幕颜色  " + (color == 1 ? "黄" : color == 2 ? "粉" : "白"), () -> {
-            Hawk.put("mobile_sub_color", (color + 1) % 3);
-            applySubtitleStyle();
-            showSubtitleSettings(backTo);
-        });
-        add.accept("字幕描边  " + onOff(Prefs.bool("mobile_sub_stroke", false)), () -> {
-            Hawk.put("mobile_sub_stroke", !Prefs.bool("mobile_sub_stroke", false));
-            applySubtitleStyle();
-            showSubtitleSettings(backTo);
-        });
         // 只提供真能生效的延后（提前需内核改时间轴，做不到就不摆假选项）
         if (subtitleDelayMs < 0) subtitleDelayMs = 0;
         long[] shifts = {500, 1000};
@@ -3346,82 +3174,6 @@ public class DetailActivity extends TvActivity {
         showPanel(dock[11], labels, -1, idx -> actions.get(idx).run(), backTo, -1, adj);
     }
 
-    private void showPlayUrl(Runnable backTo) {
-        List<String> labels = new ArrayList<>();
-        labels.add("影片  " + (vodName == null ? "" : vodName)
-                + (episodeName().isEmpty() ? "" : " · " + episodeName()));
-        labels.add("地址（点按复制）  " + (currentPlayUrl == null || currentPlayUrl.isEmpty()
-                ? "还没起播" : currentPlayUrl));
-        if (currentPlayHeaders != null && !currentPlayHeaders.isEmpty()) {
-            labels.add("请求头  " + currentPlayHeaders.size() + " 项");
-            for (Map.Entry<String, String> e : currentPlayHeaders.entrySet())
-                labels.add(e.getKey() + "  " + e.getValue());
-        }
-        showPanel(dock[11], labels, -1, idx -> {
-            if (idx == 1 && currentPlayUrl != null && !currentPlayUrl.isEmpty()) {
-                android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                        getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText(
-                            "播放地址", currentPlayUrl));
-                    Toast.makeText(this, "播放地址已复制", Toast.LENGTH_SHORT).show();
-                }
-            }
-        }, backTo);
-    }
-
-    /** 照 A 下集预载实时状态（播放信息）：L3 就绪/预解析中/待入队/失败/未触发。 */
-    private String preloadStatusText() {
-        if (preloadQueued) return precacheBytes > 0
-                ? String.format(java.util.Locale.US, "L3 无缝已就绪（预缓 %.1f MB）", precacheBytes / (1024.0 * 1024.0))
-                : "L3 无缝已就绪（队列预读）";
-        if (preloadResolving) return "L1 正在预解析下一集…";
-        if (preloadIdx >= 0 && preloadUrl != null) return "L1 已就绪（待入队）";
-        if (preloadFailCount > 0) return "下集预解析失败，切集时将实时重解析";
-        return "未触发";
-    }
-
-    private void showPlayerInfo(Runnable backTo) {
-        List<String> labels = new ArrayList<>();
-        labels.add("内核  EXO");
-        labels.add("分辨率  " + (videoW > 0 ? videoW + "x" + videoH : "未知"));
-        labels.add("视轨  " + qualityLabel());
-        labels.add("音轨  " + audioTrackCount + " 条");
-        int subCount = 0;
-        if (player != null) for (Tracks.Group g : player.getCurrentTracks().getGroups())
-            if (g.getType() == C.TRACK_TYPE_TEXT) subCount += g.length;
-        labels.add("字幕  " + subCount + " 条"
-                + (externalSubs.isEmpty() ? "" : " · 外挂" + externalSubs.size() + "条"));
-        labels.add("倍速  " + speedLabel(speed));
-        long pos = player == null ? 0 : player.getCurrentPosition();
-        long dur = player == null ? 0 : player.getDuration();
-        long buf = player == null ? 0 : player.getBufferedPosition();
-        labels.add("进度  " + fmt(pos) + " / " + fmt(Math.max(0, dur)));
-        labels.add("缓冲  " + (dur > 0 ? Math.round(100f * buf / dur) + "%" : "未知"));
-        labels.add("本集起播  " + (lastPreloadHitSummary.isEmpty() ? "常规起播" : lastPreloadHitSummary));
-        labels.add("下集预载  " + preloadStatusText());
-        labels.add("网速  " + (netSpeedText.isEmpty() ? "未知" : netSpeedText));
-        labels.add("渲染  " + (renderMode() == 0 ? "TextureView" : "SurfaceView")
-                + " · 视频解码 " + decodeName(videoDecodeMode())
-                + " · 音频解码 " + decodeName(audioDecodeMode()));
-        labels.add("复制诊断报告");
-        showPanel(dock[11], labels, -1, idx -> {
-            if (idx == labels.size() - 1) {
-                StringBuilder sb = new StringBuilder("【FeiPlay 诊断】\n");
-                for (int i = 0; i < labels.size() - 1; i++)
-                    sb.append(labels.get(i)).append('\n');
-                sb.append("地址  ").append(currentPlayUrl == null ? "" : currentPlayUrl);
-                android.content.ClipboardManager cm = (android.content.ClipboardManager)
-                        getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null) {
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText(
-                            "诊断报告", sb.toString()));
-                    Toast.makeText(this, "诊断报告已复制", Toast.LENGTH_SHORT).show();
-                }
-            }
-        }, backTo);
-    }
-
     private String qualityLabel() {
         if (qualityOptions.size() > 1)
             return qualityOptions.get(Math.min(qualityIndex, qualityOptions.size() - 1))[0]
@@ -3440,13 +3192,18 @@ public class DetailActivity extends TvActivity {
             showPanel(dock[11], labels, qualityIndex, idx -> {
                 if (idx == qualityIndex) return;
                 qualityIndex = idx;
+                preferredQualityName = qualityOptions.get(idx)[0];
+                startupSince = System.currentTimeMillis();
                 resumePos = player == null ? 0 : player.getCurrentPosition();
                 resumeForEpisode = episodeIndex;
                 Movie.Video.UrlBean.UrlInfo.InfoBean ep =
                         episodeIndex >= 0 && episodeIndex < episodes().size()
                                 ? episodes().get(episodeIndex) : null;
                 if (ep != null) startPlayback(qualityOptions.get(idx)[1],
-                        currentPlayHeaders, ep);
+                        idx < qualityOptionHeaders.size()
+                                && qualityOptionHeaders.get(idx) != null
+                                && !qualityOptionHeaders.get(idx).isEmpty()
+                                ? qualityOptionHeaders.get(idx) : currentPlayHeaders, ep);
                 Toast.makeText(this, "画质：" + qualityOptions.get(idx)[0],
                         Toast.LENGTH_SHORT).show();
             }, backTo);
@@ -3551,7 +3308,7 @@ public class DetailActivity extends TvActivity {
     private void updateMiniProgress(long pos, long dur) {
         if (miniProgress == null) return;
         int mode = bottomProgressMode();
-        boolean show = !controlsVisible && dur > 0 && !isInPictureInPictureMode()
+        boolean show = !controlsVisible && dur > 0
                 && (mode == 0 || (mode == 1 && !fullscreen));
         miniProgress.pos = pos;
         miniProgress.dur = dur;
@@ -3639,43 +3396,6 @@ public class DetailActivity extends TvActivity {
                     + "，下次进入详情页生效（渲染器建播放器时定）",
                     Toast.LENGTH_LONG).show();
         }, backTo);
-    }
-
-    /** 画中画：自动（mobile_auto_pip）/手动都走这里；清单没声明 supportsPictureInPicture 时明说。 */
-    private void enterPip(boolean manual) {
-        if (player == null || episodeIndex < 0) {
-            if (manual) Toast.makeText(this, "先选一集再开画中画", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (android.os.Build.VERSION.SDK_INT < 26) {
-            if (manual) Toast.makeText(this, "系统版本不支持画中画", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        try {
-            android.app.PictureInPictureParams.Builder b =
-                    new android.app.PictureInPictureParams.Builder();
-            if (videoW > 0 && videoH > 0) {
-                int w = Math.max(1, Math.min(videoW, 239));
-                int h = Math.max(1, Math.round(w * (float) videoH / videoW));
-                if (h > 239) { h = 239; w = Math.max(1, Math.round(h * (float) videoW / videoH)); }
-                float ratio = (float) w / h;
-                if (ratio > 2.39f) w = Math.round(h * 2.39f);
-                if (ratio < 1 / 2.39f) h = Math.round(w * 2.39f);
-                b.setAspectRatio(new android.util.Rational(w, h));
-            }
-            if (android.os.Build.VERSION.SDK_INT >= 31)
-                b.setAutoEnterEnabled(Prefs.bool("mobile_auto_pip", false));
-            if (Prefs.bool("mobile_pip_actions", true))
-                b.setActions(pipActions());
-            boolean ok = enterPictureInPictureMode(b.build());
-            if (!ok && manual) Toast.makeText(this,
-                    "画中画没开成：清单 DetailActivity 需加 supportsPictureInPicture",
-                    Toast.LENGTH_LONG).show();
-        } catch (Throwable e) {
-            if (manual) Toast.makeText(this,
-                    "画中画没开成：清单 DetailActivity 需加 supportsPictureInPicture=true",
-                    Toast.LENGTH_LONG).show();
-        }
     }
 
     private void showSleepTimer(Runnable backTo) {
@@ -3791,8 +3511,15 @@ public class DetailActivity extends TvActivity {
         epSegScroll.setVisibility(segs > 1 ? View.VISIBLE : View.GONE);
         for (int i = 0; i < segs; i++) {
             final int seg = i;
-            int from = i * EP_SEG_SIZE + 1;
-            int to = Math.min(total, (i + 1) * EP_SEG_SIZE);
+            // 分段标签用真集号，解析不出退序号
+            int fromIdx = i * EP_SEG_SIZE;
+            int toIdx = Math.min(total, (i + 1) * EP_SEG_SIZE) - 1;
+            int from = fromIdx < episodes().size()
+                    ? parseEpisodeNum(episodes().get(fromIdx).name) : -1;
+            if (from <= 0) from = fromIdx + 1;
+            int to = toIdx >= 0 && toIdx < episodes().size()
+                    ? parseEpisodeNum(episodes().get(toIdx).name) : -1;
+            if (to <= 0) to = toIdx + 1;
             Button b = new Button(this);
             b.setText(from + "–" + to);
             b.setAllCaps(false);
@@ -3827,13 +3554,14 @@ public class DetailActivity extends TvActivity {
             GradientDrawable d = new GradientDrawable();
             d.setCornerRadius(Ui.dp(this, 999));
             if (focused) {
-                d.setColor(Color.WHITE);
+                d.setColor(Ui.focusColor());
                 b.setTextColor(Color.BLACK);
             } else if (selected) {
                 d.setColor(Ui.PINK);
                 b.setTextColor(Color.WHITE);
             } else {
-                d.setColor(Color.argb(205, 38, 44, 54));
+                d.setColor(Color.argb(205, Color.red(Ui.PANEL),
+                        Color.green(Ui.PANEL), Color.blue(Ui.PANEL)));
                 d.setStroke(Ui.dp(this, 1), Color.argb(90, 255, 255, 255));
                 b.setTextColor(Color.WHITE);
             }
@@ -3910,11 +3638,12 @@ public class DetailActivity extends TvActivity {
             GradientDrawable d = new GradientDrawable();
             d.setCornerRadius(Ui.dp(this, 10));
             if (focused) {
-                d.setColor(Color.WHITE);
+                d.setColor(Ui.focusColor());
                 t1.setTextColor(Color.BLACK);
                 t2.setTextColor(Ui.faintColor());
             } else {
-                d.setColor(Color.argb(205, 38, 44, 54));
+                d.setColor(Color.argb(205, Color.red(Ui.PANEL),
+                        Color.green(Ui.PANEL), Color.blue(Ui.PANEL)));
                 d.setStroke(Ui.dp(this, current ? 2 : 1),
                         current ? Ui.PINK : Color.argb(90, 255, 255, 255));
                 t1.setTextColor(current ? Ui.PINK : Color.WHITE);
@@ -3931,24 +3660,18 @@ public class DetailActivity extends TvActivity {
         return cell;
     }
 
-    private static final java.util.regex.Pattern EP_TITLE_PAT =
-            java.util.regex.Pattern.compile(
-                    "(?i)\\bS[0-9]{1,2}E([0-9]{1,4})\\b|第\\s*([0-9]{1,4})\\s*[集话回]");
     private static final java.util.regex.Pattern EP_SIZE_PAT =
             java.util.regex.Pattern.compile(
                     "(?i)([0-9]+(?:\\.[0-9]+)?)\\s*(GB|MB|KB)\\b");
     private static final java.util.regex.Pattern EP_QUALITY_PAT =
             java.util.regex.Pattern.compile("(?i)(2160p|1080p|720p|480p|4K)");
 
-    /** 格标题只显集数：认 S01E03 / 第3集，其余按顺序号，长文件名不进格。 */
+    /** 格标题只显集数：统一走 EpisodeNumbers（自定义规则+预制，
+     *  720/1080 真集号不被当分辨率排除），其余按顺序号，长文件名不进格。 */
     private String epCellTitle(String name, int real) {
         if (name != null) {
-            java.util.regex.Matcher m = EP_TITLE_PAT.matcher(name);
-            if (m.find()) {
-                String g = m.group(1) != null ? m.group(1) : m.group(2);
-                int n = parseIntSafe(g, -1);
-                if (n > 0) return "第" + n + "集";
-            }
+            int n = parseEpisodeNum(name);
+            if (n > 0) return "第" + n + "集";
             String t = name.trim();
             // 短集名（如「上集」「花絮」）原样显，长文件名绝不进格
             if (t.length() <= 6 && !t.contains(".") && !t.contains("["))
@@ -4090,14 +3813,78 @@ public class DetailActivity extends TvActivity {
         for (Tracks.Group g : player.getCurrentTracks().getGroups()) {
             if (g.getType() != type) continue;
             for (int i = 0; i < g.length; i++) {
-                String lang = g.getTrackFormat(i).language;
-                String label = g.getTrackFormat(i).label;
-                labels.add(label != null ? label : (lang != null ? lang : "轨道" + (labels.size() + 1)));
+                androidx.media3.common.Format f = g.getTrackFormat(i);
+                if (type == C.TRACK_TYPE_AUDIO) {
+                    labels.add(audioTrackLabel(f));
+                } else {
+                    String lang = f.language;
+                    String label = f.label;
+                    labels.add(label != null ? label
+                            : (lang != null ? lang : "轨道" + (labels.size() + 1)));
+                }
                 groups.add(g);
                 idxOut.add(i);
             }
         }
         return groups;
+    }
+
+    /** 音轨菜单显语言+编码（如未标语言·AAC）：片源没标语言时
+     *  language 是 und，不能原样甩给用户；编码从 codecs/sampleMimeType 认。 */
+    private static String audioTrackLabel(androidx.media3.common.Format f) {
+        String name = f.label == null ? "" : f.label.trim();
+        if (name.isEmpty() || name.equalsIgnoreCase("und")) name = languageName(f.language);
+        String codec = audioCodecName(f);
+        return codec.isEmpty() ? name : name + "·" + codec;
+    }
+
+    private static String languageName(String lang) {
+        if (lang == null) return "未标语言";
+        String l = lang.trim().toLowerCase(java.util.Locale.ROOT);
+        if (l.isEmpty() || l.equals("und") || l.equals("unknown")) return "未标语言";
+        String base = l.split("[-_]")[0];
+        switch (base) {
+            case "zh": case "chi": case "zho": case "cmn": return "中文";
+            case "yue": return "粤语";
+            case "en": case "eng": return "英语";
+            case "ja": case "jpn": return "日语";
+            case "ko": case "kor": return "韩语";
+            case "fr": case "fra": case "fre": return "法语";
+            case "de": case "deu": case "ger": return "德语";
+            case "es": case "spa": return "西班牙语";
+            case "ru": case "rus": return "俄语";
+            case "it": case "ita": return "意大利语";
+            case "pt": case "por": return "葡萄牙语";
+            case "hi": case "hin": return "印地语";
+            case "th": case "tha": return "泰语";
+            case "vi": case "vie": return "越南语";
+            case "ar": case "ara": return "阿拉伯语";
+            default: return lang.trim();
+        }
+    }
+
+    private static String audioCodecName(androidx.media3.common.Format f) {
+        String c = f.codecs == null ? "" : f.codecs.trim().toLowerCase(java.util.Locale.ROOT);
+        String m = f.sampleMimeType == null ? ""
+                : f.sampleMimeType.trim().toLowerCase(java.util.Locale.ROOT);
+        if (c.startsWith("mp4a") || c.equals("aac") || m.contains("mp4a-latm")
+                || m.equals("audio/aac")) return "AAC";
+        if (c.startsWith("ec-3") || c.equals("eac3") || m.contains("eac3")) return "EAC3";
+        if (c.startsWith("ac-3") || c.equals("ac3") || m.contains("ac3")) return "AC3";
+        if (c.startsWith("dts") || m.contains("dts")) return "DTS";
+        if (c.contains("truehd") || m.contains("true-hd")) return "TrueHD";
+        if (c.startsWith("opus") || m.contains("opus")) return "Opus";
+        if (c.startsWith("flac") || m.contains("flac")) return "FLAC";
+        if (c.startsWith("alac") || m.contains("alac")) return "ALAC";
+        if (c.startsWith("vorbis") || m.contains("vorbis")) return "Vorbis";
+        if (c.startsWith("mp3") || c.startsWith(".mp3") || m.equals("audio/mpeg")) return "MP3";
+        if (m.startsWith("audio/")) {
+            String sub = m.substring("audio/".length());
+            int dot = sub.lastIndexOf('.');
+            if (dot >= 0) sub = sub.substring(dot + 1);
+            if (!sub.isEmpty()) return sub.toUpperCase(java.util.Locale.ROOT);
+        }
+        return c.isEmpty() ? "" : c.split("\\.")[0].toUpperCase(java.util.Locale.ROOT);
     }
 
     private void showAudioTracks(View opener, Runnable backTo) {
@@ -4129,17 +3916,12 @@ public class DetailActivity extends TvActivity {
         labels.addAll(trackLabels);
         if (trackLabels.isEmpty() && externalSubs.isEmpty())
             labels.add("没有内挂/外挂字幕（源没给字幕地址）");
-        labels.add("在线字幕库搜索（射手网，按片名搜）");
         int sel = subtitleOn ? -1 : 0;
         for (int i = 0; i < groups.size(); i++) {
             if (subtitleOn && groups.get(i).isTrackSelected(trackIdx.get(i))) sel = i + 1;
         }
-        int libIdx = labels.size() - 1;
         showPanel(opener, labels, sel, idx -> {
-            if (idx == libIdx) {
-                searchSubtitleLibrary(opener, backTo);
-                return;
-            } else if (idx == 0) {
+            if (idx == 0) {
                 setSubtitleOn(false);
             } else if (idx - 1 < groups.size()) {
                 setSubtitleOn(true);
@@ -4167,125 +3949,6 @@ public class DetailActivity extends TvActivity {
         if (!on) subtitleTv.setText("");
         subtitleTv.setVisibility(on ? View.VISIBLE : View.GONE);
     }
-
-    // 在线字幕库（射手网 assrt，core SubtitleViewModel 现成引擎）：
-    // 按片名搜 -> 选字幕包 -> 选包内文件 -> 下载到缓存 -> 外挂侧载续播。
-    private com.github.tvbox.osc.viewmodel.SubtitleViewModel subtitleVm;
-    private androidx.lifecycle.Observer<com.github.tvbox.osc.bean.SubtitleData>
-            subtitleObserver;
-    private int subtitleStage = 0; // 1 搜包 2 选文件
-    private View subtitleOpener;
-    private Runnable subtitleBackTo;
-
-    private void searchSubtitleLibrary(View opener, Runnable backTo) {
-        String title = cleanDisplayName(vodName);
-        if (title.isEmpty()) {
-            Toast.makeText(this, "没有片名，没法搜字幕库", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        subtitleOpener = opener;
-        subtitleBackTo = backTo;
-        if (subtitleVm == null) {
-            subtitleVm = new com.github.tvbox.osc.viewmodel.SubtitleViewModel();
-            subtitleObserver = data -> {
-                if (destroyed || isFinishing() || isDestroyed()) return;
-                List<com.github.tvbox.osc.bean.Subtitle> list =
-                        data == null ? null : data.getSubtitleList();
-                if (list == null || list.isEmpty()) {
-                    Toast.makeText(this, subtitleStage == 1
-                            ? "字幕库没搜到「" + title + "」的字幕"
-                            : "这个字幕包里没有可用字幕文件",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
-                List<String> names = new ArrayList<>();
-                for (com.github.tvbox.osc.bean.Subtitle s : list)
-                    names.add(s.getName() == null ? "字幕" : s.getName());
-                int stage = subtitleStage;
-                showPanel(subtitleOpener, names, -1, idx -> {
-                    com.github.tvbox.osc.bean.Subtitle picked = list.get(idx);
-                    if (stage == 1) {
-                        subtitleStage = 2;
-                        Toast.makeText(this, "正在打开字幕包…",
-                                Toast.LENGTH_SHORT).show();
-                        subtitleVm.getSearchResultSubtitleUrls(picked);
-                    } else {
-                        downloadSubtitle(picked);
-                    }
-                }, subtitleBackTo);
-            };
-            subtitleVm.searchResult.observeForever(subtitleObserver);
-            observerCleanups.add(
-                    () -> subtitleVm.searchResult.removeObserver(subtitleObserver));
-        }
-        subtitleStage = 1;
-        Toast.makeText(this, "正在字幕库搜「" + title + "」…",
-                Toast.LENGTH_SHORT).show();
-        subtitleVm.searchResult(title, 1);
-    }
-
-    private void downloadSubtitle(com.github.tvbox.osc.bean.Subtitle sub) {
-        String name = sub.getName() == null ? "subtitle.srt" : sub.getName();
-        String lower = name.toLowerCase(Locale.ROOT);
-        String ext = lower.endsWith(".ass") ? ".ass"
-                : lower.endsWith(".ttml") ? ".ttml"
-                : lower.endsWith(".vtt") ? ".vtt" : ".srt";
-        Toast.makeText(this, "正在下载字幕…", Toast.LENGTH_SHORT).show();
-        subtitleVm.getSubtitleUrl(sub, resolved -> {
-            String url = resolved.getUrl();
-            if (url == null || url.isEmpty()) url = sub.getUrl();
-            final String dl = url;
-            new Thread(() -> {
-                try {
-                    java.net.HttpURLConnection conn =
-                            (java.net.HttpURLConnection) new java.net.URL(dl)
-                                    .openConnection();
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(30000);
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setRequestProperty("Referer", "https://secure.assrt.net");
-                    conn.setRequestProperty("User-Agent",
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                    + "AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36");
-                    java.io.File dir = new java.io.File(getCacheDir(), "subtitles");
-                    if (!dir.exists()) dir.mkdirs();
-                    java.io.File out = new java.io.File(dir,
-                            "lib_" + System.currentTimeMillis() + ext);
-                    try (java.io.InputStream in = conn.getInputStream();
-                         java.io.FileOutputStream fos =
-                                 new java.io.FileOutputStream(out)) {
-                        byte[] buf = new byte[16384];
-                        int n;
-                        while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
-                    }
-                    if (out.length() == 0) throw new java.io.IOException("empty");
-                    main.post(() -> applyLibrarySubtitle(name, out));
-                } catch (Throwable e) {
-                    main.post(() -> Toast.makeText(this,
-                            "字幕下载失败，换一条试试", Toast.LENGTH_LONG).show());
-                }
-            }, "subtitle-download").start();
-        });
-    }
-
-    private void applyLibrarySubtitle(String name, java.io.File file) {
-        if (isFinishing() || isDestroyed() || player == null) return;
-        externalSubs.add(0, new String[]{"字幕库 · " + name,
-                Uri.fromFile(file).toString()});
-        setSubtitleOn(true);
-        if (currentPlayUrl != null && !currentPlayUrl.isEmpty()) {
-            cancelPreload(); // 重挂字幕 setMediaSource 冲队列，预载作废重来
-            long pos = player.getCurrentPosition();
-            boolean wasPlaying = player.getPlayWhenReady();
-            player.setMediaSource(mediaSource(currentPlayUrl, currentPlayHeaders));
-            player.prepare();
-            if (pos > 0) player.seekTo(pos);
-            player.setPlayWhenReady(wasPlaying);
-        }
-        Toast.makeText(this, "字幕已挂载：" + name, Toast.LENGTH_LONG).show();
-        syncDock();
-    }
-
 
     private String tmdbReason() {
         if (!Prefs.bool("tmdbIntegrationEnabled", true)) return "TMDB 功能已关闭";
@@ -4341,6 +4004,11 @@ public class DetailActivity extends TvActivity {
 
     private String tmdbImg(String path, String size) {
         if (path == null || path.isEmpty()) return "";
+        if (Ui.lite32()) {
+            if ("w1280".equals(size)) size = "w780";
+            else if ("w780".equals(size)) size = "w500";
+            else if ("w500".equals(size)) size = "w342";
+        }
         String base = Prefs.str("tmdbImageProxy", "");
         if (base.isEmpty()) base = "https://image.tmdb.org/t/p";
         base = base.replaceAll("/+$", "");
@@ -4368,7 +4036,7 @@ public class DetailActivity extends TvActivity {
 
     /**
     * TMDB 真消费：等详情回来（有年份/类型/集数）再匹配，标题+年份+类型三重校验防串片；
-    * 命中后拉详情（简介/演职/剧照/Logo/预告/推荐/分集），刮削补空字段，
+    * 命中后拉详情（简介/演职/剧照/Logo/推荐/分集），刮削补空字段，
     * 自动刮削开时写匹配记忆 tmdb_saved_matches（照 A 同键同格式）。
     */
     /** 首帧种子：上次刮到的艺术字/横图/评分行直接上屏（HeroArt 落盘缓存），
@@ -4515,7 +4183,7 @@ public class DetailActivity extends TvActivity {
                 String mt = bestMovie? "movie": "tv";
                 HeroArt.init(this);
                 JSONObject d = new JSONObject(HeroArt.tmdbGetCachedFull("/" + mt + "/" + id
-                + "?language=zh-CN&append_to_response=credits,videos,images,external_ids,recommendations,reviews"
+                + "?language=zh-CN&append_to_response=credits,images,external_ids,recommendations,reviews"
                 + "&include_image_language=zh,en,null"));
                 // 二次校验：详情标题/年份与源对不上就整单放弃，防搜索层串片
                 String dName = d.optString("title", d.optString("name", ""));
@@ -4636,20 +4304,6 @@ public class DetailActivity extends TvActivity {
                     logo = tmdbImg(o.optString("file_path", ""), "w500");
                 }
             }
-        }
-        List<String[]> trailers = new ArrayList<>();
-        JSONObject videos = d.optJSONObject("videos");
-        if (videos!= null) {
-            org.json.JSONArray vs = videos.optJSONArray("results");
-            if (vs!= null) for (int i = 0; i < vs.length(); i++) {
-                JSONObject o = vs.optJSONObject(i);
-                if (o == null ||!"YouTube".equals(o.optString("site", ""))) continue;
-                String type = o.optString("type", "");
-                if (!type.equals("Trailer") &&!type.equals("Teaser")) continue;
-                trailers.add(new String[]{o.optString("name", "预告片"),
-                    o.optString("key", ""), type});
-            }
-            trailers.sort((a, b) -> Boolean.compare(b[2].equals("Trailer"), a[2].equals("Trailer")));
         }
         List<String[]> recommend = new ArrayList<>();
         JSONObject rec = d.optJSONObject("recommendations");
@@ -4794,12 +4448,16 @@ public class DetailActivity extends TvActivity {
             // 空字段不冲种子图：首帧已上屏的艺术字/横图不许刮完反而消失跳回去
             if (!fLogo.isEmpty()) tmdbLogoUrl = fLogo;
             tmdbImdbId = fImdb;
+            // 预告功能已删：这片旧的「上次预告」缓存键顺手清掉
+            if (!fImdb.isEmpty()) {
+                try { Hawk.delete("tmdbLastWatchedTrailer/" + fImdb); }
+                catch (Throwable ignored) {}
+            }
             if (!fBackdrop.isEmpty()) tmdbBackdrop = fBackdrop;
             if (!fPoster.isEmpty()) tmdbPoster = fPoster;
             tmdbCast.clear(); tmdbCast.addAll(cast);
             tmdbCrew.clear(); tmdbCrew.addAll(crew);
             tmdbBackdrops.clear(); tmdbBackdrops.addAll(backdrops);
-            tmdbTrailers.clear(); tmdbTrailers.addAll(trailers);
             tmdbRecommend.clear(); tmdbRecommend.addAll(recommend);
             tmdbReviews.clear(); tmdbReviews.addAll(reviews);
             tmdbSeasons.clear(); tmdbSeasons.putAll(seasons);
@@ -4826,13 +4484,9 @@ public class DetailActivity extends TvActivity {
                 rebindEpisodesPreserving();
             }
             if (tabIndex == 1 || tabIndex == 3 || tabIndex == 4) selectTab(tabIndex, false);
-            // 预告自动播：仅内联播放关（小窗没在播正片）时填小窗，不抢正片
-            if (!tmdbInlineActive() && Prefs.bool("tmdbTrailerAutoplayEnabled", true)
-            && episodeIndex < 0 &&!trailerMode)
-            playTrailer(false);
             // TMDB 晚于起播匹配到时补拉片段数据（旧版只在 STATE_READY 拉一次，
             // 匹配没回来就永远没数据，这正是片段胶囊不出现的根源）
-            if (player != null && episodeIndex >= 0 && !trailerMode)
+            if (player != null && episodeIndex >= 0)
                 fetchSmartSegments(player.getDuration());
         });
         // 自动刮削：写匹配记忆（照 A 格式），下次直达不重搜
@@ -4924,12 +4578,60 @@ public class DetailActivity extends TvActivity {
 
     private void showMdbRatings(org.json.JSONArray ratings) {
         if (mdbRowHost == null || ratings == null || ratings.length() == 0) return;
+        View rowView = MdbRatings.buildRow(this, ratings);
+        // 票数缺失占位基线齐：没票数的格补一行同字号空占位，
+        // 同排各格等高、分数行顶基线对齐，不再高低错位。
+        int cellCount = 0, totalW = 0, cellH = 0;
+        if (rowView instanceof ViewGroup
+                && ((ViewGroup) rowView).getChildCount() > 0
+                && ((ViewGroup) rowView).getChildAt(0) instanceof ViewGroup) {
+            ViewGroup firstRow = (ViewGroup) ((ViewGroup) rowView).getChildAt(0);
+            for (int i = 0; i < firstRow.getChildCount(); i++) {
+                View cell = firstRow.getChildAt(i);
+                if (cell instanceof ViewGroup
+                        && ((ViewGroup) cell).getChildCount() == 1) {
+                    TextView ph = Ui.text(this, " ", 10, Ui.MUTED);
+                    ph.setSingleLine(true);
+                    ((ViewGroup) cell).addView(ph);
+                }
+                cell.measure(View.MeasureSpec.UNSPECIFIED,
+                        View.MeasureSpec.UNSPECIFIED);
+                cellCount++;
+                totalW += cell.getMeasuredWidth()
+                        + (i > 0 ? Ui.dp(this, 10) : 0);
+                cellH = Math.max(cellH, cell.getMeasuredHeight());
+            }
+        }
+        // 首帧不先挤后折顶选集：挂上屏之前先按可用宽判折行，
+        // 容器一次定到最终高（单行/两行），buildRow 的 post 折行
+        // 只在容器内重排，不再把选集顶下去。可用宽没布局时按
+        // 经典/影院版式公式估（与 buildUi 同口径）。
+        int avail = mdbRowHost.getWidth();
+        if (avail <= 0) {
+            int screenW = Ui.realMetrics(this).widthPixels;
+            if (cinemaLayout) {
+                avail = screenW - Ui.dp(this, 56 + 34) - cinemaPlayerW;
+            } else {
+                int leftW = Math.max(Ui.dp(this, 320),
+                        Math.min(screenW * 48 / 100, Ui.dp(this, 614)));
+                avail = screenW - leftW - Ui.dp(this, 72);
+            }
+        }
+        boolean fold = cellCount > 1 && avail > 0 && totalW > avail;
+        LinearLayout.LayoutParams hostLp = (LinearLayout.LayoutParams)
+                mdbRowHost.getLayoutParams();
+        if (hostLp != null && cellH > 0) {
+            hostLp.height = fold ? cellH * 2 + Ui.dp(this, 6) : cellH;
+            mdbRowHost.setLayoutParams(hostLp);
+        }
         mdbRowHost.removeAllViews();
-        mdbRowHost.addView(MdbRatings.buildRow(this, ratings),
+        mdbRowHost.addView(rowView,
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT));
         mdbRowHost.setVisibility(View.VISIBLE);
-        if (cinemaLayout && tmdbTv != null) tmdbTv.setVisibility(View.GONE);
+        // 影院版评分行出来不折掉 TMDB 行占位高，卡高不跳
+        if (cinemaLayout && tmdbTv != null)
+            tmdbTv.setVisibility(View.INVISIBLE);
     }
 
     /** 刮削补空：源没给的海报/简介/演职才用 TMDB 填，源有的一律不覆盖。 */
@@ -5030,13 +4732,6 @@ public class DetailActivity extends TvActivity {
         return EpisodeNumbers.parse(text);
     }
 
-    /** 集号上限 2000，分辨率数字不当集号（照 A plausible）。 */
-    private static boolean plausibleEpNum(int n) {
-        return n >= 1 && n <= 2000
-                && n != 360 && n != 480 && n != 576 && n != 720
-                && n != 1080 && n != 1440 && n != 2160 && n != 4320;
-    }
-
     /** 源第 idx 集对应的 TMDB 分集 {季,集号,集名,简介,缩略图,...}，对不上返回 null 不假填。 */
     private String[] tmdbEpisodeFor(int idx) {
         if (!tmdbMatched || tmdbMovie || tmdbSeasons.isEmpty()) return null;
@@ -5110,169 +4805,6 @@ public class DetailActivity extends TvActivity {
             }
         }
         return found;
-    }
-
-    // ------------------------------------------------------------ 预告片（IMDb 直链真播）
-    /**
-    * 预告真播：TMDB 只给 YouTube key（Exo 播不了），照 A 走 IMDb 预告直链
-    * （GraphQL 列表 -> embed 页 playbackURLs）；拿不到就明说，不假装能播。
-    */
-    private void playTrailer(boolean manual) {
-        if (!tmdbMatched) {
-            if (manual) Toast.makeText(this, "暂无预告（" + tmdbReason() + "）",
-            Toast.LENGTH_SHORT).show();
-            return;
-        }
-        if (tmdbImdbId == null ||!tmdbImdbId.matches("tt[0-9]+")) {
-            if (manual) Toast.makeText(this, tmdbTrailers.isEmpty()
-            ? "TMDB 没有这部片的预告片"
-            : "预告只有 YouTube 版，电视端播不了（无 IMDb 直链）",
-            Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (manual) Toast.makeText(this, "正在找预告片…", Toast.LENGTH_SHORT).show();
-        final String titleId = tmdbImdbId;
-        new Thread(() -> {
-            try {
-                String videoId = fetchImdbTrailerId(titleId);
-                if (videoId == null) throw new java.io.IOException("no trailer");
-                String url = fetchImdbTrailerUrl(videoId);
-                if (url == null) throw new java.io.IOException("no source");
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed() || player == null) return;
-                    if (!manual && episodeIndex >= 0) return; // 自动预告不抢已起播正片
-                    trailerSavedEpisode = episodeIndex;
-                    trailerSavedPos = episodeIndex >= 0? player.getCurrentPosition(): 0;
-                    trailerMode = true;
-                    playerBgStarted = false;
-                    refreshPlayerBg();
-                    cancelPreload(); // 预告冲掉队列，下一集不许挂到预告后面
-                    Hawk.put("tmdbLastWatchedTrailer/" + titleId, videoId);
-                    player.setMediaSource(mediaSource(url, null));
-                    player.prepare();
-                    player.setPlaybackSpeed(1f);
-                    player.play();
-                    statusTv.setText("正在播放预告片（返回键回正片）");
-                    if (manual) setFullscreen(true);
-                    syncDock();
-                });
-            } catch (Throwable e) {
-                if (manual) runOnUiThread(() -> Toast.makeText(this,
-                "预告片没拿到直链（IMDb 无预告或网络不通）"
-                + (tmdbTrailers.isEmpty()? "": "，TMDB 有 YouTube 版但电视端播不了"),
-                Toast.LENGTH_LONG).show());
-            }
-        }, "trailer").start();
-    }
-
-    private String fetchImdbTrailerId(String titleId) throws Exception {
-        String query = "query TitleVideoGallery($id: ID!, $first: Int!, $after: ID) {"
-        + " title(id: $id) { id videoStrip(first: $first, after: $after,"
-        + " filter: {types: [TRAILER]}, sort: {by: DATE, order: DESC}) {"
-        + " pageInfo { hasNextPage endCursor}"
-        + " edges { node { id name { value} runtime { value} thumbnail { url}}}}}}";
-        JSONObject payload = new JSONObject()
-        .put("operationName", "TitleVideoGallery").put("query", query)
-        .put("variables", new JSONObject().put("id", titleId).put("first", 20)
-        .put("after", JSONObject.NULL));
-        java.net.HttpURLConnection conn = (java.net.HttpURLConnection)
-        new java.net.URL("https://api.graphql.imdb.com/").openConnection();
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(10000);
-        conn.setRequestMethod("POST");
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        conn.setRequestProperty("Accept", "application/json");
-        conn.setRequestProperty("Referer", "https://www.imdb.com/");
-        conn.setRequestProperty("x-imdb-client-name", "imdb-web-next");
-        conn.setRequestProperty("x-imdb-user-country", "US");
-        conn.setRequestProperty("User-Agent", "Koreplay/IMDbTrailers");
-        conn.setDoOutput(true);
-        conn.getOutputStream().write(payload.toString().getBytes("UTF-8"));
-        if (conn.getResponseCode()!= 200) return null;
-        java.io.BufferedReader br = new java.io.BufferedReader(
-        new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine())!= null) sb.append(line);
-        JSONObject title = new JSONObject(sb.toString())
-        .optJSONObject("data") == null? null
-        : new JSONObject(sb.toString()).optJSONObject("data").optJSONObject("title");
-        if (title == null ||!titleId.equals(title.optString("id", ""))) return null;
-        JSONObject strip = title.optJSONObject("videoStrip");
-        org.json.JSONArray edges = strip == null? null: strip.optJSONArray("edges");
-        if (edges == null || edges.length() == 0) return null;
-        String watched = Prefs.str("tmdbLastWatchedTrailer/" + titleId, "");
-        String first = null;
-        for (int i = 0; i < edges.length(); i++) {
-            JSONObject node = edges.optJSONObject(i) == null? null
-            : edges.optJSONObject(i).optJSONObject("node");
-            if (node == null) continue;
-            String vid = node.optString("id", "");
-            if (!vid.matches("vi[0-9]+")) continue;
-            if (first == null) first = vid;
-            if (vid.equals(watched)) return vid;
-        }
-        return first;
-    }
-
-    private String fetchImdbTrailerUrl(String videoId) throws Exception {
-        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(
-        "https://www.imdb.com/video/embed/" + videoId + "/?autoplay=false&width=640")
-        .openConnection();
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(10000);
-        conn.setRequestProperty("Accept", "text/html");
-        conn.setRequestProperty("User-Agent", "Koreplay/IMDbTrailers");
-        if (conn.getResponseCode()!= 200) return null;
-        java.io.BufferedReader br = new java.io.BufferedReader(
-        new java.io.InputStreamReader(conn.getInputStream(), "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine())!= null) sb.append(line);
-        String html = sb.toString();
-        int at = html.indexOf("id=\"__NEXT_DATA__\"");
-        if (at < 0) return null;
-        int start = html.indexOf('>', at) + 1;
-        int end = html.indexOf("</script>", start);
-        if (start <= 0 || end < 0) return null;
-        JSONObject video = new JSONObject(html.substring(start, end))
-        .optJSONObject("props").optJSONObject("pageProps")
-        .optJSONObject("videoEmbedPlaybackData");
-        if (video == null ||!videoId.equals(video.optString("id", ""))) return null;
-        org.json.JSONArray urls = video.optJSONArray("playbackURLs");
-        String best = null;
-        int bestHeight = -1;
-        if (urls!= null) for (int i = 0; i < urls.length(); i++) {
-            JSONObject o = urls.optJSONObject(i);
-            if (o == null) continue;
-            String u = o.optString("url", "");
-            String mime = o.optString("videoMimeType", "").toLowerCase(Locale.ROOT);
-            if (!u.startsWith("https://") ||!u.contains(".media-imdb.com")) continue;
-            if (!mime.contains("mp4") &&!mime.contains("m3u8")
-            &&!mime.contains("mpegurl")) continue;
-            String label = o.optJSONObject("displayName") == null? ""
-            : o.optJSONObject("displayName").optString("value", "");
-            java.util.regex.Matcher m = java.util.regex.Pattern
-            .compile("(\\d{3,4})p").matcher(label);
-            int h = m.find()? parseIntSafe(m.group(1), 0): 0;
-            if (mime.contains("mp4")) h += 10000; // 照 A 优先 mp4
-            if (h > bestHeight) { bestHeight = h; best = u;}
-        }
-        return best;
-    }
-
-    private void exitTrailer() {
-        trailerMode = false;
-        if (trailerSavedEpisode >= 0 && trailerSavedEpisode < episodes().size()) {
-            resumePos = trailerSavedPos;
-            resumeForEpisode = trailerSavedEpisode;
-            playEpisode(trailerSavedEpisode, true);
-        } else if (player!= null) {
-            player.pause();
-            statusTv.setText("预告片播完，选一集开始看");
-        }
-        trailerSavedEpisode = -1;
-        trailerSavedPos = 0;
     }
 
     // ------------------------------------------------------------ 水印叠加
@@ -5365,7 +4897,8 @@ public class DetailActivity extends TvActivity {
         seamlessTip.animate().cancel();
         seamlessTip.setVisibility(View.VISIBLE);
         seamlessTip.bringToFront();
-        seamlessTip.animate().alpha(1f).setDuration(200).start();
+        if (Ui.lite32()) seamlessTip.setAlpha(1f);
+        else seamlessTip.animate().alpha(1f).setDuration(200).start();
         main.postDelayed(hideSeamlessTip, 4000);
     }
 
@@ -5384,7 +4917,7 @@ public class DetailActivity extends TvActivity {
             watermarkEnabledCache = Prefs.bool("tmdbIntegrationEnabled", true)
                     && Prefs.bool("tmdbPlayerWatermark", false);
         }
-        boolean show = fullscreen &&!controlsVisible &&!isInPictureInPictureMode()
+        boolean show = fullscreen &&!controlsVisible
         && watermarkEnabledCache
         && tmdbMatched &&!tmdbLogoUrl.isEmpty();
         watermarkIv.setVisibility(show? View.VISIBLE: View.GONE);
@@ -5465,13 +4998,13 @@ public class DetailActivity extends TvActivity {
     }
 
     private void syncSmartSegments(long pos, long dur) {
-        if (!trailerMode && !dramaMode && episodeIndex >= 0 && dur > 0)
+        if (!dramaMode && episodeIndex >= 0 && dur > 0)
             fetchSmartSegments(dur);
         updateSegmentCapsule(pos, dur);
     }
 
     private void fetchSmartSegments(long durationMs) {
-        if (trailerMode || dramaMode || episodeIndex < 0 || durationMs <= 0) return;
+        if (dramaMode || episodeIndex < 0 || durationMs <= 0) return;
         String epKey = episodeIndex + ":" + lineIndex;
         if (!Prefs.bool("tmdbIntegrationEnabled", true)) {
             notifySegmentState(epKey + ":off", "片段跳过：TMDB 功能已关闭");
@@ -5563,7 +5096,7 @@ public class DetailActivity extends TvActivity {
             boolean retryable = segs.isEmpty() && (failed[0] || failed[1]);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || gen != segmentFetchGen
-                        || episodeIndex != fEp || lineIndex != fLine || trailerMode) return;
+                        || episodeIndex != fEp || lineIndex != fLine) return;
                 segmentFetching = false;
                 if (retryable) {
                     segmentLoaded = false;
@@ -5894,7 +5427,7 @@ public class DetailActivity extends TvActivity {
         if (segmentRow == null) return;
         // 自动倒计时不绑全屏：小窗播放也要自动跳，胶囊只在全屏显示。
         // 旧逻辑非全屏直接 return，详情小窗里智能片头片尾永远不触发。
-        if (trailerMode || dramaMode || episodeIndex < 0 || dur <= 0) {
+        if (dramaMode || episodeIndex < 0 || dur <= 0) {
             segmentActive = null;
             main.removeCallbacks(segmentTick);
             hideSegmentRow();
@@ -6049,9 +5582,10 @@ public class DetailActivity extends TvActivity {
         }
 
         @Override protected void onMeasure(int wSpec, int hSpec) {
-            paint.setTextSize(Ui.dp(getContext(), 15));
+            paint.setTextSize(Ui.dp(getContext(), Ui.sp(getContext(), 15)));
             int w = (int) paint.measureText(label) + Ui.dp(getContext(), 110 + 36);
-            setMeasuredDimension(w, Ui.dp(getContext(), 44));
+            setMeasuredDimension(w, Math.max(Ui.dp(getContext(), 44),
+                    (int) Math.ceil(paint.getTextSize() * 1.9f)));
         }
 
         @Override protected void onDraw(android.graphics.Canvas canvas) {
@@ -6076,7 +5610,7 @@ public class DetailActivity extends TvActivity {
                 x += bw + Ui.dp(getContext(), 12);
             }
             paint.setColor(Color.WHITE);
-            paint.setTextSize(Ui.dp(getContext(), 15));
+            paint.setTextSize(Ui.dp(getContext(), Ui.sp(getContext(), 15)));
             android.graphics.Paint.FontMetrics fm = paint.getFontMetrics();
             canvas.drawText(label, x, h / 2f - (fm.ascent + fm.descent) / 2f, paint);
         }
@@ -6088,10 +5622,36 @@ public class DetailActivity extends TvActivity {
         return (s == null ? 10 : Math.max(5, Math.min(60, s))) * 1000L;
     }
 
+    private void cancelDanmakuLoad() {
+        if (danmakuLoadFuture != null) {
+            danmakuLoadFuture.cancel(false);
+            danmakuLoadFuture = null;
+        }
+    }
+
     private void toggleDanmaku() { toggleDanmaku(false); }
 
     private void toggleDanmaku(boolean quiet) {
+        // 加载中手动按关：取消这一轮（代次作废+落全局关），
+        // 数据回来不亮；自动路径加载中不重复发起。
+        if (danmakuLoading && !danmaku.isEnabled2()) {
+            if (quiet) return;
+            danmakuLoadGen++;
+            cancelDanmakuLoad();
+            danmakuLoading = false;
+            danmakuUserOff = true;
+            DanmuHelper.setOpen(false);
+            if (wsDanmaku != null) wsDanmaku.close();
+            danmaku.setLiveActive(false);
+            danmaku.setEnabled2(false);
+            danmakuToast("弹幕已取消");
+            syncDock();
+            return;
+        }
         if (danmaku.isEnabled2()) {
+            danmakuLoadGen++; // 关的同时作废在途加载回调
+            cancelDanmakuLoad();
+            danmakuLoading = false;
             // 手动关掉必须落全局开关：只记本页 danmakuUserOff 的话，退出重进/
             // 换房重连时 DANMU_OPEN 还是开，WS 一连上就自己打开（Koh 真机报）。
             // 手动开写 setOpen(true)，手动关对称写 setOpen(false)。
@@ -6134,18 +5694,39 @@ public class DetailActivity extends TvActivity {
             return;
         }
         String ep = episodeName();
+        String searchKey = lineIndex + ":" + episodeIndex + ":" + ep;
+        if (searchKey.equals(danmakuSearchedKey) && !danmakuFailReason.isEmpty()) {
+            if (!quiet) danmakuToast(danmakuFailReason);
+            syncDock();
+            return;
+        }
+        danmakuSearchedKey = searchKey;
+        danmakuFailReason = "";
         final int epAtSearch = episodeIndex;
         final int lineAtSearch = lineIndex;
+        final int gen = ++danmakuLoadGen;
+        danmakuLoading = true;
         if (!quiet) danmakuToast("正在找弹幕…");
-        DanmakuApi.search(vodName, ep, new DanmakuApi.SearchCallback() {
+        // 集号走设置里的集号匹配规则（自定义+预制8条，含 S01E01 文件名），
+        // 集名认不出再从片名文件名里认，认出拼「第N集」给弹幕搜索
+        int epNo = EpisodeNumbers.parse(ep);
+        if (epNo <= 0) epNo = EpisodeNumbers.parse(vodName);
+        String epForDanmaku = epNo > 0 ? "第" + epNo + "集" : ep;
+        DanmakuApi.search(vodName, epForDanmaku, new DanmakuApi.SearchCallback() {
             @Override public void onFound(String url) {
-                // 内置搜索回的是 XML 本身、占位符型回的是地址，loadDanmakuUrl 两样都认；
-                // 换集/换线路防盖在里面按 epAtSearch 同口径判。
+                // 取消/换集/换线路后旧回调不许把弹幕点亮
+                if (gen != danmakuLoadGen || danmakuUserOff) return;
                 if (episodeIndex == epAtSearch && lineIndex == lineAtSearch)
                     loadDanmakuUrl(url, quiet);
+                else danmakuLoading = false;
             }
-            @Override public void onNotFound() {
-                if (!quiet) danmakuToast("没找到弹幕");
+            @Override public void onNotFound() { onNotFound("没找到弹幕"); }
+            @Override public void onNotFound(String reason) {
+                if (gen != danmakuLoadGen) return;
+                danmakuLoading = false;
+                danmakuFailReason = reason == null || reason.isEmpty() ? "没找到弹幕" : reason;
+                if (!quiet && !danmakuUserOff) danmakuToast(danmakuFailReason);
+                syncDock();
             }
         });
     }
@@ -6179,6 +5760,7 @@ public class DetailActivity extends TvActivity {
                 });
             }
             wsDanmakuQuiet = quiet;
+            danmakuLoading = false;
             danmaku.setData(null);
             wsDanmaku.connect(url);
             danmaku.setLiveActive(true);
@@ -6188,13 +5770,20 @@ public class DetailActivity extends TvActivity {
         }
         if (wsDanmaku != null) wsDanmaku.close();
         danmaku.setLiveActive(false);
+        final int gen = ++danmakuLoadGen;
+        cancelDanmakuLoad();
+        danmakuLoading = true;
         if (!quiet) danmakuToast("正在加载弹幕…");
-        new Thread(() -> {
+        danmakuLoadFuture = DANMAKU_POOL.submit(() -> {
             try {
+                if (gen != danmakuLoadGen) return; // 排队时已换集，不拉了
                 String text = url.trim();
                 String xml = text.startsWith("<") ? text : DanmakuApi.httpGetString(text);
+                if (gen != danmakuLoadGen) return;
                 Danmu data = Danmu.fromXml(xml);
                 main.post(() -> {
+                    if (gen != danmakuLoadGen) return; // 已取消，回来不亮
+                    danmakuLoading = false;
                     if (destroyed || isFinishing() || episodeIndex != epAtSearch
                             || lineIndex != lineAtSearch || danmakuUserOff) return;
                     danmaku.setData(data);
@@ -6203,42 +5792,14 @@ public class DetailActivity extends TvActivity {
                     syncDock();
                 });
             } catch (Exception e) {
-                if (!quiet) main.post(() -> danmakuToast("弹幕加载失败"));
+                main.post(() -> {
+                    if (gen != danmakuLoadGen) return;
+                    danmakuLoading = false;
+                    if (!quiet && !danmakuUserOff)
+                        danmakuToast("弹幕加载失败");
+                });
             }
-        }, "danmaku-load").start();
-    }
-
-    /** 播放结果自带弹幕：danmaku/danmu、extra 内同名字段，值可为地址串、
-     *  {url} 对象或 [{name,url}] 列表（照 A DetailViewModel + 列表形态）。 */
-    private static String extractEpisodeDanmaku(JSONObject result) {
-        if (result == null) return "";
-        String url = danmakuValue(result.opt("danmaku"));
-        if (TextUtils.isEmpty(url)) url = danmakuValue(result.opt("danmu"));
-        if (TextUtils.isEmpty(url)) {
-            JSONObject extra = result.optJSONObject("extra");
-            if (extra != null) {
-                url = danmakuValue(extra.opt("danmaku"));
-                if (TextUtils.isEmpty(url)) url = danmakuValue(extra.opt("danmu"));
-            }
-        }
-        return url == null ? "" : url.trim();
-    }
-
-    private static String danmakuValue(Object v) {
-        if (v instanceof String) return (String) v;
-        if (v instanceof JSONObject) {
-            JSONObject o = (JSONObject) v;
-            String url = o.optString("url", "");
-            return TextUtils.isEmpty(url) ? o.optString("api", "") : url;
-        }
-        if (v instanceof org.json.JSONArray) {
-            org.json.JSONArray arr = (org.json.JSONArray) v;
-            for (int i = 0; i < arr.length(); i++) {
-                String url = danmakuValue(arr.opt(i));
-                if (!TextUtils.isEmpty(url)) return url;
-            }
-        }
-        return "";
+        });
     }
 
     private String episodeName() {
@@ -6372,12 +5933,11 @@ public class DetailActivity extends TvActivity {
 
     /** 到点自动跳：片头起播后跳过去（已播过不回跳）；片尾进区间续下一集，无下一集暂停。 */
     private void autoSkip(long pos, long dur) {
-        // 自动跳总开关：与设置「自动跳片头片尾」/TMDB「智能匹配片头片尾」
-        // 同一个键 tmdbSegmentMatchEnabled，关了手动设的也不到点自动跳
-        // （手动点片头/片尾胶囊仍可跳），开了才跳。
-        if (!Prefs.bool("tmdbSegmentMatchEnabled", false)) return;
+        // 照 A PlayerSession.syncProgress：手动设的片头/片尾到点自动跳，
+        // 不被智能匹配开关总闸关掉（智能片段的拉取/套用另有开关把门）。
+        // 旧版总闸默认关，片尾不瞬切无缝队列、字幕表播完才换集。
         // 暂停/后台绝不自动跳：片尾区暂停时旧逻辑会自己起播下一集
-        if (episodeIndex < 0 || trailerMode || !resumed || destroyed
+        if (episodeIndex < 0 || !resumed || destroyed
                 || player == null || !player.isPlaying()) return;
         // 片头不依赖总时长：HLS 时长未定（dur<=0）时旧逻辑整段跳过，
         // 等时长回来位置已过片头就再也不跳——自动片头不好使即此。
@@ -6394,13 +5954,9 @@ public class DetailActivity extends TvActivity {
         if (dur > 0 && skipOutro > 0 && !outroStopped
                 && pos >= dur - skipOutro * 1000L) {
             outroStopped = true;
-            // 照 A：自动下一集关/单集循环时只停在片尾，不擅自续播；
-            // 列表循环尾集回第一集。旧版无视这两个设置直接跳下一集。
             boolean autoNext = Hawk.get("mobile_auto_next", true);
-            String rep = repeatMode();
-            int next = episodeIndex < episodes().size() - 1 ? episodeIndex + 1
-                    : ("Loop".equals(rep) && episodes().size() > 1 ? 0 : -1);
-            if (autoNext && !"One".equals(rep) && next >= 0) {
+            int next = episodeIndex < episodes().size() - 1 ? episodeIndex + 1 : -1;
+            if (autoNext && next >= 0) {
                 Toast.makeText(this, "已跳过片尾", Toast.LENGTH_SHORT).show();
                 playEpisode(next);
             } else {
@@ -6410,17 +5966,56 @@ public class DetailActivity extends TvActivity {
             return;
         }
         // 照 A：设了片头没设片尾且下一集已无缝入队时，临近尾帧直接瞬切到
-        // 下一集片头后，不闪片头帧。tick 500ms 一拍，窗口取 750ms 保命中。
+        // 下一集片头后，不闪片头帧。32 位 tick 1 秒一拍，窗口放宽到
+        // 1600ms 保命中（64 位 750ms 照旧），下面还有精确定时兜底。
+        long seamlessWindow = Ui.lite32() ? 1600 : 750;
         if (dur > 2000 && skipOutro == 0 && skipIntro > 0 && !outroStopped
                 && preloadQueued && preloadIdx >= 0 && preloadIdx != episodeIndex
-                && pos >= dur - 750 && Hawk.get("mobile_auto_next", true)
-                && !"One".equals(repeatMode())) {
+                && pos >= dur - seamlessWindow && Hawk.get("mobile_auto_next", true)) {
             outroStopped = true;
             playEpisode(preloadIdx);
+            return;
+        }
+        // 片尾/无缝触发点精确定时：tick 一拍间隔内位置可能直接跳过
+        // 触发窗口（32 位 1 秒×倍速），临近 3 秒时按剩余时长排一次
+        // 到点检查，不靠下一拍碰运气。
+        if (dur > 0 && !outroStopped) {
+            long trigger = -1;
+            if (skipOutro > 0) trigger = dur - skipOutro * 1000L;
+            else if (skipIntro > 0 && preloadQueued && preloadIdx >= 0
+                    && preloadIdx != episodeIndex)
+                trigger = dur - seamlessWindow;
+            if (trigger > pos && trigger - pos <= 3000L * Math.max(1f, speed)
+                    && skipCheckScheduledFor != trigger) {
+                skipCheckScheduledFor = trigger;
+                main.removeCallbacks(skipCheck);
+                main.postDelayed(skipCheck,
+                        Math.max(30, (long) ((trigger - pos) / Math.max(0.25f, speed))));
+            }
         }
     }
 
     // ------------------------------------------------------------ 播放器与数据
+    /** 播放恢复后清错误：错误文案/状态行/全屏顶栏旧错误一并清，
+     *  不许播起来了顶栏还挂着旧错误。状态行只清自己写的那句错误，
+     *  不覆盖解析中/正在播放等新状态。 */
+    private void clearPlayError() {
+        if (playErrorText.isEmpty()) return;
+        String old = playErrorText;
+        playErrorText = "";
+        if (statusTv != null && old.equals(String.valueOf(statusTv.getText())))
+            statusTv.setText(episodeIndex >= 0
+                    ? "正在播放：" + episodeName() : "");
+        if (chromeStatus != null && player != null && fullscreen
+                && controlsVisible)
+            updateChrome(player.getCurrentPosition(), player.getDuration());
+        else if (chromeStatus != null
+                && old.equals(String.valueOf(chromeStatus.getText()))) {
+            chromeStatus.setText("");
+            chromeStatus.setVisibility(View.GONE);
+        }
+    }
+
     private void initPlayer() {
         // 解码真消费：MobileDecodeTrackSelector 按 mobile_exo_*_decode 选系统/FFmpeg 渲染器
         MobileDecodeTrackSelector decodeSelector = new MobileDecodeTrackSelector(this);
@@ -6436,7 +6031,6 @@ public class DetailActivity extends TvActivity {
                 .setTrackSelector(trackSelector)
                 .setLoadControl(Ui.playerLoadControl())
                 .build();
-        if (Prefs.bool("mobile_bg_play", false)) player.setWakeMode(C.WAKE_MODE_NETWORK);
         // 与其他应用互斥真消费（mobile_audio_focus）：开时 ExoPlayer 管音频焦点，
         // 其他应用出声/来电自动暂停或压低；关时不抢焦点。
         player.setAudioAttributes(new androidx.media3.common.AudioAttributes.Builder()
@@ -6446,9 +6040,16 @@ public class DetailActivity extends TvActivity {
         bindRenderView();
         player.addListener(new Player.Listener() {
             @Override public void onIsPlayingChanged(boolean isPlaying) {
+                if (isPlaying) clearPlayError(); // 真播起来即恢复，旧错误清掉
+                if (isPlaying && resumed && !destroyed) {
+                    // 暂停降拍后播起来立刻恢复 tick/观看采样节奏
+                    main.removeCallbacks(tick);
+                    main.post(tick);
+                    main.removeCallbacks(watchTick);
+                    main.post(watchTick);
+                }
                 syncDock();
                 syncPlayingLabels(); // 续播/播放中文案随播放状态切
-                updatePipActions();
             }
             @Override public void onVideoSizeChanged(@NonNull androidx.media3.common.VideoSize size) {
                 // 竖屏短剧保比例居中（两侧黑边），不拉伸铺满
@@ -6491,6 +6092,14 @@ public class DetailActivity extends TvActivity {
                     playEpisode(episodeIndex, true);
                     return;
                 }
+                // 出错恢复阶梯（照上游）：先等播放器自己恢复一小会儿，
+                // 不行同源同线路重新解析一次，再不行按自动换源开关换源；
+                // 开关关才弹错提示手动。防无限重试：每阶只走一次，
+                // 稳定播放 10 秒后阶梯重置（checkPlayWatchdog）。
+                if (episodeIndex >= 0) {
+                    handlePlayError();
+                    return;
+                }
                 String msg = "播放出错，可按刷新或换线路";
                 playErrorText = msg;
                 statusTv.setText(msg);
@@ -6505,33 +6114,44 @@ public class DetailActivity extends TvActivity {
                 }
             }
             @Override public void onPlaybackStateChanged(int state) {
+                if (state == Player.STATE_READY) clearPlayError();
                 if (state == Player.STATE_READY && !playerBgStarted) {
                     playerBgStarted = true;
                     refreshPlayerBg();
                 }
-                if (state == Player.STATE_READY && !trailerMode)
+                if (state == Player.STATE_READY)
                     fetchSmartSegments(player.getDuration());
+                if (state == Player.STATE_READY) {
+                    awaitingStart = false;
+                    bufferingSince = 0;
+                }
                 if (state == Player.STATE_READY && resumePos > 0) {
-                    // 续播位置只对设置它的那一集有效，刷新失败后换集不许串位置。
+                    // 续播落点主路径已随起播请求带起始位置（startPlayback），
+                    // 这里只作兜底：位置贴尾/超尾时钳回留余量处，
+                    // 已落在目标附近（±2 秒）不动，不闪、不二次跳。
                     // 直播流不 seek：历史位置 seek 进去会重开连接/卡死。
                     if (episodeIndex == resumeForEpisode
-                            && !player.isCurrentMediaItemLive())
-                        player.seekTo(resumePos);
+                            && !player.isCurrentMediaItemLive()
+                            && Math.abs(player.getCurrentPosition() - resumePos) > 2000) {
+                        // 续播钳制近片尾留余量：位置贴尾/超尾不直接
+                        // seek 到结尾触发跳下一集，至少留 10 秒
+                        // （设了片尾跳过再多留片尾段+5 秒），余量
+                        // 不超过片长一半，短片不被钳回开头。
+                        long dur = player.getDuration();
+                        long target = resumePos;
+                        if (dur > 0) {
+                            long margin = Math.max(10_000L,
+                                    skipOutro > 0 ? skipOutro * 1000L + 5_000L : 0);
+                            margin = Math.min(margin, dur / 2);
+                            target = Math.min(target, Math.max(0, dur - margin));
+                        }
+                        player.seekTo(target);
+                    }
                     resumePos = 0;
                     resumeForEpisode = -1;
                 }
-                if (state == Player.STATE_ENDED && trailerMode) {
-                    exitTrailer();
-                    return;
-                }
                 if (state == Player.STATE_ENDED && episodeIndex >= 0) {
-                    String repMode = repeatMode();
-                    if ("One".equals(repMode)) {
-                        player.seekTo(0);
-                        player.play();
-                    } else if ("Loop".equals(repMode)) {
-                        playEpisode(episodeIndex < episodes().size() - 1 ? episodeIndex + 1 : 0);
-                    } else if (Hawk.get("mobile_auto_next", true)) {
+                    if (Hawk.get("mobile_auto_next", true)) {
                         if (episodeIndex < episodes().size() - 1) playEpisode(episodeIndex + 1);
                         else statusTv.setText("播放结束");
                     } else statusTv.setText("播放结束");
@@ -6545,6 +6165,8 @@ public class DetailActivity extends TvActivity {
                     int prev = episodeIndex;
                     episodeIndex = preloadIdx;
                     seamlessAdoptedIdx = episodeIndex;
+                    awaitingStart = false;
+                    bufferingSince = 0;
                     // seek 接力已落片头后，不再二次跳；自然接力从 0 起照常跳片头
                     introApplied = skipIntro > 0
                             && reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK;
@@ -6558,7 +6180,11 @@ public class DetailActivity extends TvActivity {
                     currentPlayHeaders = preloadHeaders;
                     qualityOptions.clear();
                     qualityOptions.addAll(preloadQualities);
+                    qualityOptionHeaders.clear();
+                    qualityOptionHeaders.addAll(preloadQualityHeaders);
                     qualityIndex = preloadQualityIndex;
+                    if (qualityIndex >= 0 && qualityIndex < qualityOptions.size())
+                        preferredQualityName = qualityOptions.get(qualityIndex)[0];
                     externalSubs.clear();
                     externalSubs.addAll(preloadSubs);
                     episodeDanmakuUrl = preloadDanmakuUrl;
@@ -6650,7 +6276,25 @@ public class DetailActivity extends TvActivity {
         VodInfo info = buildVodInfo();
         if (TextUtils.isEmpty(info.name) && detail != null) info.name = detail.name;
         new Thread(() -> {
-            try { RoomDataManger.insertVodRecord(sourceKey, info); } catch (Throwable ignored) {}
+            try {
+                // 起播位置 0 不覆盖上次进度：真播起来位置>0 才写新
+                // 位置；位置还是 0（刚起播/无缝接力/退页太快）保留旧
+                // 记录的集+位置整套，不把进度清零也不串到新集上。
+                if (info.playPosition <= 0) {
+                    VodInfo old = RoomDataManger.getVodInfo(sourceKey, vodId);
+                    if (old != null && old.playPosition > 0) {
+                        info.playPosition = old.playPosition;
+                        if (info.totalDuration <= 0)
+                            info.totalDuration = old.totalDuration;
+                        info.playIndex = old.playIndex;
+                        info.watchedEpisodeIndex = old.watchedEpisodeIndex;
+                        info.watchedEpisodeName = old.watchedEpisodeName;
+                        if (TextUtils.isEmpty(info.playFlag))
+                            info.playFlag = old.playFlag;
+                    }
+                }
+                RoomDataManger.insertVodRecord(sourceKey, info);
+            } catch (Throwable ignored) {}
         }, "save-history").start();
     }
 
@@ -6681,7 +6325,20 @@ public class DetailActivity extends TvActivity {
         VodInfo info = buildVodInfo();
         boolean saved = collected;
         new Thread(() -> {
-            try { RoomDataManger.setVodCollect(sourceKey, info, saved); } catch (Throwable ignored) {}
+            try {
+                RoomDataManger.setVodCollect(sourceKey, info, saved);
+            } catch (Throwable e) {
+                // 落库失败把界面状态回滚：旧版吞掉后显示已收藏、
+                // 实际没存，下次进来收藏没了还以为丢数据。
+                main.post(() -> {
+                    if (destroyed) return;
+                    collected = !saved;
+                    collectBtn.setText(collected ? "● 已收藏" : "收藏");
+                    syncTabIcons();
+                    Toast.makeText(DetailActivity.this,
+                            "收藏保存失败，请重试", Toast.LENGTH_SHORT).show();
+                });
+            }
         }, "collect-toggle").start();
         Toast.makeText(this, saved ? "已收藏" : "已取消收藏", Toast.LENGTH_SHORT).show();
     }
@@ -6698,8 +6355,10 @@ public class DetailActivity extends TvActivity {
                 return;
             }
             detail = data.movie.videoList.get(0);
-            if (!TextUtils.isEmpty(detail.name)) {
-                vodName = detail.name;
+            // 工具名数据入口清：详情名是工具条目就不进 vodName/标题/历史
+            if (!TextUtils.isEmpty(cleanDisplayName(detail.name))) {
+                vodName = cleanDisplayName(detail.name);
+                detail.name = vodName;
                 titleTv.setText(cleanDisplayName(detail.name));
                 if (leftTitleTv != null) leftTitleTv.setText(cleanDisplayName(detail.name));
                 loadSkip();
@@ -6717,7 +6376,7 @@ public class DetailActivity extends TvActivity {
                         appliedPoster = pic;
                         Object pm = Ui.picModel(pic);
                         if (pm != null) com.bumptech.glide.Glide.with(DetailActivity.this).load(pm)
-                                .override(Ui.dp(DetailActivity.this, 460), Ui.dp(DetailActivity.this, 690))
+                                .override(Ui.imgDim(Ui.dp(DetailActivity.this, 460)), Ui.imgDim(Ui.dp(DetailActivity.this, 690)))
                                 .dontAnimate().centerCrop().into(posterIv);
                     }
                 }
@@ -6736,9 +6395,16 @@ public class DetailActivity extends TvActivity {
                     people.append("导演  ").append(detail.director);
                 }
                 peopleTv.setText(people.toString());
-                peopleTv.setVisibility(people.length() > 0 ? View.VISIBLE : View.GONE);
+                // 空演职留占位高（同排/卡高基线齐），不折卡顶选集；
+                // 影院版主演行出来时由 refreshCinemaCast 换掉本行。
+                if (!(cinemaLayout && cinemaCastRow != null
+                        && cinemaCastRow.getVisibility() == View.VISIBLE))
+                    peopleTv.setVisibility(people.length() > 0
+                            ? View.VISIBLE : View.INVISIBLE);
             }
             descTv.setText(TextUtils.isEmpty(detail.des) ? "暂无简介" : detail.des);
+            if (!cinemaLayout && leftTexts != null)
+                leftTexts.post(this::applyDescLines);
             if (dramaMode) {
                 StringBuilder people = new StringBuilder();
                 if (!TextUtils.isEmpty(detail.actor)) people.append("主演  ").append(detail.actor);
@@ -6849,6 +6515,14 @@ public class DetailActivity extends TvActivity {
         if (ls != strippedLines || ls.size() != strippedLinesSize) {
             ls.removeIf(l -> l != null
                     && Movie.Video.UrlBean.UrlInfo.isToolFlag(l.flag));
+            // 工具名数据入口清：线路里混的工具条目集（摸鱼弹幕搜索）
+            // 在取数口摘掉，不进选集/历史/弹幕搜索。
+            for (Movie.Video.UrlBean.UrlInfo l : ls) {
+                if (l != null && l.beanList != null)
+                    l.beanList.removeIf(ep -> ep != null
+                            && cleanDisplayName(ep.name).isEmpty()
+                            && ep.name != null && !ep.name.trim().isEmpty());
+            }
             strippedLines = ls;
             strippedLinesSize = ls.size();
         }
@@ -6920,7 +6594,7 @@ public class DetailActivity extends TvActivity {
             b.setTextColor(Ui.capsuleTextColor(Ui.TEXT));
         }
         if (danmakuBtn != null) {
-            danmakuBtn.setText("弹幕");
+            danmakuBtn.setText("弹幕 " + (danmaku != null && danmaku.isEnabled2() ? "开" : "关"));
             danmakuBtn.setMinWidth(Ui.dp(this, 64));
         }
         if (layoutBtn != null) {
@@ -6931,10 +6605,6 @@ public class DetailActivity extends TvActivity {
         if (descBtn != null) {
             descBtn.setVisibility(View.GONE);
             descBtn.setFocusable(false);
-        }
-        if (trailerBtn != null) {
-            trailerBtn.setVisibility(View.GONE);
-            trailerBtn.setFocusable(false);
         }
         // 全树兜底：任何带站源工具名的控件都不许上屏（源行绑格已防，
         // 这里防操作行那颗来路不明的钮）
@@ -7084,10 +6754,27 @@ public class DetailActivity extends TvActivity {
     private void playEpisode(int idx) { playEpisode(idx, false); }
 
     private void playEpisode(int idx, boolean refresh) {
-        // 换集先取消上一集在飞的网页嗅探，WebView 不留后台跑
-        WebSniffer.cancelActive();
+        // 用户手动换集/刷新：取消正在进行的自动换源，不抢用户操作；
+        // 内部重解析/换源起播走 keepErrorStage 标记，不误取消自己。
+        if (!keepErrorStage) {
+            cancelAutoSwitch();
+            errorStage = 0;
+            // 手动换集/刷新：失败记账清零（照上游 resetFallback），
+            // 自动换线路/换源的内部起播带 keepErrorStage，不清账防循环。
+            failedSourceAt.clear();
+            failedLineAt.clear();
+        }
+        keepErrorStage = false;
+        // 换集先取消上一集在飞的解析（独立令牌，只摘自己这一轮）
+        if (playResolveToken != null) playResolveToken.cancel();
+        playResolveToken = new PlayResolve.Token();
+        // 起播看门狗武装：从发出起播请求算起（含解析等待）
+        startupSince = System.currentTimeMillis();
+        awaitingStart = true;
+        bufferingSince = 0;
         List<Movie.Video.UrlBean.UrlInfo.InfoBean> eps = episodes();
         if (idx < 0 || idx >= eps.size()) {
+            awaitingStart = false;
             if (!refresh) Toast.makeText(this, idx < 0 ? "已经是第一集" : "已经是最后一集",
                     Toast.LENGTH_SHORT).show();
             return;
@@ -7095,45 +6782,55 @@ public class DetailActivity extends TvActivity {
         // 换集失败回滚快照：解析没成不许把集号/画质/字幕/弹幕留在新集上
         final int prevIndex = episodeIndex;
         final List<String[]> prevQualities = new ArrayList<>(qualityOptions);
+        final List<Map<String, String>> prevQualityHeaders = new ArrayList<>(qualityOptionHeaders);
         final int prevQualityIndex = qualityIndex;
         final List<String[]> prevSubs = new ArrayList<>(externalSubs);
         final String prevDanmakuUrl = episodeDanmakuUrl;
-        trailerMode = false;
         resetSmartSegments();
         // 已无缝入队且正要播这一集：直接接力过去，不拆队列不重解析
         // （状态交接在 onMediaItemTransition 里统一做）
-        if (!refresh && preloadQueued && idx == preloadIdx && player != null
+        if (!refresh && preloadQueued && idx == preloadIdx && !preloadExpired() && player != null
                 && player.getMediaItemCount() > player.getCurrentMediaItemIndex() + 1) {
             // 照 A seekToQueuedNext(skipIntro)：直接落下一集片头后，不闪片头帧
             introApplied = skipIntro > 0;
             outroStopped = false;
+            awaitingStart = false; // 预载已直接落片头后，不等起播看门狗
             player.seekTo(player.getCurrentMediaItemIndex() + 1, skipIntro * 1000L);
-            player.play();
+            if (resumed) player.play();
+            else {
+                player.pause();
+                wasPlayingBeforePause = true;
+            }
             return;
         }
-        // 队列标志与真实队列对不上（换画质/挂字幕/预告冲掉队列）时清标志走正常解析，
+        // 队列标志与真实队列对不上（换画质/挂字幕冲掉队列）时清标志走正常解析，
         // 旧版 seekToNextMediaItem 无操作，下一集按钮和片尾跳集一起失灵
         if (preloadQueued && player != null
                 && player.getMediaItemCount() <= player.getCurrentMediaItemIndex() + 1) {
             preloadQueued = false;
         }
         // 预载了地址但没入队（无缝关/不兼容）：用预解析地址直接起播，省解析等待
-        String preUrl = (!refresh && idx == preloadIdx) ? preloadUrl : null;
+        String preUrl = (!refresh && idx == preloadIdx && !preloadExpired()) ? preloadUrl : null;
         Map<String, String> preHeaders = preUrl != null ? preloadHeaders : null;
         String preKey = preUrl != null ? preloadKey : null;
         if (preUrl != null) {
             episodeDanmakuUrl = preloadDanmakuUrl;
             qualityOptions.clear();
             qualityOptions.addAll(preloadQualities);
+            qualityOptionHeaders.clear();
+            qualityOptionHeaders.addAll(preloadQualityHeaders);
             qualityIndex = preloadQualityIndex;
             externalSubs.clear();
             externalSubs.addAll(preloadSubs);
         } else {
             episodeDanmakuUrl = "";
             qualityOptions.clear();
+            qualityOptionHeaders.clear();
             qualityIndex = 0;
             externalSubs.clear();
         }
+        // 画质记忆不随换集清零：preferredQualityName 留着，
+        // 解析回来按名选档（PlayResolve）。
         lastPreloadHitSummary = preUrl != null
                 ? (precacheBytes > 0 ? String.format(java.util.Locale.US, "预缓存命中 %.1f MB", precacheBytes / (1024.0 * 1024.0)) : "地址预加载命中")
                 : "";
@@ -7157,6 +6854,8 @@ public class DetailActivity extends TvActivity {
             episodeIndex = prevIndex;
             qualityOptions.clear();
             qualityOptions.addAll(prevQualities);
+            qualityOptionHeaders.clear();
+            qualityOptionHeaders.addAll(prevQualityHeaders);
             qualityIndex = prevQualityIndex;
             externalSubs.clear();
             externalSubs.addAll(prevSubs);
@@ -7170,196 +6869,100 @@ public class DetailActivity extends TvActivity {
         // 这里自己记代次：连点两集时旧集解析晚回来不许盖掉新集。
         if (preUrl != null) {
             ++playGeneration;
+            // 起始位置（续播/跳片头）随起播请求带上，不再起播后 seek 闪开头
             startPlayback(preUrl, preHeaders, ep, preKey);
             return;
         }
         final int generation = ++playGeneration;
+        final PlayResolve.Token token = playResolveToken;
         SourceViewModel vm = new SourceViewModel();
+        // 一次性观察者：结果回来立刻自摘，不往解绑清单里只增不减
+        Observer<JSONObject>[] observerRef = new Observer[1];
+        Runnable[] cleanupRef = new Runnable[1];
         Observer<JSONObject> observer = result -> {
+            if (cleanupRef[0] != null) {
+                observerCleanups.remove(cleanupRef[0]);
+                cleanupRef[0].run();
+                cleanupRef[0] = null;
+            }
             if (generation != playGeneration || destroyed || isFinishing()
-                    || player == null) return;
+                    || player == null || token.cancelled()) return;
             if (result == null) {
+                // 解析失败：自动换源开着就去别的站源找同一集接着播，
+                // 没开/找不到才回滚提示手动（startAutoSwitch 内处理）
+                if (autoSwitchEnabled() && !autoSwitching) {
+                    startAutoSwitch("解析失败");
+                    return;
+                }
                 rollback.run();
                 statusTv.setText("解析失败，换线路或按刷新重试");
                 return;
             }
-            captureQualityAndSubs(result);
-            episodeDanmakuUrl = extractEpisodeDanmaku(result);
-            String url = qualityOptions.size() > 1
-                    ? qualityOptions.get(qualityIndex)[1]
-                    : pickPlayUrl(result.optString("url", ""));
-            String playUrl = result.optString("playUrl", "");
-            if (TextUtils.isEmpty(url)) {
-                rollback.run();
-                statusTv.setText("没拿到播放地址，换线路试试");
-                return;
-            }
-            Map<String, String> headers = headersFromResult(result);
-            if (needsWebParse(result, url)) {
-                // 网页解析真接：源 playUrl 前缀 + 接口 JSON 解析（type1/2）先取直链；
-                // 没取到再走 type0 网页嗅探（隐藏 WebView 拦截媒体请求，照 A），
-                // 嗅探也失败才回滚/试直连，不把网页地址当直链喂播放器。
-                statusTv.setText("正在网页解析「" + ep.name + "」…");
-                String click = result.optString("click", "");
-                tryJsonParse(url, playUrl, (parsedUrl, parsedHeaders) -> {
-                    if (generation != playGeneration || destroyed || player == null) return;
-                    if (!TextUtils.isEmpty(parsedUrl)) {
-                        startPlayback(parsedUrl, parsedHeaders, ep);
-                        return;
-                    }
-                    statusTv.setText("正在网页嗅探「" + ep.name + "」…");
-                    tryWebSniff(url, playUrl, headers, click, true,
-                            (sniffedUrl, sniffedHeaders, error) -> {
+            // 共用解析入口（与短剧/预载同一套）：请求头合并、画质按记忆名
+            // 选档、网页 JSON 解析->嗅探->直连兜底，独立令牌可取消。
+            PlayResolve.resolve(this, main, token, sourceKey, result,
+                    preferredQualityName, true,
+                    stage -> {
+                        if (generation != playGeneration) return;
+                        if ("json".equals(stage))
+                            statusTv.setText("正在网页解析「" + ep.name + "」…");
+                        else if ("sniff".equals(stage))
+                            statusTv.setText("正在网页嗅探「" + ep.name + "」…");
+                        else if ("direct".equals(stage))
+                            statusTv.setText("解析没返回，试着直连播放…");
+                    },
+                    (resolved, error, webPage) -> {
                         if (generation != playGeneration || destroyed
-                                || player == null) return;
-                        if (!TextUtils.isEmpty(sniffedUrl)) {
-                            startPlayback(sniffedUrl, sniffedHeaders, ep);
-                        } else if (isWebPage(url)) {
+                                || player == null || token.cancelled()) return;
+                        if (resolved == null || TextUtils.isEmpty(resolved.url)) {
+                            if (autoSwitchEnabled() && !autoSwitching) {
+                                startAutoSwitch(webPage ? "网页嗅探没找到" : "没拿到播放地址");
+                                return;
+                            }
                             rollback.run();
                             String msg = TextUtils.isEmpty(error)
-                                    ? "网页嗅探没找到视频，换一条线路" : error;
+                                    ? "没拿到播放地址，换线路试试" : error;
                             statusTv.setText(msg);
-                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
-                        } else {
-                            // 无扩展名地址解析/嗅探都没返回：可能是 CDN 直链，
-                            // 试播一次，播不了播放错误会全屏提示，不静默黑屏
-                            statusTv.setText("解析没返回，试着直连播放…");
-                            startPlayback(url, headers, ep);
+                            if (webPage)
+                                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                            return;
                         }
+                        qualityOptions.clear();
+                        qualityOptionHeaders.clear();
+                        for (PlayResolve.Quality q : resolved.qualities) {
+                            qualityOptions.add(new String[]{q.name, q.url});
+                            qualityOptionHeaders.add(q.headers);
+                        }
+                        qualityIndex = resolved.qualityIndex;
+                        if (!qualityOptions.isEmpty())
+                            preferredQualityName =
+                                    qualityOptions.get(qualityIndex)[0];
+                        externalSubs.clear();
+                        externalSubs.addAll(resolved.subs);
+                        episodeDanmakuUrl = resolved.danmakuUrl;
+                        startPlayback(resolved.url, resolved.headers, ep);
                     });
-                });
-                return;
-            }
-            startPlayback(url, headers, ep);
         };
+        observerRef[0] = observer;
         vm.playResult.observeForever(observer);
-        observerCleanups.add(() -> vm.playResult.removeObserver(observer));
-        vm.getPlay(sourceKey, flag, vodId + "|" + flag + "|" + idx, ep.url, "");
-    }
-
-    /** 是否需网页解析：parse/jx 标记或源带 playUrl 前缀，且地址本身不是直链。
-     *  旧判定还要求 .html/.php 等扩展名，type0/1 无扩展名网页地址被当直链漏放。 */
-    private boolean needsWebParse(JSONObject result, String url) {
-        if (TextUtils.isEmpty(url) || isDirectVideo(url)) return false;
-        return result.optInt("parse", 0) == 1 || result.optInt("jx", 0) == 1
-                || !TextUtils.isEmpty(result.optString("playUrl", ""));
-    }
-
-    private Map<String, String> headersFromResult(JSONObject result) {
-        Map<String, String> headers = new HashMap<>();
-        JSONObject header = result.optJSONObject("header");
-        if (header == null) header = result.optJSONObject("headers");
-        if (header == null) {
-            String hs = result.optString("header", result.optString("headers", ""));
-            if (hs.trim().startsWith("{")) {
-                try { header = new JSONObject(hs); } catch (Exception ignored) {}
+        cleanupRef[0] = () -> vm.playResult.removeObserver(observerRef[0]);
+        observerCleanups.add(cleanupRef[0]);
+        try {
+            vm.getPlay(sourceKey, flag, vodId + "|" + flag + "|" + idx, ep.url, "");
+        } catch (Throwable e) {
+            // 请求发不出去不能挂着等看门狗 45 秒：直接按解析失败走
+            if (cleanupRef[0] != null) {
+                observerCleanups.remove(cleanupRef[0]);
+                cleanupRef[0].run();
+                cleanupRef[0] = null;
+            }
+            if (autoSwitchEnabled() && !autoSwitching) startAutoSwitch("解析失败");
+            else {
+                rollback.run();
+                statusTv.setText("解析失败，换线路或按刷新重试");
             }
         }
-        if (header != null) {
-            Iterator<String> keys = header.keys();
-            while (keys.hasNext()) {
-                String k = keys.next();
-                headers.put(k, header.optString(k, ""));
-            }
-        }
-        return headers;
     }
-
-    private interface JsonParseCallback {
-        void onResult(String url, Map<String, String> headers);
-    }
-
-    /** type0 网页嗅探候选（照 A MobilePlayResolver type0 分支）：
-     *  源 playUrl 网页前缀 → 接口默认解析（type0）→ 其余 type0 解析器 →
-     *  裸页面地址；解析器 ext 里的请求头优先于源请求头。依次嗅探，
-     *  任一成功即用。interactive=false 是预载，不弹验证窗。 */
-    private void tryWebSniff(String pageUrl, String playUrl,
-                             Map<String, String> headers, String click,
-                             boolean interactive, WebSniffer.Callback cb) {
-        List<WebSniffer.Candidate> candidates = new ArrayList<>();
-        if (!TextUtils.isEmpty(playUrl) && playUrl.startsWith("http")
-                && !playUrl.startsWith("json:") && !playUrl.startsWith("parse:"))
-            candidates.add(new WebSniffer.Candidate(
-                    playUrl + pageUrl, headers, click));
-        try {
-            List<ParseBean> beans = ApiConfig.get().getParseBeanList();
-            ParseBean def = null;
-            try { def = ApiConfig.get().getDefaultParse(); } catch (Throwable ignored) {}
-            List<ParseBean> ordered = new ArrayList<>();
-            if (def != null && def.getType() == 0) ordered.add(def);
-            if (beans != null) for (ParseBean bean : beans) {
-                if (bean != null && bean.getType() == 0 && bean != def)
-                    ordered.add(bean);
-            }
-            for (ParseBean bean : ordered) {
-                String prefix = bean.getUrl();
-                if (prefix == null) prefix = "";
-                Map<String, String> beanHeaders = parseBeanHeaders(bean);
-                candidates.add(new WebSniffer.Candidate(prefix + pageUrl,
-                        beanHeaders.isEmpty() ? headers : beanHeaders,
-                        TextUtils.isEmpty(click) ? bean.getClick() : click));
-            }
-        } catch (Throwable ignored) {}
-        candidates.add(new WebSniffer.Candidate(pageUrl, headers, click));
-        WebSniffer.sniffCandidates(this, candidates, sourceKey, interactive, cb);
-    }
-
-    /** 解析器 ext 里的请求头（照 A Parser.headers：ext JSON 走 resultHeaders 口径）。 */
-    private Map<String, String> parseBeanHeaders(ParseBean bean) {
-        Map<String, String> out = new HashMap<>();
-        try {
-            String ext = bean.getExt();
-            if (ext == null || !ext.trim().startsWith("{")) return out;
-            JSONObject holder = new JSONObject();
-            holder.put("header", new JSONObject(ext));
-            out.putAll(headersFromResult(holder));
-            JSONObject extObj = new JSONObject(ext);
-            if (!extObj.optString("ua").isEmpty())
-                out.put("User-Agent", extObj.optString("ua"));
-            if (!extObj.optString("referer").isEmpty())
-                out.put("Referer", extObj.optString("referer"));
-            if (!extObj.optString("cookie").isEmpty())
-                out.put("Cookie", extObj.optString("cookie"));
-        } catch (Throwable ignored) {}
-        return out;
-    }
-
-    /** JSON 解析（core JsonParallel 并发）：源 playUrl 前缀优先，其次接口里
-     *  type1/2 解析。后台线程跑，结果回主线程；失败由调用方转 type0 嗅探。 */
-    private void tryJsonParse(String pageUrl, String playUrl, JsonParseCallback cb) {
-        java.util.LinkedHashMap<String, String> jx = new java.util.LinkedHashMap<>();
-        if (!TextUtils.isEmpty(playUrl) && playUrl.startsWith("http"))
-            jx.put("源解析", playUrl);
-        try {
-            List<ParseBean> beans = ApiConfig.get().getParseBeanList();
-            if (beans != null) for (ParseBean bean : beans) {
-                if (bean == null || (bean.getType() != 1 && bean.getType() != 2)) continue;
-                String u = bean.getUrl();
-                if (TextUtils.isEmpty(u) || !u.startsWith("http")) continue;
-                try { u = bean.mixUrl(); } catch (Throwable ignored) {}
-                jx.put(TextUtils.isEmpty(bean.getName()) ? "解析" + jx.size() : bean.getName(), u);
-            }
-        } catch (Throwable ignored) {}
-        if (jx.isEmpty()) { cb.onResult(null, null); return; }
-        new Thread(() -> {
-            String parsedUrl = null;
-            Map<String, String> parsedHeaders = null;
-            try {
-                JSONObject r = JsonParallel.parse(jx, pageUrl);
-                if (r != null) {
-                    String u = r.optString("url", "");
-                    if (!TextUtils.isEmpty(u) && !u.equals(pageUrl)) {
-                        parsedUrl = u;
-                        parsedHeaders = headersFromResult(r);
-                    }
-                }
-            } catch (Throwable ignored) {}
-            String fu = parsedUrl;
-            Map<String, String> fh = parsedHeaders;
-            main.post(() -> { if (!destroyed) cb.onResult(fu, fh); });
-        }, "json-parse").start();
-    }
-
 
     /** 起播一集（直链+请求头），普通解析与预载消费共用。 */
     private void startPlayback(String url, Map<String, String> headers,
@@ -7374,24 +6977,47 @@ public class DetailActivity extends TvActivity {
         cancelPreload();
         playerBgStarted = false;
         refreshPlayerBg();
+        clearPlayError(); // 换集/刷新起播：顶栏旧错误同步清，不等 tick
         playErrorText = "";
         cancelPendingSubtitle();
         currentPlayUrl = url;
         currentPlayHeaders = headers;
+        // 续播落点（照上游）：起始位置随起播请求一起给，不等准备好再 seek
+        // 闪开头。优先级：本集续播位置 > 跳片头落点；位置 0 不覆盖进度
+        // （saveHistory 旧口径不变）。已知时长时先钳到片尾余量内，
+        // 不知时长由 READY 兜底检查钳（只作兜底不作主路径）。
+        long startPos = 0;
+        if (resumePos > 0 && resumeForEpisode == episodeIndex) {
+            startPos = resumePos;
+        } else if (skipIntro > 0) {
+            startPos = skipIntro * 1000L;
+            introApplied = true;
+        }
+        long knownDur = player.getDuration();
+        if (startPos > 0 && knownDur > 0) {
+            long margin = Math.max(10_000L,
+                    skipOutro > 0 ? skipOutro * 1000L + 5_000L : 0);
+            margin = Math.min(margin, knownDur / 2);
+            startPos = Math.min(startPos, Math.max(0, knownDur - margin));
+        }
+        awaitingStart = true;
+        if (startupSince == 0) startupSince = System.currentTimeMillis();
         // 有磁盘预缓存分片时走只读缓存消费（helper 内 hasCachedData 判定），无则直连
-        player.setMediaSource(cacheKey != null
+        androidx.media3.exoplayer.source.MediaSource source = cacheKey != null
                 ? ExoMediaSourceHelper.getInstance(this)
                         .getPreloadedMediaSource(url, headers, cacheKey, null, null)
-                : mediaSource(url, headers));
+                : mediaSource(url, headers);
+        if (startPos > 0) player.setMediaSource(source, startPos);
+        else player.setMediaSource(source);
         player.prepare();
         player.setPlaybackSpeed(speed);
-        player.play();
+        // 解析在后台回来不许自己播：备好暂停，回前台 onResume 续播
+        if (resumed) player.play();
+        else {
+            player.pause();
+            wasPlayingBeforePause = true;
+        }
         playStartedAt = System.currentTimeMillis();
-        hintMeteredNetwork(url);
-        // 起播自动全屏真消费（mobile_auto_fullscreen，照 A：每次起播进全屏）
-        if (Prefs.bool("mobile_auto_fullscreen", false)
-                && !fullscreen && !dramaMode && !trailerMode)
-            setFullscreen(true);
         statusTv.setText("正在播放：" + ep.name);
         saveHistory();
         danmaku.setData(null);
@@ -7405,7 +7031,7 @@ public class DetailActivity extends TvActivity {
             String url, Map<String, String> headers) {
         // 无外挂字幕走现版同款 OkHttp 数据源（连接15s/读30s/重试）：
         // 系统 HTTP 默认 8s 超时是自动播放黑屏主因，慢 CDN 首片没到就判死。
-        if (trailerMode || externalSubs.isEmpty()) {
+        if (externalSubs.isEmpty()) {
             Map<String, String> req = new HashMap<>();
             boolean ua = false;
             if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) {
@@ -7431,8 +7057,8 @@ public class DetailActivity extends TvActivity {
         if (headers != null && !headers.isEmpty()) http.setDefaultRequestProperties(headers);
         MediaItem.Builder item = new MediaItem.Builder().setUri(Uri.parse(url));
         // 外挂字幕真挂载：源给的 srt/vtt/ass/ttml 以 SubtitleConfiguration 侧载，
-        // 字幕面板里与内挂轨一起选；预告片不挂正片字幕。
-        if (!trailerMode && !externalSubs.isEmpty()) {
+        // 字幕面板里与内挂轨一起选。
+        if (!externalSubs.isEmpty()) {
             List<MediaItem.SubtitleConfiguration> subs = new ArrayList<>();
             for (String[] sub : externalSubs) {
                 String mime = subtitleMime(sub[1]);
@@ -7459,60 +7085,6 @@ public class DetailActivity extends TvActivity {
         return null;
     }
 
-    /** 解析结果里的多画质成对数组 + 外挂字幕字段（照 A parsePlayUrlAndQualities/parseExternalSubtitles）。 */
-    private void captureQualityAndSubs(JSONObject result) {
-        qualityIndex = 0;
-        captureQualityAndSubs(result, qualityOptions, externalSubs);
-    }
-
-    private void captureQualityAndSubs(JSONObject result,
-                                       List<String[]> qualities, List<String[]> subs) {
-        qualities.clear();
-        String raw = result.optString("url", "").trim();
-        if (raw.startsWith("[") && raw.endsWith("]")) {
-            try {
-                org.json.JSONArray array = new org.json.JSONArray(raw);
-                List<String[]> items = new ArrayList<>();
-                for (int i = 0; i + 1 < array.length(); i += 2) {
-                    String name = array.optString(i, "").trim();
-                    String u = array.optString(i + 1, "").trim();
-                    if (!name.isEmpty() && !u.isEmpty()) items.add(new String[]{name, u});
-                }
-                if (array.length() >= 4 && array.length() % 2 == 0 && items.size() > 1)
-                    qualities.addAll(items);
-            } catch (Throwable ignored) {}
-        }
-        subs.clear();
-        String[] keys = {"subtitle", "subtitles", "subs", "subt"};
-        for (String key : keys) collectSubs(result.opt(key), subs);
-        // 同 URL 去重，保留先出现的标签
-        java.util.Set<String> seen = new java.util.HashSet<>();
-        subs.removeIf(sub -> !seen.add(sub[1]));
-    }
-
-    private void collectSubs(Object value, List<String[]> subs) {
-        if (value instanceof org.json.JSONArray) {
-            org.json.JSONArray arr = (org.json.JSONArray) value;
-            for (int i = 0; i < arr.length(); i++) collectSubs(arr.opt(i), subs);
-            return;
-        }
-        String url = null, label = "";
-        if (value instanceof String) {
-            url = ((String) value).trim();
-        } else if (value instanceof JSONObject) {
-            JSONObject o = (JSONObject) value;
-            url = o.optString("url", "").trim();
-            String[] labelKeys = {"name", "label", "title", "lang", "language"};
-            for (String k : labelKeys) {
-                label = o.optString(k, "").trim();
-                if (!label.isEmpty()) break;
-            }
-        }
-        if (url == null || url.isEmpty() || url.equals("null")) return;
-        if (label.isEmpty()) label = "字幕" + (subs.size() + 1);
-        subs.add(new String[]{label, url});
-    }
-
     private void clearPreloadState() {
         preloadIdx = -1;
         preloadForIdx = -1;
@@ -7522,15 +7094,21 @@ public class DetailActivity extends TvActivity {
         preloadQueued = false;
         preloadKey = null;
         preloadQualities.clear();
+        preloadQualityHeaders.clear();
         preloadSubs.clear();
         preloadQualityIndex = 0;
+        preloadQueueFailedFor = -1;
         precacheStartedFor = -1;
         precacheBytes = 0;
+        preloadExpiresAt = 0;
+        precacheFailed = false;
+        precacheDone = false;
     }
 
     /** 换集/换线/退页取消预载：摘掉已入队的下一集，过期解析结果作废。 */
     private void cancelPreload() {
         preloadGeneration++;
+        if (preloadResolveToken != null) preloadResolveToken.cancel();
         try { NextEpisodeMediaCache.get(this).stopPrecache(); } catch (Throwable ignored) {}
         if (preloadQueued && player != null) {
             try {
@@ -7546,24 +7124,37 @@ public class DetailActivity extends TvActivity {
     /**
      * 无缝衔接预加载（照 A 版 NextEpisodePreloadPolicy 窗口）：
      * L1 长剧剩余<=180s（仅预加载90s）/短剧进度>=60% 静默预解析下一集地址；
-     * L2 预缓存开时剩余<=90s 提前入队让播放器缓冲下一集开头；
+     * L2 预缓存开时剩余<=90s 磁盘预缓下一集开头（档位/网络照 A）；
      * L3 无缝开+自动下一集时剩余<=45s 入队，播完播放列表自动接力不黑屏。
      * 只在播放中、至少看5秒（临近结尾1秒）后触发，不抢当前播放。
      */
     private void maybePreloadNext(long pos, long dur) {
-        if (player == null || episodeIndex < 0 || dur <= 0 || !player.isPlaying()
-                || trailerMode) return;
-        if (!Prefs.bool("mobile_next_preload", true) || "One".equals(repeatMode())) {
+        if (player == null || episodeIndex < 0 || dur <= 0
+                || !player.isPlaying()) return;
+        if (!Prefs.bool("mobile_next_preload", true)) {
             if (preloadIdx >= 0 || preloadQueued) cancelPreload();
             return;
         }
-        // 照 A nextEpisodeIndex：列表循环尾集预载第一集，顺序尾集不预载
         int next = episodeIndex + 1;
-        if (next >= episodes().size()) {
-            if ("Loop".equals(repeatMode()) && episodes().size() > 1) next = 0;
-            else return;
-        }
+        if (next >= episodes().size()) return;
         if (preloadForIdx >= 0 && preloadForIdx != episodeIndex) cancelPreload();
+        // 照 A：预载地址过期（暂停太久/签名短效）摘队列重解析，最多刷新 2 次；
+        // 自适应流旧缓存随签名作废，普通直链保留已预缓开头。
+        if (preloadIdx == next && preloadExpiresAt > 0
+                && System.currentTimeMillis() >= preloadExpiresAt) {
+            if (preloadRefreshForIdx != next) {
+                preloadRefreshForIdx = next; preloadRefreshCount = 0;
+            }
+            preloadRefreshCount++;
+            String oldKey = preloadKey;
+            boolean adaptive = preloadUrl != null && isAdaptiveStream(preloadUrl);
+            cancelPreload();
+            if (adaptive && oldKey != null) {
+                try { NextEpisodeMediaCache.get(this).evict(oldKey); }
+                catch (Throwable ignored) {}
+            }
+            if (preloadRefreshCount > 2) { notePreloadFailure(next); return; }
+        }
         long outroMs = skipOutro > 0 ? skipOutro * 1000L : 0;
         long effectiveEnd = dur > outroMs ? dur - outroMs : dur;
         long remaining = Math.max(0, effectiveEnd - pos);
@@ -7574,6 +7165,16 @@ public class DetailActivity extends TvActivity {
         boolean precache = Prefs.bool("mobile_next_precache", true);
         boolean seamless = precache && Prefs.bool("mobile_next_seamless", true)
                 && Prefs.bool("mobile_auto_next", true);
+        // 照 A：无缝条件中途关掉（关无缝/预缓存/自动下一集）立刻摘已入队
+        // 的下一集，只摘队列保留预解析地址；旧版队列留着播完照样接力。
+        if (preloadQueued && !seamless) {
+            try {
+                int cur = player.getCurrentMediaItemIndex();
+                int count = player.getMediaItemCount();
+                if (count > cur + 1) player.removeMediaItems(cur + 1, count);
+            } catch (Throwable ignored) {}
+            preloadQueued = false;
+        }
         // 队列标志与真实队列对不上就清掉，下面重新入队
         if (preloadQueued && player.getMediaItemCount()
                 <= player.getCurrentMediaItemIndex() + 1) preloadQueued = false;
@@ -7583,7 +7184,7 @@ public class DetailActivity extends TvActivity {
         if (!l1) return;
         // 解析卡住超 20 秒视为失败走退避，不许 resolving 标志把预载永久堵死
         if (preloadResolving && preloadResolveStartedAt > 0
-                && System.currentTimeMillis() - preloadResolveStartedAt > 20_000) {
+                && System.currentTimeMillis() - preloadResolveStartedAt > 45_000) {
             preloadResolving = false;
             preloadGeneration++;
             notePreloadFailure(next);
@@ -7593,8 +7194,9 @@ public class DetailActivity extends TvActivity {
                 || System.currentTimeMillis() < preloadRetryAt);
         if (preloadIdx != next && !preloadResolving && !preloadBackoff)
             resolvePreload(next);
-        // L2 磁盘预缓存（照 A：长剧剩余<=90s/短剧进度>=75%或<=45s，缓冲健康才拉，
-        // 仅Wi-Fi默认开、低存储500MB跳过、档位15s/16MB 30s/32MB 60s/64MB）。
+        // L2 磁盘预缓存（照 A 数据：长剧剩余<=90s/短剧进度>=75%或<=45s，
+        // 当前集前方缓冲>=15s 才拉、低存储500MB跳过、
+        // 档位轻量15s/16MB 标准30s/32MB 充裕60s/64MB）。
         // 预缓存单独开（无缝关）也真落盘，下一集起播走只读缓存消费。
         boolean l2Window = isLong ? wallRemaining <= 90_000
                 : (pos * 100 >= effectiveEnd * 75 || wallRemaining <= 45_000);
@@ -7607,21 +7209,31 @@ public class DetailActivity extends TvActivity {
                 && !(seamless && wallRemaining <= 25_000)) {
             startDiskPrecache(next);
         }
-        // L3 入队：剩余<=45s，且预缓存完成/够1MB/不适用/逼近25s死线才入队；
+        // L3 入队照 A 数据：剩余<=45s 入队（短剧有效时长<90s 进度>=55%），
+        // 逼近25s死线还没下完也强制入队兜底。唯一不照 A 的是入队门槛：
+        // A 够1MB就入队并停预缓存，C 版实测片头后只落1MB切过去卡约5秒，
+        // 故预缓存真下完（或失败/不适用/网络存储不许）才入队，25s死线兜底；
+        // 预缓存剩90s开跑、到25s死线最多跑65s，比 A 的45s只多不少。
         // 入队前停 L2 写入保留已落盘分片，源走 helper 只读缓存消费。
-        boolean l2Ready = !precache || !precacheEligible || precacheBytes >= 1024 * 1024
+        boolean l2Ready = !precache || !precacheEligible || precacheFailed
+                || precacheDone
                 || wallRemaining <= 25_000 || !canStartPrecacheNow();
-        // 照 A L3 窗口：长剧剩余<=45s；短剧（有效时长<90s）进度>=55% 就入队
         boolean l3Window = effectiveEnd >= 90_000 ? wallRemaining <= 45_000
                 : (pos * 100 >= effectiveEnd * 55 || wallRemaining <= 45_000);
         if (seamless && !preloadQueued && preloadIdx == next && preloadUrl != null
+                && preloadQueueFailedFor != next
                 && l3Window && seamlessEligible(preloadUrl) && l2Ready) {
             try {
                 NextEpisodeMediaCache.get(this).stopPrecache();
                 player.addMediaSource(ExoMediaSourceHelper.getInstance(this)
                         .getPreloadedMediaSource(preloadUrl, preloadHeaders, preloadKey, null, null));
                 preloadQueued = true;
-            } catch (Throwable ignored) {}
+            } catch (Throwable e) {
+                // 入队抛错记账停试：旧版吞掉后每拍重试入队抛错，
+                // 还可能把队列弄成半入队状态；切集时走预解析地址直起。
+                preloadQueueFailedFor = next;
+                preloadQueued = false;
+            }
         }
     }
 
@@ -7637,12 +7249,8 @@ public class DetailActivity extends TvActivity {
         return !path.endsWith(".iso");
     }
 
-    /** 照 A canStartPrecacheNow：仅Wi-Fi（计量网络跳过）+ 可用空间>=500MB。 */
+    /** 预缓存门槛：可用空间>=500MB（电视无移动流量，不限网络）。 */
     private boolean canStartPrecacheNow() {
-        if (Prefs.bool("mobile_next_precache_wifi_only", true)) {
-            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            if (cm != null && cm.isActiveNetworkMetered()) return false;
-        }
         try {
             return new StatFs(getCacheDir().getAbsolutePath()).getAvailableBytes()
                     >= 500L * 1024 * 1024;
@@ -7664,6 +7272,7 @@ public class DetailActivity extends TvActivity {
     private void startDiskPrecache(int next) {
         Integer lv = Hawk.get("mobile_next_precache_level", 1);
         int level = Math.max(0, Math.min(2, lv == null ? 1 : lv));
+        if (Ui.lite32()) level = 0; // 轻量档预缓存强制轻量档 15秒/16MB
         long durationMs = level == 0 ? 15_000L : level == 2 ? 60_000L : 30_000L;
         long maxBytes = (level == 0 ? 16L : level == 2 ? 64L : 32L) * 1024 * 1024;
         if (preloadKey == null) return;
@@ -7671,21 +7280,85 @@ public class DetailActivity extends TvActivity {
         try { existing = NextEpisodeMediaCache.get(this).cachedBytesFor(preloadKey); }
         catch (Throwable ignored) {}
         precacheStartedFor = next;
-        if (existing >= maxBytes / 2) { precacheBytes = existing; return; }
+        precacheFailed = false;
+        precacheDone = false;
+        if (existing >= maxBytes / 2) { precacheBytes = existing; precacheDone = true; return; }
         final int generation = preloadGeneration;
         try {
             NextEpisodeMediaCache.get(this).startPrecache(preloadKey, preloadUrl, preloadHeaders,
                     skipIntro > 0 ? skipIntro * 1000L : 0L, durationMs, maxBytes,
                     new NextEpisodeMediaCache.PrecacheCallback() {
                         @Override public void onProgress(String key, long bytes) {
-                            if (generation == preloadGeneration) precacheBytes = bytes;
+                            if (generation == preloadGeneration) {
+                                precacheBytes = bytes;
+                                if (bytes >= maxBytes) precacheDone = true;
+                            }
                         }
                         @Override public void onCompleted(String key, long bytes) {
-                            if (generation == preloadGeneration) precacheBytes = bytes;
+                            if (generation == preloadGeneration) {
+                                precacheBytes = bytes;
+                                precacheDone = true;
+                            }
                         }
-                        @Override public void onFailed(String key, String reason) {}
+                        @Override public void onFailed(String key, String reason) {
+                            if (generation == preloadGeneration) precacheFailed = true;
+                        }
                     });
         } catch (Throwable ignored) {}
+    }
+
+    private boolean preloadExpired() {
+        return preloadExpiresAt > 0 && System.currentTimeMillis() >= preloadExpiresAt;
+    }
+
+    /** 照 A PlayUrlExpiry：默认 5 分钟，签名过期参数更早则收紧（留 15 秒余量）。 */
+    private long preloadExpiryMs(String url) {
+        long now = System.currentTimeMillis();
+        long expiry = now + 5 * 60_000L;
+        try {
+            Uri uri = Uri.parse(url);
+            java.util.Set<String> names = uri.getQueryParameterNames();
+            for (String name : names) {
+                String ln = name.toLowerCase(Locale.ROOT);
+                if (!(ln.equals("expire") || ln.equals("expires") || ln.equals("expiry")
+                        || ln.equals("exp") || ln.equals("x-expires")
+                        || ln.equals("x-oss-expires") || ln.equals("e")
+                        || ln.equals("t") || ln.equals("wstime")
+                        || ln.equals("auth_key"))) continue;
+                String v = uri.getQueryParameter(name);
+                if (v == null) continue;
+                if (ln.equals("auth_key")) v = v.split("-")[0];
+                long ts = -1;
+                try {
+                    long num = Long.parseLong(v.trim());
+                    if (num >= 1_000_000_000_000L) ts = num;
+                    else if (num >= 1_000_000_000L) ts = num * 1000L;
+                } catch (NumberFormatException e) {
+                    if ((ln.equals("t") || ln.equals("wstime")) && v.trim().length() == 8) {
+                        try {
+                            long hex = Long.parseLong(v.trim(), 16);
+                            if (hex >= 1_000_000_000L) ts = hex * 1000L;
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+                if (ts > now && ts < now + 30L * 24 * 3600 * 1000)
+                    expiry = Math.min(expiry, Math.max(now, ts - 15_000L));
+            }
+        } catch (Throwable ignored) {}
+        return expiry;
+    }
+
+    /** 照 A isAdaptiveStream：HLS/DASH 子切片签名强绑定。 */
+    private boolean isAdaptiveStream(String url) {
+        String u = url.toLowerCase(Locale.ROOT);
+        String path = u.contains("?") ? u.substring(0, u.indexOf('?')) : u;
+        if (path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".mov")
+                || path.endsWith(".flv") || path.endsWith(".webm")
+                || path.endsWith(".avi")) return false;
+        return u.contains(".m3u8") || u.contains("type=hls") || u.contains("format=hls")
+                || u.contains(".mpd") || u.contains("type=mpd")
+                || u.contains("type=dash") || u.contains("format=mpd")
+                || u.contains("format=dash");
     }
 
     private boolean seamlessEligible(String url) {
@@ -7711,111 +7384,546 @@ public class DetailActivity extends TvActivity {
         final int forIdx = episodeIndex;
         Movie.Video.UrlBean.UrlInfo.InfoBean ep = episodes().get(next);
         String flag = lines().get(lineIndex).flag;
+        if (preloadResolveToken != null) preloadResolveToken.cancel();
+        final PlayResolve.Token token = new PlayResolve.Token();
+        preloadResolveToken = token;
         SourceViewModel vm = new SourceViewModel();
+        Observer<JSONObject>[] observerRef = new Observer[1];
+        Runnable[] cleanupRef = new Runnable[1];
         Observer<JSONObject> observer = result -> {
-            if (generation != preloadGeneration || destroyed || isFinishing()
-                    || player == null) return;
-            preloadResolving = false;
-            if (episodeIndex != forIdx) return;
-            if (result == null) { notePreloadFailure(next); return; }
-            // 画质/字幕捕获到预载集自己的清单，接力时整份交接；画质档位跟当前集同名优先
-            captureQualityAndSubs(result, preloadQualities, preloadSubs);
-            preloadQualityIndex = 0;
-            if (qualityOptions.size() > 1 && preloadQualities.size() > 1) {
-                String curName = qualityOptions.get(
-                        Math.min(qualityIndex, qualityOptions.size() - 1))[0];
-                for (int i = 0; i < preloadQualities.size(); i++)
-                    if (curName.equals(preloadQualities.get(i)[0])) preloadQualityIndex = i;
+            if (cleanupRef[0] != null) {
+                observerCleanups.remove(cleanupRef[0]);
+                cleanupRef[0].run();
+                cleanupRef[0] = null;
             }
-            String url = preloadQualities.size() > 1
-                    ? preloadQualities.get(preloadQualityIndex)[1]
-                    : pickPlayUrl(result.optString("url", ""));
-            if (TextUtils.isEmpty(url)) { notePreloadFailure(next); return; }
-            Map<String, String> headers = headersFromResult(result);
-            if (needsWebParse(result, url)) {
-                tryJsonParse(url, result.optString("playUrl", ""),
-                        (parsedUrl, parsedHeaders) -> {
-                    if (generation != preloadGeneration || destroyed
-                            || episodeIndex != forIdx) return;
-                    if (!TextUtils.isEmpty(parsedUrl)) {
-                        preloadIdx = next;
-                        preloadUrl = parsedUrl;
-                        preloadDanmakuUrl = extractEpisodeDanmaku(result);
-                        preloadHeaders = parsedHeaders;
-                        preloadKey = stableCacheKey(flag, ep.url);
-                        preloadFailCount = 0;
-                        return;
-                    }
-                    // type0 线路预载也嗅探（后台不弹验证窗，遇验证放弃本轮）
-                    tryWebSniff(url, result.optString("playUrl", ""), headers,
-                            result.optString("click", ""), false,
-                            (sniffedUrl, sniffedHeaders, error) -> {
+            if (generation != preloadGeneration || destroyed || isFinishing()
+                    || player == null || token.cancelled()) return;
+            if (episodeIndex != forIdx) { preloadResolving = false; return; }
+            if (result == null) { preloadResolving = false; notePreloadFailure(next); return; }
+            // 共用解析入口（与点播/短剧同一套）：画质按记忆名选档入队，
+            // 网页地址 JSON 解析->后台嗅探（不弹验证窗）->直连兜底。
+            PlayResolve.resolve(this, main, token, sourceKey, result,
+                    preferredQualityName, false, null,
+                    (resolved, error, webPage) -> {
                         if (generation != preloadGeneration || destroyed
-                                || episodeIndex != forIdx) return;
-                        if (TextUtils.isEmpty(sniffedUrl)) {
+                                || episodeIndex != forIdx || token.cancelled())
+                            return;
+                        preloadResolving = false;
+                        if (resolved == null || TextUtils.isEmpty(resolved.url)) {
                             notePreloadFailure(next);
                             return;
                         }
+                        preloadQualities.clear();
+                        preloadQualityHeaders.clear();
+                        for (PlayResolve.Quality q : resolved.qualities) {
+                            preloadQualities.add(new String[]{q.name, q.url});
+                            preloadQualityHeaders.add(q.headers);
+                        }
+                        preloadQualityIndex = resolved.qualityIndex;
+                        preloadSubs.clear();
+                        preloadSubs.addAll(resolved.subs);
                         preloadIdx = next;
-                        preloadUrl = sniffedUrl;
-                        preloadDanmakuUrl = extractEpisodeDanmaku(result);
-                        preloadHeaders = sniffedHeaders;
+                        preloadUrl = resolved.url;
+                        preloadDanmakuUrl = resolved.danmakuUrl;
+                        preloadHeaders = resolved.headers;
                         preloadKey = stableCacheKey(flag, ep.url);
+                        preloadExpiresAt = preloadExpiryMs(preloadUrl);
                         preloadFailCount = 0;
                     });
-                });
-                return;
-            }
-            preloadIdx = next;
-            preloadUrl = url;
-            preloadDanmakuUrl = extractEpisodeDanmaku(result);
-            preloadHeaders = headers;
-            preloadKey = stableCacheKey(flag, ep.url);
-            preloadFailCount = 0;
         };
+        observerRef[0] = observer;
         vm.playResult.observeForever(observer);
-        observerCleanups.add(() -> vm.playResult.removeObserver(observer));
-        vm.getPlay(sourceKey, flag, vodId + "|" + flag + "|" + next, ep.url, "");
-    }
-
-    /** url 可能是 ["清晰度","地址",...] 数组串（core normalizePlayerResult 标 parse=0），
-     *  取第一个像地址的元素；普通地址原样返回。 */
-    private String pickPlayUrl(String raw) {
-        if (raw == null) return "";
-        String s = raw.trim();
-        if (s.startsWith("{")) {
-            try {
-                JSONObject obj = new JSONObject(s);
-                String u = obj.optString("url", obj.optString("playUrl", ""));
-                if (!u.isEmpty()) return pickPlayUrl(u);
-            } catch (Exception ignored) {}
-            return "";
-        }
-        if (!s.startsWith("[")) return s;
+        cleanupRef[0] = () -> vm.playResult.removeObserver(observerRef[0]);
+        observerCleanups.add(cleanupRef[0]);
         try {
-            org.json.JSONArray array = new org.json.JSONArray(s);
-            for (int i = 0; i < array.length(); i++) {
-                String item = array.optString(i, "");
-                if (item.startsWith("http://") || item.startsWith("https://")
-                        || item.startsWith("rtsp://") || item.startsWith("rtmp://")) return item;
+            vm.getPlay(sourceKey, flag, vodId + "|" + flag + "|" + next, ep.url, "");
+        } catch (Throwable e) {
+            if (cleanupRef[0] != null) {
+                observerCleanups.remove(cleanupRef[0]);
+                cleanupRef[0].run();
+                cleanupRef[0] = null;
             }
-        } catch (Exception ignored) {}
-        return "";
+            preloadResolving = false;
+            notePreloadFailure(next);
+        }
     }
 
     private boolean isWebPage(String url) {
-        String u = url.toLowerCase(Locale.ROOT);
-        int q = u.indexOf('?');
-        String path = q >= 0 ? u.substring(0, q) : u;
-        return path.endsWith(".html") || path.endsWith(".htm") || path.endsWith(".php")
-                || path.endsWith(".asp") || path.endsWith(".aspx") || path.endsWith(".jsp");
+        return PlayResolve.isWebPage(url);
     }
 
-    private boolean isDirectVideo(String url) {
-        String u = url.toLowerCase(Locale.ROOT);
-        return u.contains(".m3u8") || u.contains(".mp4") || u.contains(".mkv")
-                || u.contains(".flv") || u.contains(".ts") || u.contains(".mpd")
-                || u.startsWith("rtsp://") || u.startsWith("rtmp://");
+    // ------------------------------------------------------------ 自动换源续播/出错恢复
+    // 照上游 2.0.0（开关 Koh 定默认开）：等待默认 45 秒（15–120 秒或仅报错时换）。
+    // 起播等满等待秒数还没出画、播放中缓冲等满等待的 2/3（45 秒档即
+    // 30 秒）还没好、或出错恢复阶梯走完，就去别的站源搜同一部、按集号
+    // 对上同一集、带已播位置和画质接着播。只换可换源（changeable）的
+    // 站源，失败过的站源/线路 10 分钟内不再重复试，找不到提示手动选。
+    // 用户手动换集/刷新/退出时取消，不抢操作；换源后预载队列作废重建
+    // （cancelPreload + playEpisode 正常起播，后续预载按新源重新入队）。
+
+    private boolean autoSwitchEnabled() {
+        // 与上游同键：mobile_auto_fallback，Koh 定默认开
+        return Prefs.bool("mobile_auto_fallback", true);
+    }
+
+    /** 等待档位与上游同键同值（mobile_fallback_wait 存档位名）：
+     *  默认档起播 45 秒/缓冲 30 秒，其余档起播缓冲同秒数，仅报错档不计时。
+     *  返回 {起播秒, 缓冲秒}，0 = 不计时触发。 */
+    private int[] autoSwitchWaitSec() {
+        String wait = Prefs.str("mobile_fallback_wait", "DEFAULT");
+        switch (wait) {
+            case "SECONDS_15": return new int[]{15, 15};
+            case "SECONDS_30": return new int[]{30, 30};
+            case "SECONDS_45": return new int[]{45, 45};
+            case "SECONDS_60": return new int[]{60, 60};
+            case "SECONDS_90": return new int[]{90, 90};
+            case "SECONDS_120": return new int[]{120, 120};
+            case "ERROR_ONLY": return new int[]{0, 0};
+            default: return new int[]{45, 30};
+        }
+    }
+
+    private void cancelAutoSwitch() {
+        autoSwitchGen++;
+        autoSwitching = false;
+        pendingAutoSwitchReason = null; // 手动操作取消挂起的换源
+        if (errorRecoverRunnable != null) {
+            main.removeCallbacks(errorRecoverRunnable);
+            errorRecoverRunnable = null;
+        }
+    }
+
+    private boolean recentlyFailed(java.util.Map<String, Long> map, String key) {
+        // 照上游：本轮播放内失败过的站源/线路不再重复试，
+        // 用户手动换集/刷新时清账（playEpisode），不设过期回头试。
+        return map.containsKey(key);
+    }
+
+    private void markFailed(String srcKey, String flag) {
+        long now = System.currentTimeMillis();
+        if (srcKey != null && !srcKey.isEmpty()) failedSourceAt.put(srcKey, now);
+        String lineSrc = srcKey == null ? sourceKey : srcKey;
+        if (lineSrc != null && flag != null)
+            failedLineAt.put(lineSrc + "|" + flag, now);
+    }
+
+    /** 起播/缓冲看门狗（500ms tick 驱动）：暂停时计时暂停，不误触发。 */
+    private void checkPlayWatchdog() {
+        if (destroyed || episodeIndex < 0 || player == null
+                || autoSwitching) return;
+        long now = System.currentTimeMillis();
+        if (player.isPlaying()) {
+            bufferingSince = 0;
+            if (playingStableSince == 0) playingStableSince = now;
+            else if (now - playingStableSince > 10_000) errorStage = 0;
+        } else {
+            playingStableSince = 0;
+        }
+        if (!autoSwitchEnabled()) return;
+        int[] waitSec = autoSwitchWaitSec();
+        if (waitSec[0] <= 0) return; // 仅报错时换：超时不触发
+        long watchdogDelta = lastWatchdogAt > 0
+                ? Math.max(0, now - lastWatchdogAt) : 0;
+        lastWatchdogAt = now;
+        if (!player.getPlayWhenReady()) {
+            // 用户暂停：等待计时跟着暂停，恢复后接着算，不一恢复就换源。
+            // 冻结量按两次看门狗的真实间隔（暂停降拍后一拍 5 秒，
+            // 按固定 1 秒冻会漏 4 秒进等待计时、一恢复就误换源）。
+            if (startupSince > 0) startupSince += watchdogDelta;
+            if (bufferingSince > 0) bufferingSince += watchdogDelta;
+            return;
+        }
+        if (awaitingStart && startupSince > 0
+                && now - startupSince > waitSec[0] * 1000L) {
+            startAutoSwitch("起播等太久");
+            return;
+        }
+        if (!awaitingStart
+                && player.getPlaybackState() == Player.STATE_BUFFERING) {
+            if (bufferingSince == 0) bufferingSince = now;
+            if (now - bufferingSince > waitSec[1] * 1000L)
+                startAutoSwitch("缓冲卡住");
+        } else if (player.getPlaybackState() == Player.STATE_READY) {
+            bufferingSince = 0;
+        }
+    }
+
+    private void showPlayError(String msg) {
+        playErrorText = msg;
+        if (statusTv != null) statusTv.setText(msg);
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        if (fullscreen) {
+            setControlsVisible(true);
+            if (chromeStatus != null) {
+                chromeStatus.setText(msg);
+                chromeStatus.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    /** 出错恢复阶梯：等一小会儿自恢复 -> 同源同线路重解析一次 -> 换源。 */
+    private void handlePlayError() {
+        final int epIdx = episodeIndex;
+        long pos = player == null ? 0 : Math.max(0, player.getCurrentPosition());
+        if (pos <= 0 && resumeForEpisode == epIdx) pos = resumePos;
+        final long resumeAt = pos;
+        if (errorStage == 0) {
+            errorStage = 1;
+            String msg = "播放出错，正在恢复…";
+            playErrorText = msg;
+            if (statusTv != null) statusTv.setText(msg);
+            if (errorRecoverRunnable != null)
+                main.removeCallbacks(errorRecoverRunnable);
+            errorRecoverRunnable = () -> {
+                errorRecoverRunnable = null;
+                if (destroyed || autoSwitching || episodeIndex != epIdx
+                        || player == null || !player.getPlayWhenReady()) return;
+                // 等待期间播放器已自己恢复（错误清了/在播）就不折腾
+                if (player.getPlayerError() == null
+                        && (player.isPlaying()
+                        || player.getPlaybackState() == Player.STATE_READY))
+                    return;
+                resumePos = resumeAt;
+                resumeForEpisode = epIdx;
+                awaitingStart = true;
+                startupSince = System.currentTimeMillis();
+                try {
+                    player.seekTo(resumeAt);
+                    player.prepare();
+                    player.play();
+                } catch (Throwable e) {
+                    // 自恢复动作本身抛错：立刻走下一阶重解析，
+                    // 旧版吞掉后只能等看门狗 45 秒才换源。
+                    if (!destroyed && episodeIndex == epIdx) handlePlayError();
+                }
+            };
+            main.postDelayed(errorRecoverRunnable, 1500); // 照上游等 1.5 秒自恢复
+            return;
+        }
+        if (errorStage == 1) {
+            errorStage = 2;
+            String msg = "播放出错，正在重新解析…";
+            playErrorText = msg;
+            if (statusTv != null) statusTv.setText(msg);
+            resumePos = resumeAt;
+            resumeForEpisode = epIdx;
+            keepErrorStage = true;
+            playEpisode(epIdx, true);
+            return;
+        }
+        if (autoSwitchEnabled() && !autoSwitching) {
+            startAutoSwitch("播放出错");
+        } else {
+            showPlayError("播放出错，可按刷新或换线路");
+        }
+    }
+
+    private void startAutoSwitch(String reason) {
+        if (autoSwitching || destroyed || episodeIndex < 0)
+            return;
+        if (!resumed) {
+            // 退后台绝不自动换源起播（旧版搜索回调回来直接 playEpisode，
+            // 人不在电视前它自己播起来）；挂起，回前台再换。
+            pendingAutoSwitchReason = reason;
+            return;
+        }
+        pendingAutoSwitchReason = null;
+        if (!autoSwitchEnabled()) {
+            showPlayError("播放不顺，可按刷新或换线路");
+            return;
+        }
+        // 照上游：当前站源不可换源（changeable=0）不自动换，提示手动
+        try {
+            com.github.tvbox.osc.bean.SourceBean cur =
+                    ApiConfig.get().getSource(sourceKey);
+            if (cur != null && !cur.isChangeable()) {
+                showPlayError("播放不顺，可按刷新或换线路");
+                return;
+            }
+        } catch (Throwable ignored) {}
+        String title = vodName == null ? "" : vodName.trim();
+        if (title.isEmpty() || episodeIndex >= episodes().size()) {
+            showPlayError("播放失败，未找到匹配的剧集，请手动选择");
+            return;
+        }
+        String epName = episodes().get(episodeIndex).name;
+        long pos = player == null ? 0 : Math.max(0, player.getCurrentPosition());
+        if (pos <= 0 && resumeForEpisode == episodeIndex) pos = resumePos;
+        int year = detail == null ? 0 : detail.year;
+        // 当前线路记失败：这一轮不再回头试它，防循环
+        String curFlag = lineIndex >= 0 && lineIndex < lines().size()
+                ? lines().get(lineIndex).flag : "";
+        markFailed(null, curFlag);
+        // 先切换同站源其他线路（照上游）：集号+季号严格对上且唯一才切
+        List<Movie.Video.UrlBean.UrlInfo> ls = lines();
+        for (int li = 0; li < ls.size(); li++) {
+            if (li == lineIndex) continue;
+            Movie.Video.UrlBean.UrlInfo line = ls.get(li);
+            if (line == null || line.beanList == null || line.beanList.isEmpty())
+                continue;
+            if (recentlyFailed(failedLineAt, sourceKey + "|" + line.flag))
+                continue;
+            int match = findEpisodeInLine(line, epName, title,
+                    episodes().size());
+            if (match < 0) continue;
+            cancelPreload();
+            if (playResolveToken != null) playResolveToken.cancel();
+            lineIndex = li;
+            lineAdapter.notifyDataSetChanged();
+            episodeAdapter.notifyDataSetChanged();
+            refreshEpRangeBar();
+            resumePos = pos;
+            resumeForEpisode = match;
+            keepErrorStage = true;
+            String msg = "播放失败，切换线路 " + line.flag;
+            playErrorText = "";
+            if (statusTv != null) statusTv.setText(msg);
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+            playEpisode(match, true);
+            return;
+        }
+        // 同站源线路都试过：当前站源记失败，跨站源并行搜同名影片
+        markFailed(sourceKey, curFlag);
+        autoSwitching = true;
+        final int gen = ++autoSwitchGen;
+        cancelPreload();
+        if (playResolveToken != null) playResolveToken.cancel();
+        playGeneration++;
+        awaitingStart = false;
+        bufferingSince = 0;
+        String msg = "播放失败，正在向其他站源查询同名影片…";
+        playErrorText = msg;
+        if (statusTv != null) statusTv.setText(msg);
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        List<com.github.tvbox.osc.bean.SourceBean> candidates = new ArrayList<>();
+        try {
+            List<com.github.tvbox.osc.bean.SourceBean> all =
+                    ApiConfig.get().getSourceBeanList();
+            if (all != null) for (com.github.tvbox.osc.bean.SourceBean b : all) {
+                if (b == null || TextUtils.isEmpty(b.getKey())) continue;
+                if (b.getHide() == 1) continue;
+                if (!b.isSearchable() || !b.isChangeable()) continue;
+                if (recentlyFailed(failedSourceAt, b.getKey())) continue;
+                candidates.add(b);
+            }
+        } catch (Throwable ignored) {}
+        // 照上游：最多 10 个站源并行、整轮 20 秒、单个搜索/详情各等 6 秒，
+        // 第一个对上同集的胜出，其余作废。32 位并行降到 3 个、
+        // 整轮放宽到 40 秒：搜索线程封顶后新搜要排队等，
+        // 还按 10 并行+20 秒判死，排队的还没开跑就全超时了。
+        final long resumeAt = pos;
+        final int[] state = {0, 0}; // {已启动下标, 在飞数}
+        final boolean[] finished = {false};
+        Runnable finishNone = () -> {
+            if (finished[0] || gen != autoSwitchGen || destroyed) return;
+            finished[0] = true;
+            autoSwitchGen++; // 在飞候选全部作废，晚到的命中不许再落地
+            autoSwitching = false;
+            showPlayError("播放失败，未找到匹配的剧集，请手动选择");
+        };
+        main.postDelayed(finishNone, Ui.lite32() ? 40_000 : 20_000);
+        Runnable[] launch = new Runnable[1];
+        launch[0] = () -> {
+            while (!finished[0] && gen == autoSwitchGen && !destroyed
+                    && state[1] < (Ui.lite32() ? 3 : 10)
+                    && state[0] < candidates.size()) {
+                com.github.tvbox.osc.bean.SourceBean bean =
+                        candidates.get(state[0]++);
+                state[1]++;
+                tryAutoSwitchCandidate(gen, bean, title, epName, resumeAt, year,
+                        () -> {
+                            state[1]--;
+                            if (finished[0] || gen != autoSwitchGen) return;
+                            if (state[0] >= candidates.size() && state[1] <= 0)
+                                finishNone.run();
+                            else launch[0].run();
+                        },
+                        () -> finished[0] = true);
+            }
+            if (!finished[0] && candidates.isEmpty()) finishNone.run();
+        };
+        launch[0].run();
+    }
+
+    /** 单个站源：搜同名（同名+年份校验防串片）-> 拉详情 -> 严格对集。
+     *  观察者用完自摘：旧版每个候选往 observerCleanups 里塞两条，
+     *  只增不减、退页才解绑，换几次源就攒几十个观察者挂在
+     *  已废弃的 ViewModel 上。命中/落空/超时都立刻摘干净。 */
+    private void tryAutoSwitchCandidate(int gen,
+            com.github.tvbox.osc.bean.SourceBean bean, String title,
+            String epName, long pos, int year, Runnable onMiss,
+            Runnable onHit) {
+        String key = bean.getKey();
+        boolean[] done = {false};
+        Runnable[] cleanups = new Runnable[2];
+        Runnable[] missRef = new Runnable[1];
+        Runnable removeObservers = () -> {
+            for (int i = 0; i < cleanups.length; i++) {
+                if (cleanups[i] == null) continue;
+                observerCleanups.remove(cleanups[i]);
+                try { cleanups[i].run(); } catch (Throwable ignored) {}
+                cleanups[i] = null;
+            }
+        };
+        Runnable miss = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            if (missRef[0] != null) main.removeCallbacks(missRef[0]);
+            removeObservers.run();
+            if (gen == autoSwitchGen && !destroyed) onMiss.run();
+        };
+        missRef[0] = miss;
+        // 32 位搜索排队等线程：单个候选放宽到 20 秒（64 位 12 秒照旧）
+        main.postDelayed(miss, Ui.lite32() ? 20_000 : 12_000);
+        SourceViewModel vm = new SourceViewModel();
+        vm.setResolvePushDetails(false);
+        Observer<com.github.tvbox.osc.bean.AbsXml> observer = data -> {
+            if (done[0] || gen != autoSwitchGen || destroyed) return;
+            Movie.Video hit = null;
+            if (data != null && data.movie != null && data.movie.videoList != null) {
+                for (Movie.Video v : data.movie.videoList) {
+                    if (v == null || TextUtils.isEmpty(v.id)) continue;
+                    if ("folder".equals(v.tag)) continue;
+                    if (!title.equals(v.name == null ? "" : v.name.trim()))
+                        continue;
+                    if (year > 0 && v.year > 0 && v.year != year) continue;
+                    hit = v;
+                    break;
+                }
+            }
+            if (hit == null) { miss.run(); return; }
+            final Movie.Video found = hit;
+            SourceViewModel detailVm = new SourceViewModel();
+            detailVm.setResolvePushDetails(false);
+            Observer<com.github.tvbox.osc.bean.AbsXml> detailObserver = detailData -> {
+                if (done[0] || gen != autoSwitchGen || destroyed) return;
+                Movie.Video newDetail = null;
+                if (detailData != null && detailData.movie != null
+                        && detailData.movie.videoList != null
+                        && !detailData.movie.videoList.isEmpty())
+                    newDetail = detailData.movie.videoList.get(0);
+                if (newDetail == null
+                        || !title.equals(newDetail.name == null
+                                ? "" : newDetail.name.trim())
+                        || (year > 0 && newDetail.year > 0
+                                && newDetail.year != year)
+                        || (!TextUtils.isEmpty(newDetail.sourceKey)
+                                && !key.equals(newDetail.sourceKey))) {
+                    miss.run();
+                    return;
+                }
+                int[] lineEp = findLineEpisode(key, newDetail, epName, title);
+                if (lineEp == null) { miss.run(); return; }
+                done[0] = true;
+                if (missRef[0] != null) main.removeCallbacks(missRef[0]);
+                removeObservers.run();
+                onHit.run();
+                // 代次推进：其余在飞候选晚到命中也不许二次落地盖掉这家
+                int adoptGen = ++autoSwitchGen;
+                adoptAutoSwitchSource(adoptGen, bean, found, newDetail,
+                        lineEp[0], lineEp[1], pos);
+            };
+            detailVm.detailResult.observeForever(detailObserver);
+            cleanups[1] = () -> detailVm.detailResult.removeObserver(detailObserver);
+            observerCleanups.add(cleanups[1]);
+            try {
+                detailVm.getDetail(key, found.id, true);
+            } catch (Throwable e) {
+                miss.run();
+            }
+        };
+        vm.detailFallbackSearchResult.observeForever(observer);
+        cleanups[0] = () -> vm.detailFallbackSearchResult.removeObserver(observer);
+        observerCleanups.add(cleanups[0]);
+        try {
+            vm.getDetailFallbackSearch(key, title, "autoFallback");
+        } catch (Throwable e) {
+            miss.run();
+        }
+    }
+
+    /** 严格对集（照上游 FallbackEpisode）：集号+季号都对上且唯一才算，
+     *  缺集/重复集号/季度不明确返回 -1 让用户手动选，不用下标硬凑。
+     *  集号解析不出时只认集名原文相同且单集对单集。 */
+    private int findEpisodeInLine(Movie.Video.UrlBean.UrlInfo line,
+                                  String epName, String title, int curCount) {
+        String label = epName == null ? "" : epName.trim();
+        int number = parseEpisodeNum(label);
+        int titleSeason = parseSeasonNum(title);
+        int season = parseSeasonNum(label);
+        if (season < 0) season = titleSeason;
+        int found = -1;
+        for (int i = 0; i < line.beanList.size(); i++) {
+            String cand = line.beanList.get(i).name == null
+                    ? "" : line.beanList.get(i).name.trim();
+            int otherSeason = parseSeasonNum(cand);
+            if (otherSeason < 0) otherSeason = titleSeason;
+            if ((season < 0 ? 1 : season) != (otherSeason < 0 ? 1 : otherSeason))
+                continue;
+            boolean match = number > 0
+                    ? parseEpisodeNum(cand) == number
+                    : cand.equals(label)
+                            && (curCount == 1) == (line.beanList.size() == 1);
+            if (!match) continue;
+            if (found >= 0) return -1; // 重复集号不明确，不硬选
+            found = i;
+        }
+        return found;
+    }
+
+    /** 在新站源详情里找同一集：逐线路严格对集，失败过的线路跳过。 */
+    private int[] findLineEpisode(String srcKey, Movie.Video newDetail,
+                                  String epName, String title) {
+        if (newDetail.urlBean == null || newDetail.urlBean.infoList == null)
+            return null;
+        List<Movie.Video.UrlBean.UrlInfo> ls = newDetail.urlBean.infoList;
+        ls.removeIf(l -> l != null
+                && Movie.Video.UrlBean.UrlInfo.isToolFlag(l.flag));
+        int curCount = episodes().size();
+        for (int li = 0; li < ls.size(); li++) {
+            Movie.Video.UrlBean.UrlInfo line = ls.get(li);
+            if (line == null || line.beanList == null || line.beanList.isEmpty())
+                continue;
+            if (recentlyFailed(failedLineAt, srcKey + "|" + line.flag)) continue;
+            int match = findEpisodeInLine(line, epName, title, curCount);
+            if (match >= 0) return new int[]{li, match};
+        }
+        return null;
+    }
+
+    /** 换源落地：整套状态换成新站源（线路/选集/源名），带位置+画质续播。 */
+    private void adoptAutoSwitchSource(int gen,
+            com.github.tvbox.osc.bean.SourceBean bean, Movie.Video found,
+            Movie.Video newDetail, int newLine, int newEp, long pos) {
+        if (gen != autoSwitchGen || destroyed) return;
+        autoSwitching = false;
+        if (!resumed) {
+            // 搜索在后台跑完也不许起播：挂起，回前台重新换源
+            pendingAutoSwitchReason = "播放失败";
+            return;
+        }
+        sourceKey = bean.getKey();
+        vodId = found.id;
+        detail = newDetail;
+        if (!TextUtils.isEmpty(cleanDisplayName(detail.name)))
+            detail.name = vodName; // 同一部，标题保持用户看的那份不跳字
+        strippedLines = null;
+        strippedLinesSize = -1;
+        lineIndex = newLine;
+        episodeIndex = -1;
+        if (sourceCapsuleTv != null)
+            sourceCapsuleTv.setText(cleanDisplayName(sourceName()));
+        lineAdapter.notifyDataSetChanged();
+        episodeAdapter.notifyDataSetChanged();
+        refreshEpRangeBar();
+        resumePos = pos;
+        resumeForEpisode = newEp;
+        keepErrorStage = true; // 新源再出错继续换下一个，不从头走阶梯
+        String msg = "已自动换到「" + bean.getName() + "」接着播";
+        playErrorText = "";
+        if (statusTv != null) statusTv.setText(msg);
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        playEpisode(newEp, true);
     }
 
     // ------------------------------------------------------------ 全屏/控件显隐/按键
@@ -7944,6 +8052,16 @@ public class DetailActivity extends TvActivity {
         return -1;
     }
 
+    /** 剧情/剧评单列里从 from 沿 dir 找下一个可聚焦行，跳过分区标题行
+     *  （header 不可聚焦，±1 落它身上落焦失败、上下键像卡住）。没有返回 -1。 */
+    private int nextAltFocusable(int from, int dir) {
+        for (int p = from + dir; p >= 0 && p < altItems.size(); p += dir) {
+            String a = altItems.get(p).length > 2 ? altItems.get(p)[2] : "";
+            if (!"header".equals(a)) return p;
+        }
+        return -1;
+    }
+
     /** 页签行下键落点：简介页签落播放中，其他页签落追更钮/内容首格。 */
     private void focusBelowTabs() {
         if (tabIndex == 0) {
@@ -7951,7 +8069,9 @@ public class DetailActivity extends TvActivity {
         } else if (followBtn != null && followBtn.getVisibility() == View.VISIBLE) {
             followBtn.requestFocus();
         } else if (altAdapter != null && altAdapter.getItemCount() > 0) {
-            Ui.focusGridItem(altGrid, 0);
+            // 首行可能是分区标题（电影剧情首行「演员阵容」），落首个可聚焦行
+            int first = nextAltFocusable(-1, 1);
+            if (first >= 0) Ui.focusGridItem(altGrid, first);
         }
     }
 
@@ -7998,7 +8118,6 @@ public class DetailActivity extends TvActivity {
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_BACK) {
                 if (fullscreen && cancelSegmentPrompt()) return true; // 智能跳过倒计时先取消
-                if (trailerMode && fullscreen) { exitTrailer(); return true; }
                 if (panelVisible()) {
                     // 子面板返回回上一级面板（从哪进回哪），一级面板才收回胶囊。
                     if (panelReturn != null) { Runnable back = panelReturn; back.run(); }
@@ -8126,12 +8245,13 @@ public class DetailActivity extends TvActivity {
                     int di = dockIndexOf(getCurrentFocus());
                     if (di >= 0) {
                         pokeControls();
+                        // 底栏左右两端停住不循环：首钮左键/末钮右键停原地
                         if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
-                            dock[(di + 11) % 12].requestFocus();
+                            if (di > 0) dock[di - 1].requestFocus();
                             return true;
                         }
                         if (code == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                            dock[(di + 1) % 12].requestFocus();
+                            if (di < 11) dock[di + 1].requestFocus();
                             return true;
                         }
                         if (code == KeyEvent.KEYCODE_DPAD_UP
@@ -8221,7 +8341,10 @@ public class DetailActivity extends TvActivity {
                         if (Ui.moveGridFocus(episodeGrid, cols, episodes().size(), epPos, code,
                                 dramaMode ? () -> { if (!lines().isEmpty()) focusLine(lineIndex); }
                                         : () -> focusEpHeadOrRange(),
-                                () -> playerFrame.requestFocus(),
+                                // 剧场边缘死键统一停原地（与卡片横排左端一致），
+                                // 不跳播放窗；经典版第一列左键回小窗照旧。
+                                cinemaLayout ? null
+                                        : () -> playerFrame.requestFocus(),
                                 dramaMode ? () -> {
                                     // nearEnd 临近尾部也会触发，只认已在最后一行按下键
                                     if (code == KeyEvent.KEYCODE_DPAD_DOWN
@@ -8298,7 +8421,7 @@ public class DetailActivity extends TvActivity {
                     }
                     if (!dramaMode) {
                         // 操作行左右行内走、左端回小窗、上回页签、下进线路。
-                        // 链里只放真在行上的钮：上下影院简介/预告已移除，
+                        // 链里只放真在行上的钮：上下影院简介已移除，
                         // 旧链含已摘掉的简介钮，右键落到脱离界面的钮上
                         // 焦点就卡在收藏过不去（真机右边只能到收藏即此）。
                         View[] actionBtns = cinemaLayout
@@ -8428,7 +8551,6 @@ public class DetailActivity extends TvActivity {
                                     if (tabIndex == 0 && cinemaLayout
                                             && layoutBtn != null)
                                         layoutBtn.requestFocus();
-                                    // 经典版预告钮已摘（GONE 不可聚焦），
                                     // 下键落它等于死键：落页签下方内容
                                     else focusBelowTabs();
                                     return true;
@@ -8444,19 +8566,36 @@ public class DetailActivity extends TvActivity {
                                 return true;
                             }
                             if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
-                                if (altAdapter != null && altAdapter.getItemCount() > 0)
-                                    Ui.focusGridItem(altGrid, 0);
+                                int first = nextAltFocusable(-1, 1);
+                                if (first >= 0) Ui.focusGridItem(altGrid, first);
                                 return true;
                             }
                             if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
-                                if (cinemaLayout && tabBtns[tabIndex] != null)
-                                    tabBtns[tabIndex].requestFocus();
-                                else playerFrame.requestFocus();
+                                // 剧场左边缘停原地，与其他边缘死键统一
+                                if (!cinemaLayout) playerFrame.requestFocus();
                                 return true;
                             }
                             if (code == KeyEvent.KEYCODE_DPAD_RIGHT) return true;
                         }
                         int altPos = altGrid == null ? -1 : focusedAdapterPos(altGrid, f);
+                        // 剧情(1)/剧评(3) 单列上下键先跳过分区标题行再落焦，
+                        // 不走 moveGridFocus 的 ±1（落不可聚焦标题行会卡住）；
+                        // 上方再无可聚焦行回追更钮/页签，下方没有停原地。
+                        if (altPos >= 0 && (tabIndex == 1 || tabIndex == 3)
+                                && (code == KeyEvent.KEYCODE_DPAD_UP
+                                || code == KeyEvent.KEYCODE_DPAD_DOWN)) {
+                            int target = nextAltFocusable(altPos,
+                                    code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1);
+                            if (target >= 0) Ui.focusGridItem(altGrid, target);
+                            else if (code == KeyEvent.KEYCODE_DPAD_UP) {
+                                if (followBtn != null
+                                        && followBtn.getVisibility() == View.VISIBLE)
+                                    followBtn.requestFocus();
+                                else if (tabBtns[tabIndex] != null)
+                                    tabBtns[tabIndex].requestFocus();
+                            }
+                            return true;
+                        }
                         // 剧情(1)/剧评(3) 是单列列表（selectTab 设 span=1），
                         // 移焦列数必须跟上，写死 4 列上下键跳错行
                         int altCols = tabIndex == 1 || tabIndex == 3 ? 1 : 4;
@@ -8469,11 +8608,10 @@ public class DetailActivity extends TvActivity {
                                     else if (tabBtns[tabIndex] != null)
                                         tabBtns[tabIndex].requestFocus();
                                 },
-                                () -> {
-                                    if (cinemaLayout && tabBtns[tabIndex] != null)
-                                        tabBtns[tabIndex].requestFocus();
-                                    else playerFrame.requestFocus();
-                                }, null)) return true;
+                                // 剧场左边缘停原地统一口径；经典回小窗
+                                cinemaLayout ? null
+                                        : () -> playerFrame.requestFocus(),
+                                null)) return true;
                     }
                 }
             }
@@ -8506,64 +8644,68 @@ public class DetailActivity extends TvActivity {
     protected void onPause() {
         super.onPause();
         resumed = false;
+        backgroundSince = System.currentTimeMillis();
         main.removeCallbacks(tick);
+        main.removeCallbacks(watchTick);
+        watchWasPlaying = false;
+        watchLastSampleAt = 0;
+        main.removeCallbacks(segmentTick);
+        // 自动换源在飞就取消并挂起：后台搜源/起播一律不许，
+        // 回前台接着换（旧版退后台它自己换源播起来）。
+        boolean hadAutoSwitch = autoSwitching || errorRecoverRunnable != null;
+        cancelAutoSwitch();
+        if (hadAutoSwitch) pendingAutoSwitchReason = "播放失败";
         saveHistory();
-        // 后台播放真消费（mobile_bg_play）：开时退后台不暂停，关时照旧暂停；
-        // 画中画中 onPause 也会来，小窗里不能停。记下是否在播，回前台续播。
-        wasPlayingBeforePause = player != null && player.isPlaying()
-                && !isInPictureInPictureMode();
-        if (wasPlayingBeforePause && !Prefs.bool("mobile_bg_play", false))
-            player.pause();
+        // 退后台暂停，记下是否在播，回前台续播。
+        wasPlayingBeforePause = player != null && player.isPlaying();
+        if (wasPlayingBeforePause) player.pause();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         resumed = true;
+        // 后台时长不算起播/缓冲等待：计时整体后移，
+        // 免得回前台看门狗立刻判超时换源。
+        if (backgroundSince > 0) {
+            long away = System.currentTimeMillis() - backgroundSince;
+            if (away > 0) {
+                if (startupSince > 0) startupSince += away;
+                if (bufferingSince > 0) bufferingSince += away;
+            }
+            backgroundSince = 0;
+        }
+        lastWatchdogAt = 0;
         main.removeCallbacks(tick);
         main.post(tick);
+        main.removeCallbacks(watchTick);
+        main.post(watchTick);
         // 回前台续播：只续退后台前正在播的，用户自己暂停的不许擅自起播
         if (wasPlayingBeforePause && player != null && episodeIndex >= 0
                 && !player.isPlaying()) player.play();
         wasPlayingBeforePause = false;
-    }
-
-    @Override
-    protected void onUserLeaveHint() {
-        super.onUserLeaveHint();
-        if (Prefs.bool("mobile_auto_pip", false) && player != null && player.isPlaying())
-            enterPip(false);
-    }
-
-    @Override
-    public void onPictureInPictureModeChanged(boolean inPip,
-                                              android.content.res.Configuration newConfig) {
-        super.onPictureInPictureModeChanged(inPip, newConfig);
-        if (inPip) {
-            chrome.setVisibility(View.GONE);
-            if (miniProgress != null) miniProgress.setVisibility(View.GONE);
-            if (watermarkIv != null) watermarkIv.setVisibility(View.GONE);
-            if (Prefs.bool("mobile_pip_hide_danmaku", true)) danmaku.setVisibility(View.GONE);
-        } else {
-            danmaku.setVisibility(View.VISIBLE);
-            setControlsVisible(fullscreen);
-            applySurfaceAspect();
+        // 挂起的自动换源回前台接着换；已经播起来了就作废不打扰
+        if (pendingAutoSwitchReason != null) {
+            String reason = pendingAutoSwitchReason;
+            pendingAutoSwitchReason = null;
+            if (player == null || !player.isPlaying())
+                main.postDelayed(() -> {
+                    if (resumed && !destroyed && !autoSwitching
+                            && (player == null || !player.isPlaying()))
+                        startAutoSwitch(reason);
+                }, 300);
         }
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
+        cancelAutoSwitch();
+        if (playResolveToken != null) playResolveToken.cancel();
         WebSniffer.cancelActive();
-        WatchTime.flush(RoomDataManger.currentHistoryApi());
-        if (noisyReceiver != null) {
-            try { unregisterReceiver(noisyReceiver); } catch (Throwable ignored) {}
-            noisyReceiver = null;
-        }
-        if (pipReceiver != null) {
-            try { unregisterReceiver(pipReceiver); } catch (Throwable ignored) {}
-            pipReceiver = null;
-        }
+        try { WatchTime.flush(watchApiCache != null ? watchApiCache
+                : RoomDataManger.currentHistoryApi()); } catch (Throwable ignored) {}
+        cancelDanmakuLoad();
         if (wsDanmaku != null) { wsDanmaku.close(); wsDanmaku = null; }
         resumed = false;
         cancelPendingSubtitle();
@@ -8632,6 +8774,15 @@ public class DetailActivity extends TvActivity {
             // 最后一道：工具伪线路名永不上屏（数据层已摘，这里防漏网）
             String flagText = Movie.Video.UrlBean.UrlInfo.isToolFlag(line.flag)
                     ? "" : (line.flag == null ? "线路" + (pos + 1) : line.flag);
+            // 末颗线路右距清零，右缘与栏边距同线不叠加
+            RecyclerView.LayoutParams lineLp =
+                    (RecyclerView.LayoutParams) h.btn.getLayoutParams();
+            int lineRight = pos == lines().size() - 1
+                    ? 0 : Ui.dp(DetailActivity.this, 8);
+            if (lineLp != null && lineLp.rightMargin != lineRight) {
+                lineLp.rightMargin = lineRight;
+                h.btn.setLayoutParams(lineLp);
+            }
             h.btn.setText((pos == lineIndex ? "● " : "") + flagText);
             // 当前播放源粉字标清（聚焦恒深字走状态列表）
             h.btn.setTextColor(Ui.capsuleTextColor(pos == lineIndex ? Ui.PINK : Ui.TEXT));
@@ -8702,7 +8853,9 @@ public class DetailActivity extends TvActivity {
             if (h.thumbBox != null) h.thumbBox.setForeground(focused ? h.bgFocused
                     : h.playingState ? h.bgPlaying : h.bgNormal);
             h.nameTv.setTextColor(h.playingState ? Ui.PINK : Ui.TEXT);
-            if (h.playBtn != null) h.playBtn.setVisibility(focused ? View.VISIBLE : View.GONE);
+            // 浮层播放钮恒占位（INVISIBLE），获焦不挤标题
+            if (h.playBtn != null) h.playBtn.setVisibility(
+                    focused ? View.VISIBLE : View.INVISIBLE);
             return;
         }
         h.card.setBackground(focused ? h.bgFocused
@@ -8710,7 +8863,30 @@ public class DetailActivity extends TvActivity {
         h.nameTv.setTextColor(focused ? Color.WHITE
                 : h.playingState ? Ui.PINK : Ui.TEXT);
         h.descEpTv.setTextColor(focused ? Color.argb(215, 224, 231, 242) : Ui.MUTED);
-        if (h.playBtn != null) h.playBtn.setVisibility(focused ? View.VISIBLE : View.GONE);
+        // 富卡播放钮恒占位（INVISIBLE 不 GONE）：获焦出现不挤标题/简介宽
+        if (h.playBtn != null) h.playBtn.setVisibility(
+                focused ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    /** 富卡统一高：图 54+上下内边距 12=66 作下限，字号档调大时
+     *  按标题行+简介两行真实行高算，简介不被卡底裁掉。 */
+    private int richEpCardHeightPx() {
+        float titlePx = Ui.dp(this, Ui.sp(this, 13));
+        float descPx = Ui.dp(this, Ui.sp(this, 11));
+        int textH = (int) Math.ceil(titlePx * 1.3f) + Ui.dp(this, 2)
+                + (int) Math.ceil(descPx * 1.4f) * 2;
+        return Math.max(Ui.dp(this, 66), textH + Ui.dp(this, 12));
+    }
+
+    /** 普通选集格统一高：1-12 集 72、其余 54；TMDB 富卡档里
+     *  无 meta 的普通格与富卡同高（旧版富卡 66/普通 54 混排高低不齐）；
+     *  字号档调大时不裁字。 */
+    private int epCellHeightPx() {
+        int base = effectiveEpMode() == 2 && !dramaMode ? richEpCardHeightPx()
+                : Ui.dp(this, episodes().size() >= 1 && episodes().size() <= 12
+                        && !dramaMode ? 72 : 54);
+        float textPx = Ui.dp(this, Ui.sp(this, dramaMode ? 13 : 15));
+        return Math.max(base, (int) Math.ceil(textPx * 1.6f) + Ui.dp(this, 8));
     }
 
     private class EpisodeAdapter extends RecyclerView.Adapter<EpisodeAdapter.Holder> {
@@ -8756,7 +8932,7 @@ public class DetailActivity extends TvActivity {
                 playBg.setShape(GradientDrawable.OVAL);
                 playBg.setColor(Ui.PINK);
                 playBtn.setBackground(playBg);
-                playBtn.setVisibility(View.GONE);
+                playBtn.setVisibility(View.INVISIBLE); // 恒占位，获焦不挤文案
                 FrameLayout.LayoutParams playLp = new FrameLayout.LayoutParams(
                         Ui.dp(DetailActivity.this, 44), Ui.dp(DetailActivity.this, 44));
                 playLp.gravity = Gravity.CENTER;
@@ -8780,7 +8956,7 @@ public class DetailActivity extends TvActivity {
                 h.nameTv = nameTv; h.playBtn = playBtn; h.cinemaCard = true;
                 h.bgNormal = epCardBg(Color.TRANSPARENT, Color.argb(60, 255, 255, 255), 1f);
                 h.bgPlaying = epCardBg(Color.TRANSPARENT, Ui.PINK, 1.5f);
-                h.bgFocused = epCardBg(Color.TRANSPARENT, Color.WHITE, 2f);
+                h.bgFocused = epCardBg(Color.TRANSPARENT, Ui.focusColor(), 2f);
                 card.setOnFocusChangeListener((v, has) -> applyEpCardStyle(h, has));
                 return h;
             }
@@ -8819,11 +8995,14 @@ public class DetailActivity extends TvActivity {
                 nameTv.setSingleLine(true);
                 nameTv.setIncludeFontPadding(false);
                 nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                // 行高随真实字号走：定死 15dp 时字号档调大简介字脚被裁
+                nameTv.setLineHeight((int) Math.ceil(nameTv.getTextSize() * 1.3f));
                 texts.addView(nameTv);
                 TextView descEpTv = Ui.text(DetailActivity.this, "", 11, Ui.MUTED);
                 descEpTv.setMaxLines(2);
+                descEpTv.setMinLines(2);
                 descEpTv.setIncludeFontPadding(false);
-                descEpTv.setLineHeight(Ui.dp(DetailActivity.this, 15));
+                descEpTv.setLineHeight((int) Math.ceil(descEpTv.getTextSize() * 1.4f));
                 descEpTv.setEllipsize(TextUtils.TruncateAt.END);
                 LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -8838,14 +9017,14 @@ public class DetailActivity extends TvActivity {
                 playBg.setShape(GradientDrawable.OVAL);
                 playBg.setColor(Ui.PINK);
                 playBtn.setBackground(playBg);
-                playBtn.setVisibility(View.GONE);
+                playBtn.setVisibility(View.INVISIBLE); // 恒占位，获焦不挤文案
                 LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(
                         Ui.dp(DetailActivity.this, 34), Ui.dp(DetailActivity.this, 34));
                 playLp.leftMargin = Ui.dp(DetailActivity.this, 10);
                 playLp.rightMargin = Ui.dp(DetailActivity.this, 6);
                 card.addView(playBtn, playLp);
                 RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        ViewGroup.LayoutParams.MATCH_PARENT, richEpCardHeightPx());
                 lp.bottomMargin = Ui.dp(DetailActivity.this, 10); // A TV 纵向间距10
                 card.setLayoutParams(lp);
                 Holder h = new Holder(card);
@@ -8853,9 +9032,12 @@ public class DetailActivity extends TvActivity {
                 h.playBtn = playBtn;
                 // 未选 surfaceContainerHighest 45% 透明、选中 primaryContainer
                 // 实心+1.2dp强调边框、聚焦玻璃胶囊半透明白+1.5dp细白边。
-                h.bgNormal = epCardBg(Color.argb(115, 35, 43, 56), 0);
+                h.bgNormal = epCardBg(Color.argb(115, Color.red(Ui.PANEL),
+                        Color.green(Ui.PANEL), Color.blue(Ui.PANEL)), 0);
                 h.bgPlaying = epCardBg(Ui.heroColor(), Ui.PINK);
-                h.bgFocused = epCardBg(Color.argb(82, 255, 255, 255), Color.WHITE, 1.5f);
+                h.bgFocused = epCardBg(Color.argb(82, Color.red(Ui.focusColor()),
+                        Color.green(Ui.focusColor()), Color.blue(Ui.focusColor())),
+                        Ui.focusColor(), 1.5f);
                 card.setBackground(h.bgNormal);
                 card.setOnFocusChangeListener((v, has) -> applyEpCardStyle(h, has));
                 return h;
@@ -8880,9 +9062,8 @@ public class DetailActivity extends TvActivity {
             bg.addState(new int[]{}, epCellBg(Ui.cardColor()));
             b.setBackground(bg);
             b.setTextColor(Ui.capsuleTextColor(Ui.TEXT));
-            int few = episodes().size() >= 1 && episodes().size() <= 12 && !dramaMode ? 72 : 54;
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(DetailActivity.this, few));
+                    ViewGroup.LayoutParams.MATCH_PARENT, epCellHeightPx());
             // A 横/纵间距10：右距+下距（末列右距与右栏边距叠加，属可接受偏差）
             lp.rightMargin = dramaMode ? Ui.dp(DetailActivity.this, 4)
                     : effectiveEpMode() == 0 ? Ui.dp(DetailActivity.this, 10) : 0;
@@ -8901,6 +9082,44 @@ public class DetailActivity extends TvActivity {
             if (h.card == null && h.btn == null) return;
             Movie.Video.UrlBean.UrlInfo.InfoBean ep = episodes().get(real);
             boolean playing = real == episodeIndex;
+            // 格高每次绑定按当前集数/模式校正：holder 是回收复用的，
+            // 旧版高度只在创建时定，换线集数变了新旧格高混排。
+            View itemRoot = h.cinemaCard || h.card != null ? h.card : h.btn;
+            if (!h.cinemaCard && itemRoot != null
+                    && itemRoot.getLayoutParams()
+                    instanceof RecyclerView.LayoutParams) {
+                RecyclerView.LayoutParams hLp = (RecyclerView.LayoutParams)
+                        itemRoot.getLayoutParams();
+                int wantH = h.card != null ? richEpCardHeightPx()
+                        : epCellHeightPx();
+                if (hLp.height != wantH) {
+                    hLp.height = wantH;
+                    itemRoot.setLayoutParams(hLp);
+                }
+            }
+            // 末列/末卡右距清零：右缘只留栏边距，不再叠一层格距
+            if (itemRoot != null && itemRoot.getLayoutParams()
+                    instanceof RecyclerView.LayoutParams) {
+                RecyclerView.LayoutParams lp = (RecyclerView.LayoutParams)
+                        itemRoot.getLayoutParams();
+                int right;
+                if (h.cinemaCard) {
+                    right = pos == episodes().size() - 1
+                            ? 0 : Ui.dp(DetailActivity.this, 14);
+                } else if (h.card != null) {
+                    right = 0;
+                } else if (dramaMode) {
+                    right = pos % 6 == 5 ? 0 : Ui.dp(DetailActivity.this, 4);
+                } else {
+                    int cols = Math.max(1, epSpanCount());
+                    right = effectiveEpMode() != 0 || pos % cols == cols - 1
+                            ? 0 : Ui.dp(DetailActivity.this, 10);
+                }
+                if (lp.rightMargin != right) {
+                    lp.rightMargin = right;
+                    itemRoot.setLayoutParams(lp);
+                }
+            }
             if (h.cinemaCard) {
                 String[] meta = tmdbEpisodeFor(real);
                 int num = meta != null ? parseIntSafe(meta[1], real + 1)
@@ -8949,7 +9168,9 @@ public class DetailActivity extends TvActivity {
                         : android.graphics.Typeface.DEFAULT);
                 String desc = meta != null ? meta[3] : "";
                 h.descEpTv.setText(desc);
-                h.descEpTv.setVisibility(desc.isEmpty() ? View.GONE : View.VISIBLE);
+                // 空简介占位不塞假文案，标题基线不上下跳
+                h.descEpTv.setVisibility(desc.isEmpty()
+                        ? View.INVISIBLE : View.VISIBLE);
                 h.playingState = playing;
                 applyEpCardStyle(h, h.card.isFocused());
                 // 图：TMDB still 优先；still 空时保留此前 Koh 要的横图兜底

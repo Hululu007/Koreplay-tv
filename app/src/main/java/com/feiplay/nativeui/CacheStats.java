@@ -82,7 +82,7 @@ final class CacheStats {
                             o.optLong("stale", 0), o.optLong("network", 0),
                             o.optLong("instant", -1), o.optLong("live", -1),
                             o.optLong("at", 0));
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) { /* 旧统计坏了从 0 开始，不挡设置页 */ }
                 base = loaded;
             }
             return base;
@@ -106,6 +106,6 @@ final class CacheStats {
                     .put("network", next.network)
                     .put("instant", next.instantMs).put("live", next.liveMs)
                     .put("at", next.at).toString());
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) { /* 写统计失败丢这一批，不影响使用 */ }
     }
 }

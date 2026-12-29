@@ -2,13 +2,16 @@ package com.feiplay.nativeui;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
@@ -137,6 +140,28 @@ public class LibraryActivity extends TvActivity {
     // （旧版不记身份，切接口进历史先闪上一接口的记录、加载失败还留着）。
     private static final List<Item> cacheHistory = new ArrayList<>();
     private static final List<Item> cacheCollect = new ArrayList<>();
+
+    /** 32：静态缓存存取都复制 Item。旧版种子展示与静态缓存共享同一批
+     *  可变 Item，删除/进度/来源名改动串到缓存和下个 Library 实例。
+     *  info 只读不改、共享引用。 */
+    private static Item copyItem(Item it) {
+        Item c = new Item();
+        c.key = it.key; c.sourceKey = it.sourceKey; c.vodId = it.vodId;
+        c.name = it.name; c.pic = it.pic; c.sourceName = it.sourceName;
+        c.watchedText = it.watchedText; c.collectId = it.collectId;
+        c.info = it.info; c.episodeIndex = it.episodeIndex;
+        c.resumePos = it.resumePos; c.updateTime = it.updateTime;
+        c.playFlag = it.playFlag; c.hasProgress = it.hasProgress;
+        c.inProgress = it.inProgress; c.finished = it.finished;
+        c.progressRatio = it.progressRatio;
+        return c;
+    }
+
+    private static List<Item> copyItems(List<Item> src) {
+        List<Item> out = new ArrayList<>(src.size());
+        for (Item it : src) out.add(copyItem(it));
+        return out;
+    }
     private static String cacheHistoryApi = null;
     private static String cacheCollectApi = null;
     // loadData 单飞：onCreate+onResume 曾各发一轮全表查询，
@@ -151,6 +176,8 @@ public class LibraryActivity extends TvActivity {
     private final List<String> rowFingerprints = new ArrayList<>();
     // 刮削回调合并刷新货架/主视觉（每刮到一部整行重绑太贵）
     private boolean scrapeShelfDirty = false;
+    // 分批续刮代次：新一轮 loadData 刮削作废旧批次链，不叠加打 TMDB
+    private int scrapeGen = 0;
     private final Runnable scrapeRefresh = this::flushScrapeRefresh;
 
     private void flushScrapeRefresh() {
@@ -160,6 +187,8 @@ public class LibraryActivity extends TvActivity {
         if (shelf >= 0) adapter.notifyItemChanged(shelf);
         int hero = rowPosOfType(ROW_HERO);
         if (hero >= 0) adapter.notifyItemChanged(hero);
+        int sources = rowPosOfType(ROW_SOURCES);
+        if (sources >= 0) adapter.notifyItemChanged(sources);
     }
     private final List<Item> all = new ArrayList<>();
     private final List<Item> watching = new ArrayList<>();
@@ -228,11 +257,12 @@ public class LibraryActivity extends TvActivity {
         // 首帧焦点停靠列表本身（无视觉）：数据回来前不让焦点闪到顶栏按钮。
         parkOnList();
         String apiNow = Hawk.get(HawkConfig.API_URL, "");
+        // 接口身份口径统一 trim（旧版收藏不 trim、历史 trim）
         boolean seedValid = historyMode
                 ? apiNow.trim().equals(cacheHistoryApi)
-                : apiNow.equals(cacheCollectApi);
+                : apiNow.trim().equals(cacheCollectApi);
         List<Item> seed = !seedValid ? new ArrayList<>()
-                : historyMode ? cacheHistory : cacheCollect;
+                : copyItems(historyMode ? cacheHistory : cacheCollect);
         if (!seed.isEmpty()) {
             all.addAll(seed);
             firstLoadDone = true;
@@ -305,7 +335,7 @@ public class LibraryActivity extends TvActivity {
         Ui.tune(list);
         list.setClipChildren(false);
         list.setClipToPadding(false);
-        list.setPadding(dp(40), 0, dp(40), dp(112));
+        list.setPadding(dp(Ui.SPACE_PAGE), 0, dp(Ui.SPACE_PAGE), dp(112));
         adapter = new RowAdapter();
         list.setAdapter(adapter);
         root.addView(list, new FrameLayout.LayoutParams(
@@ -342,10 +372,10 @@ public class LibraryActivity extends TvActivity {
         LinearLayout titles = new LinearLayout(this);
         titles.setOrientation(LinearLayout.VERTICAL);
         titles.setGravity(Gravity.CENTER_VERTICAL);
-        titleTv = Ui.text(this, historyMode ? "播放历史" : "我的收藏", 22, Ui.TEXT);
+        titleTv = Ui.text(this, historyMode ? "播放历史" : "我的收藏", Ui.SP_TITLE, Ui.TEXT);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
         titleTv.setSingleLine(true);
-        subtitleTv = Ui.text(this, "正在加载…", 12.5f, Ui.MUTED);
+        subtitleTv = Ui.text(this, "正在加载…", Ui.SP_SMALL, Ui.secondaryColor());
         subtitleTv.setSingleLine(true);
         subtitleTv.setEllipsize(TextUtils.TruncateAt.END);
         titles.addView(titleTv);
@@ -392,7 +422,7 @@ public class LibraryActivity extends TvActivity {
         searchEdit.setHint(historyMode ? "搜索看过的影片" : "搜索收藏的影片");
         searchEdit.setHintTextColor(Ui.MUTED);
         searchEdit.setTextColor(Ui.TEXT);
-        searchEdit.setTextSize(Ui.sp(this, 14));
+        searchEdit.setTextSize(Ui.scaledSp(this, Ui.SP_BODY));
         searchEdit.setSingleLine(true);
         searchEdit.setBackground(null);
         searchEdit.setPadding(dp(8), 0, 0, 0);
@@ -443,7 +473,7 @@ public class LibraryActivity extends TvActivity {
         d.setGravity(Gravity.CENTER_VERTICAL);
         d.setBackground(roundBg(Ui.PANEL, Color.argb(90, 255, 255, 255), 1, 999));
         d.setPadding(dp(6), dp(6), dp(6), dp(6));
-        dockCountTv = Ui.text(this, "点选海报", 14, Ui.TEXT);
+        dockCountTv = Ui.text(this, "点选海报", Ui.SP_BODY, Ui.TEXT);
         dockCountTv.setTypeface(Typeface.DEFAULT_BOLD);
         dockCountTv.setPadding(dp(18), 0, dp(18), 0);
         d.addView(dockCountTv);
@@ -480,7 +510,8 @@ public class LibraryActivity extends TvActivity {
         return d;
     }
 
-    /** 焦点白框 overlay（只圈图片/卡面，标题在框外）：黑衬+白框+内黑线。 */
+    /** 焦点白框 overlay（只圈图片/卡面，标题在框外）：黑衬+白框细框贴边，
+     *  旧三层共11dp吃图边缘，选中看着封面被裁（同 Ui.posterFrame）。 */
     private View ringOverlay(float radiusDp) {
         View ring = new View(this);
         ring.setBackground(ringBg(radiusDp));
@@ -489,14 +520,11 @@ public class LibraryActivity extends TvActivity {
     }
 
     private Drawable ringBg(float radiusDp) {
-        GradientDrawable outer = roundBg(Color.TRANSPARENT, Color.BLACK, 5, radiusDp + 2);
-        GradientDrawable mid = roundBg(Color.TRANSPARENT, Ui.focusColor(), 4, radiusDp);
-        GradientDrawable inner = roundBg(Color.TRANSPARENT, Color.BLACK, 2,
-                Math.max(0, radiusDp - 3));
-        LayerDrawable layer = new LayerDrawable(new Drawable[]{outer, mid, inner});
-        int i1 = dp(5), i2 = dp(9);
+        GradientDrawable outer = roundBg(Color.TRANSPARENT, Color.BLACK, 1, radiusDp + 1);
+        GradientDrawable mid = roundBg(Color.TRANSPARENT, Ui.focusColor(), 2, radiusDp);
+        LayerDrawable layer = new LayerDrawable(new Drawable[]{outer, mid});
+        int i1 = dp(1);
         layer.setLayerInset(1, i1, i1, i1, i1);
-        layer.setLayerInset(2, i2, i2, i2, i2);
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused}, layer);
         s.addState(new int[]{}, roundBg(Color.TRANSPARENT, Color.TRANSPARENT, 0, radiusDp));
@@ -541,7 +569,7 @@ public class LibraryActivity extends TvActivity {
         } else {
             btn.setBackground(glassBg(999));
         }
-        TextView tv = Ui.text(this, text, 14, filled ? Color.parseColor("#10141A") : Ui.TEXT);
+        TextView tv = Ui.text(this, text, Ui.SP_BODY, filled ? Color.parseColor("#10141A") : Ui.TEXT);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setSingleLine(true);
         btn.addView(tv);
@@ -717,15 +745,240 @@ public class LibraryActivity extends TvActivity {
         return it.pic;
     }
 
+    /** 同一部片各处同一封面链：刮削海报 → 源图 → 刮削横图。
+     *  主视觉堆叠/继续观看货架（含底图）/海报墙/站源扇形全走这里，
+     *  不再有的地方用刮削图、有的地方用源图。 */
+    private List<String> coverUrls(Item it) {
+        List<String> urls = new ArrayList<>();
+        HeroArt art = HeroArt.cachedByKey(this, it.sourceKey, it.vodId);
+        if (art != null && art.poster != null && !art.poster.isEmpty())
+            urls.add(art.poster);
+        if (it.pic != null && !it.pic.isEmpty() && !urls.contains(it.pic))
+            urls.add(it.pic);
+        if (art != null && art.backdrop != null && !art.backdrop.isEmpty()
+                && !urls.contains(art.backdrop))
+            urls.add(art.backdrop);
+        return urls;
+    }
+
+    private void loadCover(android.widget.ImageView img, Item it, int w, int h) {
+        loadCover(img, it, w, h, Ui.BG);
+    }
+
+    private void loadCover(android.widget.ImageView img, Item it, int w, int h,
+                           int placeholderColor) {
+        List<String> urls = coverUrls(it);
+        if (urls.isEmpty()) {
+            // 没刮到且源图也没有：直接生成片名封面，不留空位/蓝块。
+            // placeholderColor=0 是货架底图（不要占位），保持透明。
+            if (placeholderColor != 0) showTitleCover(img, it, w, h);
+            else Ui.loadPoster(this, img, null, w, h, placeholderColor);
+            return;
+        }
+        loadCoverAt(img, urls, 0, w, h, placeholderColor, it);
+    }
+
+    // 片名封面缓存：同名同尺寸复用，容量有界防长列表涨内存
+    private final Map<String, Bitmap> titleCoverCache =
+            new LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, Bitmap> e) { return size() > (Ui.lite32() ? 32 : 96); }
+            };
+
+    // 64：片名封面后台生成池（2 线程有界队列），主线程只贴图；
+    // 在途登记防同封面滚动重绑重复生成。32 位保持原主线程路径不回退。
+    private final java.util.concurrent.ThreadPoolExecutor titleCoverIo =
+            new java.util.concurrent.ThreadPoolExecutor(2, 2,
+                    30, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(32),
+                    r -> {
+                        Thread t = new Thread(r, "title-cover");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor
+                            .DiscardOldestPolicy());
+    { titleCoverIo.allowCoreThreadTimeOut(true); } // 空闲 30 秒回收，不常驻
+    private final java.util.Set<String> titleCoverInFlight =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /** 生成片名封面：深色渐变（色相按片名散列、避开纯蓝块）+ 片名
+     *  居中多行 + 站源小字。刮到真图后重绑即被真图替换。 */
+    private void showTitleCover(ImageView img, Item it, int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        String name = clean(it.name);
+        if (name.isEmpty()) name = "未命名";
+        float fontFactor = Ui.sp(this, 1f); // 字体档系数（sp(1)=档位倍率）
+        // 64：缓存键带站源名——封面右下画站源小字，旧键只看片名，
+        // 同名不同站源串用同一张、站源字是别人的。32 位键不变。
+        String cacheKey = Ui.lite32()
+                ? name + "|" + w + "x" + h + "|" + fontFactor
+                : name + "|" + (it.sourceName == null ? "" : it.sourceName)
+                        + "|" + w + "x" + h + "|" + fontFactor;
+        Bitmap bmp;
+        synchronized (titleCoverCache) { bmp = titleCoverCache.get(cacheKey); }
+        if ((bmp == null || bmp.isRecycled()) && !Ui.lite32()) {
+            // 64：缓存未命中不在主线程画（StaticLayout+渐变绑格时
+            // 卡帧），先贴页底占位，后台画好 tag 还对得上才贴回；
+            // 视图已换绑别的条目就不贴，不串图。
+            com.bumptech.glide.Glide.with(this).clear(img);
+            String tag = "titlecover|" + cacheKey;
+            img.setTag(tag);
+            img.setImageDrawable(new android.graphics.drawable.ColorDrawable(Ui.BG));
+            if (titleCoverInFlight.add(cacheKey)) {
+                final String fName = name;
+                final String fSource = it.sourceName;
+                try {
+                    titleCoverIo.execute(() -> {
+                        Bitmap made = null;
+                        try {
+                            made = makeTitleCover(fName, fSource, w, h, fontFactor);
+                        } catch (Throwable ignored) {}
+                        titleCoverInFlight.remove(cacheKey);
+                        if (made == null) return;
+                        synchronized (titleCoverCache) {
+                            titleCoverCache.put(cacheKey, made);
+                        }
+                        final Bitmap fb = made;
+                        img.post(() -> {
+                            if (tag.equals(img.getTag()))
+                                img.setImageDrawable(new BitmapDrawable(
+                                        getResources(), fb));
+                        });
+                    });
+                } catch (Throwable e) {
+                    titleCoverInFlight.remove(cacheKey);
+                }
+            }
+            return;
+        }
+        if (bmp == null || bmp.isRecycled()) {
+            bmp = makeTitleCover(name, it.sourceName, w, h, fontFactor);
+            synchronized (titleCoverCache) { titleCoverCache.put(cacheKey, bmp); }
+        }
+        // 清掉回收前在途的 Glide 请求，防它回来盖掉片名封面
+        com.bumptech.glide.Glide.with(this).clear(img);
+        img.setTag("titlecover|" + cacheKey);
+        img.setImageDrawable(new BitmapDrawable(getResources(), bmp));
+    }
+
+    /** 片名封面绘制本体（64 后台线程 / 32 主线程共用，长相不变）。 */
+    private Bitmap makeTitleCover(String name, String sourceName,
+                                  int w, int h, float fontFactor) {
+        {
+            Bitmap bmp = Bitmap.createBitmap(Ui.imgDim(w), Ui.imgDim(h),
+                    Ui.lite32() ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            if (Ui.lite32()) canvas.scale(0.66f, 0.66f); // 按降尺寸位图等比画
+            float hue = Math.abs(name.hashCode() % 360);
+            if (hue > 200f && hue < 250f) hue = 160f; // 不生成蓝块
+            int top = Color.HSVToColor(new float[]{hue, 0.45f, 0.30f});
+            int bottom = Color.HSVToColor(new float[]{hue, 0.55f, 0.13f});
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setShader(new LinearGradient(0, 0, 0, h, top, bottom,
+                    Shader.TileMode.CLAMP));
+            canvas.drawRect(0, 0, w, h, paint);
+            paint.setShader(null);
+            // 片名：按宽折行至多 4 行，字号随封面宽
+            // 46：Paint.setTextSize 是像素，旧版只按封面宽算、不跟
+            // 字体档；乘档位系数，封面布局不变
+            float textSize = Math.max(dp(11), w * 0.11f) * fontFactor;
+            paint.setColor(Color.WHITE);
+            paint.setTypeface(Typeface.DEFAULT_BOLD);
+            paint.setTextSize(textSize);
+            paint.setTextAlign(Paint.Align.CENTER);
+            android.text.StaticLayout layout = android.text.StaticLayout.Builder
+                    .obtain(name, 0, name.length(),
+                            new android.text.TextPaint(paint),
+                            Math.max(1, (int) (w * 0.82f)))
+                    .setAlignment(android.text.Layout.Alignment.ALIGN_CENTER)
+                    .setMaxLines(4)
+                    .setEllipsize(TextUtils.TruncateAt.END)
+                    .build();
+            canvas.save();
+            canvas.translate((w - layout.getWidth()) / 2f,
+                    (h - layout.getHeight()) / 2f);
+            layout.draw(canvas);
+            canvas.restore();
+            if (sourceName != null && !sourceName.isEmpty()
+                    && h > dp(70)) {
+                paint.setTypeface(Typeface.DEFAULT);
+                paint.setTextSize(Math.max(dp(9), w * 0.055f) * fontFactor);
+                paint.setColor(Color.argb(200, 255, 255, 255));
+                canvas.drawText(sourceName, w / 2f, h - dp(10), paint);
+            }
+            return bmp;
+        }
+    }
+
+    // 32：坏图轮询按 ImageView 登记去重。旧版每次绑定都新起一条
+    // postDelayed 轮询链（至多 16 次），同图重绑/滚动回绑叠多条链
+    // 一起盯 tag、白烧主线程。WeakHashMap 视图回收自动清登记。
+    private final java.util.Map<android.widget.ImageView, String> coverPolling =
+            new java.util.WeakHashMap<>();
+
+    private void loadCoverAt(android.widget.ImageView img, List<String> urls,
+                             int idx, int w, int h, int placeholderColor,
+                             Item it) {
+        String url = urls.get(idx);
+        String pollKey = url + "|" + Ui.imgDim(w) + "x" + Ui.imgDim(h)
+                + "|" + idx;
+        if (pollKey.equals(coverPolling.get(img))) return; // 已有链在盯
+        coverPolling.put(img, pollKey);
+        // 占位用页底色不用 PANEL 蓝：源图死了、备图还没回来时不留蓝块。
+        Ui.loadPoster(this, img, url, w, h, placeholderColor);
+        // Ui.loadPoster 全链（Glide→直连）失败后 tag=key|bad，
+        // 负缓存命中即刻是 bad；盯到 bad 就换下一张走同一链，
+        // 最后一张也死则落片名封面兜底（旧版停在页底色空位）。
+        // tag 变了说明视图已换绑别的条目，停，不抢新图。
+        // Ui.loadPoster 内部按 imgDim 降尺寸拼 tag，32 位这里不降
+        // 就永远对不上，坏图换备图/片名封面链在轻量档整条失效
+        String prefix = url + "|" + Ui.imgDim(w) + "x" + Ui.imgDim(h);
+        Runnable[] check = new Runnable[1];
+        int[] tries = {0};
+        check[0] = () -> {
+            // 链结束/视图脱离窗口/已换绑：清登记停链，重绑时新链再起
+            if (isFinishing() || isDestroyed()
+                    || !img.isAttachedToWindow()) {
+                coverPolling.remove(img, pollKey);
+                return;
+            }
+            Object tag = img.getTag();
+            if (!(tag instanceof String)
+                    || !((String) tag).startsWith(prefix + "|")) {
+                coverPolling.remove(img, pollKey);
+                return;
+            }
+            if (((String) tag).equals(prefix + "|bad")) {
+                coverPolling.remove(img, pollKey);
+                if (idx + 1 < urls.size())
+                    loadCoverAt(img, urls, idx + 1, w, h, placeholderColor, it);
+                else if (placeholderColor != 0)
+                    showTitleCover(img, it, w, h);
+                return;
+            }
+            if (((String) tag).equals(prefix + "|ok")) {
+                coverPolling.remove(img, pollKey);
+                return;
+            }
+            if (++tries[0] < 16)
+                main.postDelayed(check[0], tries[0] < 2 ? 1200 : 2000);
+            else coverPolling.remove(img, pollKey);
+        };
+        main.postDelayed(check[0], 300);
+    }
+
     /** 给历史/收藏条目刮 TMDB 封面（集成开+填了 Token 才跑，没填不假装）。
      *  刮到一部只刷它那一行海报+货架/主视觉，不整表刷新抢焦点。 */
     private void scrapeCovers() {
+        final int gen = ++scrapeGen;
         if (!HeroArt.active() || all.isEmpty()) return;
         List<Movie.Video> stubs = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         for (Item it : all) {
-            if (stubs.size() >= 40) break;
             if (it.vodId == null || it.vodId.isEmpty()
                     || it.name == null || it.name.isEmpty()) continue;
+            if (!seen.add(it.sourceKey + ":" + it.vodId)) continue;
             HeroArt hit = HeroArt.cachedByKey(this, it.sourceKey, it.vodId);
             if (hit != null && hit.poster != null && !hit.poster.isEmpty())
                 continue;
@@ -737,14 +990,27 @@ public class LibraryActivity extends TvActivity {
             stubs.add(v);
         }
         if (stubs.isEmpty()) return;
-        // 回调按 key 查 map（旧版每刮到一部线性扫 all+扫 rows，
-        // 40 部就是 O(n×40)），货架/主视觉 300ms 合并刷一次，
+        // 回调按 key 查 map，货架/主视觉 300ms 合并刷一次，
         // 不每部整行重绑内层列表。
         Map<String, Item> byArtKey = new HashMap<>();
         for (Item it : all) byArtKey.put(it.sourceKey + ":" + it.vodId, it);
-        HeroArt.load(this, null, stubs, (key, art) -> {
+        // 分批续刮：每批 40 部、批间隔 2.5s 续下一批，全部刮完为止
+        // （旧版只刮前 40 部，40 名以后永远源图/空位）。HeroArt 自带
+        // 在途去重+失败冷却，批次链只负责不一次性全压上去。
+        scrapeBatch(stubs, 0, gen, byArtKey);
+    }
+
+    private void scrapeBatch(List<Movie.Video> stubs, int from, int gen,
+                             Map<String, Item> byArtKey) {
+        if (gen != scrapeGen || isFinishing() || isDestroyed()) return;
+        int to = Math.min(stubs.size(),
+                from + (Ui.lite32() ? 16 : 40));
+        HeroArt.load(this, null,
+                new ArrayList<>(stubs.subList(from, to)), (key, art) -> {
             if (isFinishing() || isDestroyed()) return;
-            if (art == null || art.poster == null || art.poster.isEmpty()) return;
+            if (art == null || ((art.poster == null || art.poster.isEmpty())
+                    && (art.backdrop == null || art.backdrop.isEmpty())))
+                return;
             Item it = byArtKey.get(key);
             if (it != null) {
                 int pos = posterRowPos(it.key);
@@ -755,6 +1021,20 @@ public class LibraryActivity extends TvActivity {
                 main.postDelayed(scrapeRefresh, 300);
             }
         });
+        if (to < stubs.size()) {
+            // 上一批还没跑完不续批：刮削只有 2 线程，定时续批会把
+            // 全部历史塞进无界队列，退页后还跟首页/详情抢线程。
+            Runnable[] next = new Runnable[1];
+            next[0] = () -> {
+                if (gen != scrapeGen || isFinishing() || isDestroyed()) return;
+                if (HeroArt.inFlightCount() > 4) {
+                    main.postDelayed(next[0], 3000);
+                    return;
+                }
+                scrapeBatch(stubs, to, gen, byArtKey);
+            };
+            main.postDelayed(next[0], Ui.lite32() ? 5000 : 2500);
+        }
     }
 
     private void loadData(Fid restore, boolean initial) {
@@ -862,9 +1142,9 @@ public class LibraryActivity extends TvActivity {
                 if (err == null) {
                     List<Item> cache = historyMode ? cacheHistory : cacheCollect;
                     cache.clear();
-                    cache.addAll(all);
+                    cache.addAll(copyItems(all)); // 32 复制存入不共享
                     if (historyMode) cacheHistoryApi = apiAtLoad.trim();
-                    else cacheCollectApi = apiAtLoad;
+                    else cacheCollectApi = apiAtLoad.trim();
                 }
                 derive();
                 Fid target = restore;
@@ -1215,10 +1495,14 @@ public class LibraryActivity extends TvActivity {
         boolean focusInList = isFocusInList();
         Fid target = restore != null ? restore : currentFid;
         if (target == null && focusInList) target = defaultFid();
-        if (focusInList || restore != null) parkOnList();
         rowFingerprints.clear();
         for (Row r : rows) rowFingerprints.add(rowFingerprint(r));
-        adapter.notifyDataSetChanged();
+        // 整表刷新先停靠走 Ui 公共入口（须在 parkOnList 封子孙之前，
+        // 否则 Ui 记下的「停靠前状态」就是封锁态、恢复时又封回去）；
+        // 刷完再 parkOnList 接管本页停靠标记/超时保险。
+        boolean park = focusInList || restore != null;
+        Ui.notifyGridDataSetChanged(list, park);
+        if (park) parkOnList();
         if (scrollTop) list.scrollToPosition(0);
         if (target != null && (focusInList || restore != null)) {
             final Fid t = target;
@@ -1392,14 +1676,22 @@ public class LibraryActivity extends TvActivity {
             } catch (Throwable ignored) {}
             tmdb.putExtra("isMovie", "movie".equals(parts[0]));
             tmdb.putExtra("title", it.name);
-            tmdb.putExtra("poster", it.pic);
+            tmdb.putExtra("poster", posterUrl(it));
             startActivity(tmdb);
             return;
         }
-        Intent intent = Ui.detailIntent(this, it.sourceKey, it.vodId, it.name, it.pic);
+        Intent intent = Ui.detailIntent(this, it.sourceKey, it.vodId, it.name, posterUrl(it));
         if (historyMode) {
             if (it.episodeIndex >= 0) intent.putExtra("episodeIndex", it.episodeIndex);
-            if (it.resumePos > 0) intent.putExtra("resumePos", it.resumePos);
+            // 续播钳制：已看完/距片尾不足 15s 不带续播位置，本集从头播，
+            // 不一进详情就播完跳下一集；其余钳到片尾前 15s 以内。
+            long resume = it.resumePos;
+            if (it.info != null && it.info.totalDuration > 0) {
+                long tail = it.info.totalDuration - 15_000L;
+                resume = (it.finished || resume >= tail) ? 0
+                        : Math.min(resume, Math.max(0, tail));
+            }
+            if (resume > 0) intent.putExtra("resumePos", resume);
             if (!TextUtils.isEmpty(it.playFlag)) intent.putExtra("playFlag", it.playFlag);
         }
         startActivity(intent);
@@ -1535,7 +1827,7 @@ public class LibraryActivity extends TvActivity {
 
     // ------------------------------------------------------------ 轮播
     private boolean carouselEligible() {
-        if (!historyMode || !resumed || editing || searching()
+        if (Ui.lite32() || !historyMode || !resumed || editing || searching()
                 || pool.size() < 2 || !heroVisible()) return false;
         // 焦点在叠层/圆点/主视觉按钮时暂停：换片不把聚焦控件甩走
         if (currentFid != null && (currentFid.kind == Fid.STACK
@@ -2059,6 +2351,7 @@ public class LibraryActivity extends TvActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        noteUserKey(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             boolean dpad = code >= KeyEvent.KEYCODE_DPAD_UP
@@ -2378,7 +2671,7 @@ public class LibraryActivity extends TvActivity {
     // ------------------------------------------------------------ 主视觉
     private class HeroHolder extends RecyclerView.ViewHolder {
         TextView eyebrow, eyebrowTrail, title, watched, pct, duration;
-        View eyebrowDot, progressRow, durationRow;
+        View eyebrowDot, progressRow, durationRow, chipRow;
         ProgressView progress;
         View playBtn, delBtn;
         TextView playText;
@@ -2444,31 +2737,35 @@ public class LibraryActivity extends TvActivity {
         View dot = new View(this);
         dot.setBackground(roundBg(Ui.PINK, Color.TRANSPARENT, 0, 999));
         eyebrowRow.addView(dot, new LinearLayout.LayoutParams(dp(8), dp(8)));
-        TextView eyebrow = boldText("", historyMode ? 13 : 14, Ui.PINK);
+        TextView eyebrow = boldText("", historyMode ? Ui.SP_BODY_S : Ui.SP_BODY, Ui.PINK);
         eyebrow.setLetterSpacing(0.12f);
         eyebrow.setSingleLine(true);
         LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         elp.leftMargin = dp(9);
         eyebrowRow.addView(eyebrow, elp);
-        TextView eyebrowTrail = Ui.text(this, "", 13,
-                Color.argb(153, 255, 255, 255));
+        TextView eyebrowTrail = Ui.text(this, "", Ui.SP_BODY_S,
+                Ui.secondaryColor());
         eyebrowTrail.setSingleLine(true);
         eyebrowRow.addView(eyebrowTrail);
         info.addView(eyebrowRow);
 
-        TextView title = boldText("", historyMode ? (compact ? 28 : 38)
+        // 标题口径统一（历史/收藏同）：最多 2 行、恒占 2 行高，
+        // 1 行/2 行标题之间切换时下方按钮行不逐部跳位。
+        TextView title = boldText("", historyMode
+                ? (compact ? Ui.SP_HERO_COMPACT : Ui.SP_HERO)
                 : (compact ? 34 : 46), Ui.TEXT);
-        title.setSingleLine(!historyMode);
-        if (!historyMode) title.setMaxLines(2);
+        title.setSingleLine(false);
+        title.setMaxLines(2);
+        title.setMinLines(2);
         title.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.topMargin = dp(compact ? 8 : 10);
         info.addView(title, tlp);
 
-        TextView watched = Ui.text(this, "", compact ? 15 : 18,
-                Color.argb(224, 255, 255, 255));
+        TextView watched = Ui.text(this, "", compact ? Ui.SP_BODY_L : 18,
+                Ui.secondaryStrongColor());
         watched.setTypeface(Typeface.DEFAULT_BOLD);
         watched.setSingleLine(true);
         watched.setEllipsize(TextUtils.TruncateAt.END);
@@ -2480,6 +2777,7 @@ public class LibraryActivity extends TvActivity {
         // 收藏 meta 胶囊（站源/收藏于/相对时间，只放真实字段）
         LinearLayout chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setMinimumHeight(dp(28));
         LinearLayout.LayoutParams crlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         crlp.topMargin = dp(compact ? 10 : 14);
@@ -2501,7 +2799,7 @@ public class LibraryActivity extends TvActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         prlp.topMargin = dp(compact ? 10 : 14);
         info.addView(progressRow, prlp);
-        TextView duration = Ui.text(this, "", 12.5f, Ui.MUTED);
+        TextView duration = Ui.text(this, "", Ui.SP_SMALL, Ui.secondaryColor());
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         dlp.topMargin = dp(8);
@@ -2524,17 +2822,16 @@ public class LibraryActivity extends TvActivity {
         StateListDrawable playBg = new StateListDrawable();
         playBg.addState(new int[]{android.R.attr.state_focused},
                 roundBg(Ui.focusColor(), Color.BLACK, 2, 999));
+        // 历史页底色改深色：白底时白焦点框看不见（Koh 真机）；聚焦变白底深字
         playBg.addState(new int[]{}, roundBg(
-                historyMode ? Color.WHITE : Color.argb(51, 255, 255, 255),
+                historyMode ? Color.parseColor("#2A3444") : Color.argb(51, 255, 255, 255),
                 Color.TRANSPARENT, 0, 999));
         playBtn.setBackground(playBg);
-        IconView playIcon = new IconView(this, IconView.PLAY,
-                historyMode ? Ui.BG : Ui.TEXT);
+        IconView playIcon = new IconView(this, IconView.PLAY, Ui.TEXT);
         float iconSize = compact ? 22 : 27;
         playBtn.addView(playIcon, new LinearLayout.LayoutParams(
                 dp(iconSize), dp(iconSize)));
-        TextView playText = boldText("", compact ? 15 : 17,
-                historyMode ? Ui.BG : Ui.TEXT);
+        TextView playText = boldText("", compact ? 15 : 17, Ui.TEXT);
         LinearLayout.LayoutParams ptlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ptlp.leftMargin = dp(8);
@@ -2556,7 +2853,7 @@ public class LibraryActivity extends TvActivity {
             if (editing && !historyMode) return;
             openItem(it, Fid.of(Fid.HERO_PLAY), true);
         }, null);
-        if (!historyMode) {
+        {
             playWrap.setOnFocusChangeListener((v, f) -> {
                 onAnyFocus(Fid.of(Fid.HERO_PLAY), f);
                 int c = f ? Color.parseColor("#10141A") : Ui.TEXT;
@@ -2652,7 +2949,7 @@ public class LibraryActivity extends TvActivity {
             float ph = historyMode ? heroPosterH : favPosterH;
             ImageView img = new ImageView(this);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            img.setBackgroundColor(Ui.PANEL);
+            img.setBackgroundColor(Ui.BG);
             if (historyMode) clipRound(img, 16);
             card.addView(img, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2711,6 +3008,7 @@ public class LibraryActivity extends TvActivity {
         holder.eyebrowDot = dot;
         holder.title = title;
         holder.watched = watched;
+        holder.chipRow = chipRow;
         holder.progressRow = progressRow;
         holder.progress = progress;
         holder.pct = pct;
@@ -2727,8 +3025,8 @@ public class LibraryActivity extends TvActivity {
         holder.stackImgs.addAll(stackImgs);
         holder.stackDims.addAll(stackDims);
         for (int i = 0; i < 4; i++) {
-            TextView chip = Ui.text(this, "", 12.5f,
-                    Color.argb(219, 255, 255, 255));
+            TextView chip = Ui.text(this, "", Ui.SP_SMALL,
+                    Ui.secondaryStrongColor());
             chip.setSingleLine(true);
             chip.setEllipsize(TextUtils.TruncateAt.END);
             chip.setMaxWidth(dp(180));
@@ -2764,12 +3062,16 @@ public class LibraryActivity extends TvActivity {
             h.eyebrowDot.setVisibility(View.VISIBLE);
             h.title.setText(clean(it.name));
             h.watched.setText(it.watchedText == null ? "" : it.watchedText);
+            // 无 watched/进度/时长时 INVISIBLE 占位恒高，按钮不逐部跳
             h.watched.setVisibility(it.watchedText == null
-                    || it.watchedText.isEmpty() ? View.GONE : View.VISIBLE);
+                    || it.watchedText.isEmpty()
+                    ? View.INVISIBLE : View.VISIBLE);
             for (TextView chip : h.metaChips) chip.setVisibility(View.GONE);
-            h.progressRow.setVisibility(it.hasProgress ? View.VISIBLE : View.GONE);
-            h.durationRow.setVisibility(it.hasProgress && !compact
-                    ? View.VISIBLE : View.GONE);
+            h.chipRow.setVisibility(View.GONE);
+            h.progressRow.setVisibility(it.hasProgress
+                    ? View.VISIBLE : View.INVISIBLE);
+            h.durationRow.setVisibility(compact ? View.GONE
+                    : it.hasProgress ? View.VISIBLE : View.INVISIBLE);
             if (it.hasProgress) {
                 h.progress.set(it.progressRatio, Ui.PINK);
                 h.pct.setText(it.progressRatio < 0.01f ? "刚开始"
@@ -2797,7 +3099,7 @@ public class LibraryActivity extends TvActivity {
                 }
                 h.stack.get(slot).setVisibility(View.VISIBLE);
                 Item si = pool.get((heroIndex + slot) % pool.size());
-                Ui.loadPoster(this, h.stackImgs.get(slot), posterUrl(si),
+                loadCover(h.stackImgs.get(slot), si,
                         dp(heroPosterW), dp(heroPosterH));
             }
         } else {
@@ -2808,6 +3110,7 @@ public class LibraryActivity extends TvActivity {
             h.eyebrowDot.setVisibility(View.GONE);
             h.title.setText(clean(it.name));
             h.watched.setVisibility(View.GONE);
+            h.chipRow.setVisibility(View.VISIBLE);
             h.progressRow.setVisibility(View.GONE);
             h.durationRow.setVisibility(View.GONE);
             List<String> chips = new ArrayList<>();
@@ -2832,7 +3135,7 @@ public class LibraryActivity extends TvActivity {
                 h.stack.get(slot).setVisibility(View.VISIBLE);
                 Item si = all.get((idx + slot) % all.size());
                 float ph = heroH - (compact ? 52 : 64);
-                Ui.loadPoster(this, h.stackImgs.get(slot), posterUrl(si),
+                loadCover(h.stackImgs.get(slot), si,
                         dp(ph * 2f / 3f), dp(ph));
             }
         }
@@ -2876,12 +3179,12 @@ public class LibraryActivity extends TvActivity {
 
     private void bindShelf(ShelfHolder h) {
         h.trailing.setText(watching.size() + " 部");
-        h.adapter.setItems(watching);
+        h.adapter.setItems(watching, h.inner);
     }
 
     private class ShelfAdapter extends RecyclerView.Adapter<ShelfAdapter.Holder> {
         private final List<Item> items = new ArrayList<>();
-        void setItems(List<Item> list) {
+        void setItems(List<Item> list, RecyclerView inner) {
             boolean same = list.size() == items.size();
             if (same) for (int i = 0; i < items.size(); i++)
                 if (!items.get(i).key.equals(list.get(i).key)) { same = false; break; }
@@ -2898,7 +3201,15 @@ public class LibraryActivity extends TvActivity {
             }
             items.clear();
             items.addAll(list);
-            notifyDataSetChanged();
+            // 整表刷新先停靠：焦点在货架内时防被回收甩到顶栏；
+            // 布局后解除停靠并按身份落回原卡，不留封锁。
+            boolean park = inner != null && inner.hasFocus();
+            Ui.notifyGridDataSetChanged(inner, park);
+            if (park) inner.post(() -> {
+                Ui.releaseGridPark(inner);
+                if (currentFid != null && currentFid.kind == Fid.SHELF)
+                    focusIdentity(currentFid, true);
+            });
         }
         int posOfKey(String key) {
             for (int i = 0; i < items.size(); i++)
@@ -2946,7 +3257,7 @@ public class LibraryActivity extends TvActivity {
                     ViewGroup.LayoutParams.MATCH_PARENT));
             ImageView poster = new ImageView(LibraryActivity.this);
             poster.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            poster.setBackgroundColor(Ui.PANEL);
+            poster.setBackgroundColor(Ui.BG);
             clipRound(poster, 12);
             float posterHgt = cardH - 24;
             row.addView(poster, new LinearLayout.LayoutParams(
@@ -2958,12 +3269,12 @@ public class LibraryActivity extends TvActivity {
                     0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             clp.leftMargin = dp(14);
             row.addView(col, clp);
-            TextView title = boldText("", compact ? 15 : 17, Color.WHITE);
+            TextView title = boldText("", compact ? Ui.SP_BODY_L : Ui.SP_SUBTITLE, Color.WHITE);
             title.setMaxLines(2);
             title.setEllipsize(TextUtils.TruncateAt.END);
             col.addView(title);
-            TextView watched = Ui.text(LibraryActivity.this, "", 13,
-                    Color.argb(199, 255, 255, 255));
+            TextView watched = Ui.text(LibraryActivity.this, "", Ui.SP_BODY_S,
+                    Ui.secondaryStrongColor());
             watched.setSingleLine(true);
             watched.setEllipsize(TextUtils.TruncateAt.END);
             LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
@@ -3021,12 +3332,18 @@ public class LibraryActivity extends TvActivity {
             h.watched.setText(it.watchedText == null ? "" : it.watchedText);
             h.watched.setVisibility(it.watchedText == null
                     || it.watchedText.isEmpty() ? View.GONE : View.VISIBLE);
+            // 末卡右边距归零：右端与内层右 padding 40 对齐，不多 18
+            RecyclerView.LayoutParams cardLp =
+                    (RecyclerView.LayoutParams) h.itemView.getLayoutParams();
+            cardLp.rightMargin = dp(pos == items.size() - 1 ? 0
+                    : compact ? 14 : 18);
+            h.itemView.setLayoutParams(cardLp);
             h.remain.setText(remainText(it));
             h.progress.set(it.progressRatio, Ui.PINK);
             // 底图小图解码拉大即柔（原版 TV 48px），不做实时模糊
-            Ui.loadPoster(LibraryActivity.this, h.bgImg, it.pic, dp(64), dp(36), 0);
+            loadCover(h.bgImg, it, dp(64), dp(36), 0);
             float cardH = (compact ? 280 : 344) * 9f / 16f;
-            Ui.loadPoster(LibraryActivity.this, h.poster, posterUrl(it),
+            loadCover(h.poster, it,
                     dp((cardH - 24) * 2f / 3f), dp(cardH - 24));
             bindCheck(h.check, selected.contains(it.key));
             h.check.setVisibility(editing ? View.VISIBLE : View.GONE);
@@ -3063,16 +3380,16 @@ public class LibraryActivity extends TvActivity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.BOTTOM);
-        TextView t = boldText(title, 23, Ui.TEXT);
+        TextView t = boldText(title, Ui.SP_SECTION, Ui.TEXT);
         t.setSingleLine(true);
         header.addView(t);
-        TextView hintTv = Ui.text(this, hint, 13, Ui.MUTED);
+        TextView hintTv = Ui.text(this, hint, Ui.SP_BODY_S, Ui.secondaryColor());
         hintTv.setSingleLine(true);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hlp.leftMargin = dp(12);
         header.addView(hintTv, hlp);
-        TextView trailingTv = Ui.text(this, trailing, 13, Ui.MUTED);
+        TextView trailingTv = Ui.text(this, trailing, Ui.SP_BODY_S, Ui.secondaryColor());
         trailingTv.setGravity(Gravity.END | Gravity.BOTTOM);
         header.addView(trailingTv, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -3101,11 +3418,11 @@ public class LibraryActivity extends TvActivity {
         ToolbarHolder h = new ToolbarHolder(root);
         if (!historyMode) {
             // 收藏货架头：全部收藏/搜索结果/站源名 + 提示 + 站源胶囊 + 排序
-            TextView title = boldText("全部收藏", 23, Ui.TEXT);
+            TextView title = boldText("全部收藏", Ui.SP_SECTION, Ui.TEXT);
             title.setSingleLine(true);
             root.addView(title);
             h.headerTitle = title;
-            TextView hint = Ui.text(this, "", 13, Ui.MUTED);
+            TextView hint = Ui.text(this, "", Ui.SP_BODY_S, Ui.secondaryColor());
             hint.setSingleLine(true);
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -3159,6 +3476,7 @@ public class LibraryActivity extends TvActivity {
             final int idx = i;
             FrameLayout chip = new FrameLayout(this);
             TextView tv = Ui.text(this, "", 13.5f, Ui.MUTED);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setSingleLine(true);
             tv.setGravity(Gravity.CENTER);
             tv.setPadding(dp(16), dp(8), dp(16), dp(8));
@@ -3193,9 +3511,9 @@ public class LibraryActivity extends TvActivity {
                 }
                 LinearLayout col = new LinearLayout(this);
                 col.setOrientation(LinearLayout.VERTICAL);
-                TextView value = boldText("", 17, Ui.TEXT);
+                TextView value = boldText("", Ui.SP_SUBTITLE, Ui.TEXT);
                 value.setSingleLine(true);
-                TextView label = Ui.text(this, "", 11.5f, Ui.MUTED);
+                TextView label = Ui.text(this, "", Ui.SP_CAPTION, Ui.secondaryColor());
                 label.setSingleLine(true);
                 col.addView(value);
                 col.addView(label);
@@ -3275,8 +3593,7 @@ public class LibraryActivity extends TvActivity {
         h.chipTexts.get(i).setText(label);
         h.chipTexts.get(i).setTextColor(selectedChip
                 ? Color.parseColor("#10141A") : Ui.MUTED);
-        h.chipTexts.get(i).setTypeface(selectedChip
-                ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        // 恒加粗只变色：选中加粗会改宽，胶囊组逐项跳位
         h.chips.get(i).setBackground(roundBg(
                 selectedChip ? Color.WHITE : Color.TRANSPARENT,
                 Color.TRANSPARENT, 0, 999));
@@ -3318,8 +3635,8 @@ public class LibraryActivity extends TvActivity {
         frame.setDuplicateParentStateEnabled(true);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        img.setBackgroundColor(Ui.PANEL);
-        if (historyMode) clipRound(img, 14);
+        img.setBackgroundColor(Ui.BG);
+        if (historyMode) clipRound(img, Ui.RADIUS_CARD);
         frame.addView(img, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(posterH)));
         View shade = new View(this);
@@ -3363,11 +3680,11 @@ public class LibraryActivity extends TvActivity {
                 dp(26), dp(26), Gravity.TOP | Gravity.END);
         chlp.setMargins(0, dp(8), dp(8), 0);
         frame.addView(check, chlp);
-        View ring = ringOverlay(historyMode ? 14 : 0);
+        View ring = ringOverlay(historyMode ? Ui.RADIUS_CARD : 0);
         frame.addView(ring, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(posterH)));
         card.addView(frame);
-        TextView title = Ui.text(this, "", 14, Ui.TEXT);
+        TextView title = Ui.text(this, "", Ui.SP_BODY, Ui.TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
@@ -3376,7 +3693,7 @@ public class LibraryActivity extends TvActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.topMargin = dp(10);
         card.addView(title, tlp);
-        TextView meta = Ui.text(this, "", 12, Ui.MUTED);
+        TextView meta = Ui.text(this, "", Ui.SP_SMALL, Ui.secondaryColor());
         meta.setSingleLine(true);
         meta.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
@@ -3401,7 +3718,7 @@ public class LibraryActivity extends TvActivity {
     private void bindPoster(PosterHolder h, Row row) {
         Item it = row.item;
         h.title.setText(clean(it.name));
-        Ui.loadPoster(this, h.img, posterUrl(it), dp(posterW), dp(posterH));
+        loadCover(h.img, it, dp(posterW), dp(posterH));
         if (historyMode) {
             String meta = it.watchedText != null && !it.watchedText.isEmpty()
                     ? it.watchedText + " · " + relativeTime(it.updateTime)
@@ -3500,23 +3817,32 @@ public class LibraryActivity extends TvActivity {
         List<String> cards = new ArrayList<>();
         cards.add("全部收藏");
         cards.addAll(sourceNames);
-        h.adapter.setCards(cards);
+        h.adapter.setCards(cards, h.inner);
     }
 
     private class SourcesAdapter extends RecyclerView.Adapter<SourcesAdapter.Holder> {
         private final List<String> cards = new ArrayList<>();
-        void setCards(List<String> list) {
+        void setCards(List<String> list, RecyclerView inner) {
             boolean same = list.equals(cards);
             cards.clear();
             cards.addAll(list);
             if (same) {
                 if (!cards.isEmpty()) notifyItemRangeChanged(0, cards.size());
-            } else notifyDataSetChanged();
+            } else {
+                boolean park = inner != null && inner.hasFocus();
+                Ui.notifyGridDataSetChanged(inner, park);
+                if (park) inner.post(() -> {
+                    Ui.releaseGridPark(inner);
+                    if (currentFid != null && currentFid.kind == Fid.SOURCE)
+                        focusIdentity(currentFid, true);
+                });
+            }
         }
         int posOfName(String name) { return cards.indexOf(name); }
         class Holder extends RecyclerView.ViewHolder {
             final List<ImageView> fanImgs = new ArrayList<>();
             final List<View> fanDims = new ArrayList<>();
+            View fan;
             TextView title, count;
             Holder(View root) { super(root); }
         }
@@ -3542,7 +3868,7 @@ public class LibraryActivity extends TvActivity {
                 FrameLayout one = new FrameLayout(LibraryActivity.this);
                 ImageView img = new ImageView(LibraryActivity.this);
                 img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                img.setBackgroundColor(Ui.PANEL);
+                img.setBackgroundColor(Ui.BG);
                 one.addView(img, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
@@ -3569,6 +3895,7 @@ public class LibraryActivity extends TvActivity {
                     dp(fanW + step * 2), dp(fanH)));
             card.addView(fan, new LinearLayout.LayoutParams(
                     dp(fanW + step * 2), dp(fanH)));
+            h.fan = fan;
             LinearLayout col = new LinearLayout(LibraryActivity.this);
             col.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
@@ -3582,7 +3909,7 @@ public class LibraryActivity extends TvActivity {
             title.setEllipsize(TextUtils.TruncateAt.END);
             title.setMaxWidth(dp(150));
             col.addView(title);
-            TextView count = Ui.text(LibraryActivity.this, "", 12.5f, Ui.MUTED);
+            TextView count = Ui.text(LibraryActivity.this, "", Ui.SP_SMALL, Ui.secondaryColor());
             LinearLayout.LayoutParams cntlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -3603,14 +3930,18 @@ public class LibraryActivity extends TvActivity {
             h.title.setTextColor(isSelected ? Ui.PINK : Ui.TEXT);
             h.count.setText(group.size() + " 部");
             float fanH = (compact ? 108 : 128) - 24;
-            for (int j = 0; j < h.fanImgs.size(); j++) {
-                if (j < group.size()) {
-                    h.fanImgs.get(j).setVisibility(View.VISIBLE);
-                    Ui.loadPoster(LibraryActivity.this, h.fanImgs.get(j),
-                            group.get(j).pic, dp(fanH * 2f / 3f), dp(fanH));
-                } else {
-                    h.fanImgs.get(j).setVisibility(View.INVISIBLE);
-                }
+            // 少于 3 部扇形整张隐藏（旧版缺位留黑 dim 块）；卡片本身保留，
+            // 小站源仍可点选筛选。末卡右边距归零与左 40 对齐。
+            h.fan.setVisibility(group.size() >= 3 ? View.VISIBLE : View.GONE);
+            RecyclerView.LayoutParams cardLp =
+                    (RecyclerView.LayoutParams) h.itemView.getLayoutParams();
+            cardLp.rightMargin = dp(pos == cards.size() - 1 ? 0 : 14);
+            h.itemView.setLayoutParams(cardLp);
+            if (group.size() >= 3) for (int j = 0; j < h.fanImgs.size(); j++) {
+                h.fanImgs.get(j).setVisibility(View.VISIBLE);
+                h.fanDims.get(j).setVisibility(View.VISIBLE);
+                loadCover(h.fanImgs.get(j), group.get(j),
+                        dp(fanH * 2f / 3f), dp(fanH));
             }
             makeFocusable(h.itemView, Fid.key(Fid.SOURCE, name), v -> {
                 sourceFilter = isAll || name.equals(sourceFilter) ? null : name;
@@ -3640,8 +3971,8 @@ public class LibraryActivity extends TvActivity {
         LinearLayout stat = new LinearLayout(this);
         stat.setOrientation(LinearLayout.VERTICAL);
         stat.setGravity(Gravity.CENTER_HORIZONTAL);
-        h.statValue = boldText("", 17, Ui.TEXT);
-        h.statLabel = Ui.text(this, "累计观看", 11.5f, Ui.MUTED);
+        h.statValue = boldText("", Ui.SP_SUBTITLE, Ui.TEXT);
+        h.statLabel = Ui.text(this, "累计观看", Ui.SP_CAPTION, Ui.secondaryColor());
         stat.addView(h.statValue);
         stat.addView(h.statLabel);
         root.addView(stat);
@@ -3661,7 +3992,7 @@ public class LibraryActivity extends TvActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         tlp.topMargin = dp(16);
         root.addView(h.title, tlp);
-        h.message = Ui.text(this, "", 15, Ui.MUTED);
+        h.message = Ui.text(this, "", Ui.SP_BODY_L, Ui.secondaryColor());
         h.message.setGravity(Gravity.CENTER);
         h.message.setLineSpacing(0, 1.5f);
         LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
@@ -3694,7 +4025,7 @@ public class LibraryActivity extends TvActivity {
         root.setLayoutParams(fullRowLp(-1));
         IconView icon = new IconView(this, IconView.SEARCH_OFF, Ui.MUTED);
         root.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        TextView text = Ui.text(this, "", 15, Ui.MUTED);
+        TextView text = Ui.text(this, "", Ui.SP_BODY_L, Ui.secondaryColor());
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);

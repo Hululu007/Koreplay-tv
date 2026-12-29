@@ -5,6 +5,11 @@ def keystorePath = providers.gradleProperty('feiplayKeystore').getOrElse('')
 def storePass = System.getenv('FEIPLAY_STORE_PASSWORD') ?: ''
 def keyPass = System.getenv('FEIPLAY_KEY_PASSWORD') ?: storePass
 def keyAliasName = System.getenv('FEIPLAY_KEY_ALIAS') ?: 'androiddebugkey'
+// 64/32 单独出包不混包：默认 64 位，32 位包传 -PfeiplayAbi=armeabi-v7a
+def feiplayAbi = providers.gradleProperty('feiplayAbi').getOrElse('arm64-v8a')
+if (!(feiplayAbi in ['arm64-v8a', 'armeabi-v7a']))
+    throw new GradleException('feiplayAbi 只认 arm64-v8a / armeabi-v7a，收到：' + feiplayAbi)
+def otherAbi = feiplayAbi == 'arm64-v8a' ? 'armeabi-v7a' : 'arm64-v8a'
 
 android {
     compileSdk 37
@@ -13,11 +18,12 @@ android {
         applicationId 'com.feiplay.tv.native'
         minSdk 26
         targetSdk 28
-        versionCode 1006013
-        versionName '1.6.4'
+        versionCode 1006014
+        versionName '1.6.5'
         multiDexEnabled true
         missingDimensionStrategy 'playbackEngine', 'media3'
-        ndk { abiFilters 'arm64-v8a' }
+        // 主包只打 64 位；32 位单独出包，不混在一个包里
+        ndk { abiFilters feiplayAbi }
     }
     signingConfigs {
         if (keystorePath) {
@@ -31,6 +37,7 @@ android {
             }
         }
     }
+    buildFeatures { buildConfig true }
     flavorDimensions "playbackEngine", "mode"
     productFlavors {
         media3 { dimension "playbackEngine" }
@@ -38,10 +45,14 @@ android {
     }
     buildTypes {
         debug {
+            // 交付包就是 debug 包：关可调试，防 USB 调试直读应用数据。
+            // 签名不变（固定签名覆盖装不受影响），R8 按定版不开。
+            debuggable false
             minifyEnabled false
             if (keystorePath) signingConfig signingConfigs.feiplay
         }
         release {
+            debuggable false
             minifyEnabled false
             if (keystorePath) signingConfig signingConfigs.feiplay
         }
@@ -49,11 +60,20 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging true
-            excludes += ['lib/armeabi-v7a/**', 'lib/*/libp2p.so', 'lib/*/libxl_thunder_sdk.so',
+            excludes += ['lib/*/libp2p.so', 'lib/*/libxl_thunder_sdk.so',
                          'lib/*/libxl_stat.so', 'lib/*/libijkffmpeg.so', 'lib/*/libijksdl.so']
+            // libavcodec 预编译库依赖 libc++_shared.so，必须随包（app jniLibs
+            // 放 NDK r29 对应 ABI 一份），排掉 FFmpeg 软解整条加载失败。
+            excludes += ['lib/*/libnode.so', 'lib/*/libnode_bridge.so',
+                         'lib/*/libplayer.so']
         }
         exclude 'META-INF/DEPENDENCIES'
         exclude 'META-INF/*.kotlin_module'
+        // 单架构包剥掉另一架构的库与 Chaquopy 资产（64/32 不混包）
+        exclude "lib/${otherAbi}/**"
+        exclude 'assets/nodejs/**'
+        exclude "assets/chaquopy/*${otherAbi}*"
+        exclude "assets/chaquopy/bootstrap-native/${otherAbi}/**"
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_11
@@ -88,6 +108,10 @@ android {
 // 是 media3/lifecycle 传递残留，本文件范围删不掉。
 configurations.configureEach {
     exclude group: 'androidx.compose.runtime', module: 'runtime-annotation'
+    // SMB 播放没人用：media3 datasource 传递的 smbj + BouncyCastle 加密库整组排除。
+    // DefaultDataSource 只在 smb:// 地址时才碰 SmbDataSource，本应用不产生该地址。
+    exclude group: 'com.hierynomus'
+    exclude group: 'org.bouncycastle'
     resolutionStrategy {
         // 唯一保留的对齐：customview-poolingcontainer 传递要 core-ktx 1.5.0，
         // 离线缓存没有该版本（实测 dependencies 树 FAILED），抬到缓存已有的
@@ -116,22 +140,26 @@ dependencies {
     // app 层只真用到 RecyclerView 与注解；其余 androidx 由 core 传递引入
     implementation 'androidx.recyclerview:recyclerview:1.3.0'
     implementation 'androidx.annotation:annotation:1.9.1'
+    implementation 'com.google.zxing:core:3.3.0' // 扫码推送二维码生成（离线缓存已有）
 }
 
-// armeabi-v7a 浪费清理：包内 native 库只有 arm64-v8a（ndk abiFilters），
-// 但 Chaquopy 按 pyramid 模块的双 ABI 生成了 armeabi 的 requirements/stdlib
-// （约 4.4MB）与 bootstrap-native（约 0.8MB），arm64 设备永不读取。
-// mergeAssets 后剥掉；根治是 pyramid 改单 ABI（不在本文件范围）。
+// 单架构包剥另一架构 Chaquopy 资产：packaging exclude 对 assets 不生效，
+// 在 mergeAssets 后删掉另一架构的 requirements/stdlib/bootstrap-native。
 tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }
         .configureEach {
+            // 切架构时 merge 产物不变会 UP-TO-DATE，doLast 不跑就残留另一架构资产
+            outputs.upToDateWhen { false }
             doLast {
                 outputs.files.each { dir ->
-                    if (dir.isDirectory()) {
-                        delete fileTree(dir) {
-                            include 'chaquopy/*-armeabi-v7a.imy'
-                            include 'chaquopy/bootstrap-native/armeabi-v7a/**'
-                        }
-                    }
+                    if (!dir.isDirectory()) return
+                    fileTree(dir) {
+                        include "chaquopy/*${otherAbi}*"
+                        include "chaquopy/bootstrap-native/${otherAbi}/**"
+                    }.each { it.delete() }
+                    def bootOther = new File(dir, "chaquopy/bootstrap-native/${otherAbi}")
+                    if (bootOther.exists()) bootOther.deleteDir()
+                    def nodejs = new File(dir, 'nodejs')
+                    if (nodejs.exists()) nodejs.deleteDir()
                 }
             }
         }

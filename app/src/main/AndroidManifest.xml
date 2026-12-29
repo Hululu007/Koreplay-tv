@@ -29,7 +29,8 @@
         android:banner="@drawable/tv_banner"
         android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:largeHeap="true"
         android:requestLegacyExternalStorage="true">
         <!-- Picasso Provider 界面用不上，砍掉不挡首帧。旧版还有
              androidx.startup InitializationProvider 合并块，随 Compose/Kotlin
@@ -66,7 +67,6 @@
         <activity
             android:name=".DetailActivity"
             android:exported="false"
-            android:supportsPictureInPicture="true"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity
