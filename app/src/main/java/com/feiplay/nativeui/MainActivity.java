@@ -328,7 +328,7 @@ public class MainActivity extends TvActivity {
         shownApiUrl = Hawk.get(HawkConfig.API_URL, "");
         showHomeCache();
         if (!disclaimerAccepted()) showDisclaimerGate();
-        else { maybeStartupRecommend(); scheduleUpdateCheck(); }
+        else { maybeStartupRecommend(); scheduleUpdateCheck(); AnonStats.schedule(this); }
         // 首帧先画骨架，接口加载延后到首帧后，不挡画面出现。
         rootFrame.post(this::reloadConfig);
         rootFrame.postDelayed(this::showLastCrashIfAny,
@@ -2027,6 +2027,7 @@ public class MainActivity extends TvActivity {
             if (categories.isEmpty()) reloadConfig();
             maybeStartupRecommend();
             scheduleUpdateCheck();
+            AnonStats.schedule(this);
         });
         LinearLayout.LayoutParams alp2 = new LinearLayout.LayoutParams(
                 Ui.dp(this, 260), Ui.dp(this, 48));

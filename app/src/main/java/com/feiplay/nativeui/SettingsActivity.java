@@ -10888,6 +10888,16 @@ public class SettingsActivity extends TvActivity {
             addRow(new Row("包名", pkg.value, null)
                     .sec("版本信息").icon("包", 0xFF64748B));
         }
+        // 匿名统计开关（默认开）：只报版本号/32·64位/设备型号，
+        // 不报看什么、账号、接口；关了不报。点按/左右键同其他开关行。
+        addRow(new Row("匿名统计", onOff(AnonStats.isEnabled(this)), () -> {
+            boolean now = !AnonStats.isEnabled(this);
+            AnonStats.setEnabled(this, now);
+            rebuildKeepFocus("关于 FeiPlay");
+            setStatus(now ? "匿名统计已开：只报版本号、32/64 位和设备型号"
+                    : "匿名统计已关：不再上报");
+        }).sec("版本信息").icon("匿", 0xFF64748B)
+                .subtitle("只报版本号、32/64 位和设备型号，不报看什么、账号和接口"));
         String[][] links = {
                 {"项目主页", "wentuo121/FeiPlay-TV · 源码、下载与更新日志", "码", "0xFF6366F1"},
                 {"上游项目", "ingriddaleusag-dotcom/Koreplay", "上", "0xFF14B8A6"},
