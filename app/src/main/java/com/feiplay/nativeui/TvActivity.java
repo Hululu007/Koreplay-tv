@@ -29,6 +29,23 @@ public abstract class TvActivity extends Activity {
     private int builtFocus = 0; // 本页建时焦点色（白/粉）
     private float appliedDensity = -1f, appliedScaledDensity = -1f;
 
+    /** 用户按键序号：各页 dispatchKeyEvent 在 ACTION_DOWN 时递增。
+     *  延迟落焦（post/postDelayed）排队前记下序号，执行时序号变了
+     *  说明用户已自己按键移焦，旧落焦必须放弃，不许延迟抢焦（30）。 */
+    protected long keySeq = 0;
+
+    protected void noteUserKey(android.view.KeyEvent event) {
+        if (event != null
+                && event.getAction() == android.view.KeyEvent.ACTION_DOWN)
+            keySeq++;
+    }
+
+    /** 焦点还站得住：已聚焦、可见、可聚焦、还在窗口树上。 */
+    protected static boolean focusStillValid(android.view.View v) {
+        return v != null && v.isShown() && v.isFocusable()
+                && v.getWindowToken() != null;
+    }
+
     @Override
     public Resources getResources() {
         Resources resources = super.getResources();
@@ -101,6 +118,10 @@ public abstract class TvActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // 换主题整树换色/重绑可能把焦点行回收掉（22）：换色前记下
+        // 当前焦点，换完焦点真丢了才落回原位；焦点还在绝不抢。
+        final android.view.View focusBefore = getCurrentFocus();
+        final long keyAtResume = keySeq;
         // 换色整段隔离：首页出来后退的嫌疑段之一，异常只放弃换色不崩页
         try {
         try { Ui.applyTheme(); } catch (Throwable ignored) {}
@@ -129,6 +150,17 @@ public abstract class TvActivity extends Activity {
             } catch (Throwable ignored) {}
         }
         } catch (Throwable ignored) {}
+        if (focusBefore != null) {
+            android.view.View decor = getWindow() == null ? null
+                    : getWindow().getDecorView();
+            if (decor != null) decor.post(() -> {
+                if (keySeq != keyAtResume || isFinishing() || isDestroyed())
+                    return;
+                android.view.View now = getCurrentFocus();
+                if (now != null && now.isShown() && now.isFocusable()) return;
+                if (focusStillValid(focusBefore)) focusBefore.requestFocus();
+            });
+        }
     }
 
     // 全局无转场动画：搜索选剧进详情等页面切换直接完整界面，不闪卡

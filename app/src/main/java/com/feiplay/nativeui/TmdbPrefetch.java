@@ -28,8 +28,12 @@ import java.util.concurrent.Executors;
  * （调用方停留防抖），同一条目只预取一次，失败不锁死、下次停留可重试。
  */
 final class TmdbPrefetch {
-    private static final ExecutorService IO = Executors.newFixedThreadPool(2);
-    private static final Set<String> DONE = new HashSet<>();
+    private static final ExecutorService IO =
+            Executors.newFixedThreadPool(Ui.lite32() ? 1 : 2);
+    // 已预取集合有界（审计 42）：进程内无限涨、旧匹配永不重预；
+    // 超 512 条淘汰最旧，下次停留可重新预取。
+    private static final Set<String> DONE =
+            new java.util.LinkedHashSet<>();
     private static final Set<String> IN_FLIGHT = new HashSet<>();
 
     private TmdbPrefetch() {}
@@ -64,10 +68,16 @@ final class TmdbPrefetch {
             boolean ok = false;
             try {
                 ok = warmBlocking(app, sourceKey, v.id, title, year);
-            } catch (Throwable ignored) {}
+            } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchWarm", e); }
             synchronized (DONE) {
                 IN_FLIGHT.remove(key);
-                if (ok) DONE.add(key);
+                if (ok) {
+                    DONE.add(key);
+                    while (DONE.size() > 512) {
+                        java.util.Iterator<String> it = DONE.iterator();
+                        it.next(); it.remove();
+                    }
+                }
             }
         });
     }
@@ -77,6 +87,7 @@ final class TmdbPrefetch {
         String key = (sourceKey == null ? "" : sourceKey) + ":" + vodId;
         int tmdbId = 0;
         boolean isMovie = true;
+        boolean prefetchAmbiguous = false;
         // 1) 匹配记忆命中直达；没命中照详情页规则搜（tv 优先、精确同名），
         //    两类并行拉、仍按 tv 优先选，结果与串行一致但少等一轮。
         try {
@@ -88,7 +99,7 @@ final class TmdbPrefetch {
                     isMovie = hit.optBoolean("isMovie", true);
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchMatch", e); }
         if (tmdbId <= 0) {
             final String q = URLEncoder.encode(title, "UTF-8");
             final JSONObject[] found = new JSONObject[2]; // 0=tv 1=movie
@@ -115,26 +126,30 @@ final class TmdbPrefetch {
                                 best = o;
                                 break;
                             }
-                            if (best == null && name.equals(title)) best = o;
+                            // 年份对不上不兜底：同名异年串片固化就是这里
                         }
                         found[idx] = best;
-                    } catch (Throwable ignored) {}
+                    } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchSearch", e); }
                 });
                 threads[i].start();
+                if (Ui.lite32()) threads[i].join(15000); // 轻量档串行搜，不双线程抢
             }
             for (Thread t : threads) t.join(15000);
             JSONObject best = found[0] != null ? found[0] : found[1];
             if (best == null || best.optInt("id", 0) <= 0) return false;
             tmdbId = best.optInt("id", 0);
             isMovie = found[0] == null;
+            // 没年份且剧/影同名都命中=分不清，只预热不固化匹配
+            prefetchAmbiguous = year.isEmpty() && found[0] != null && found[1] != null;
         }
 
         // 2) 详情全量（与详情页同一路径，进页直接吃响应缓存）
         JSONObject d = new JSONObject(
                 HeroArt.tmdbGetCached(HeroArt.detailPath(isMovie, tmdbId)));
         String realTitle = d.optString("title", d.optString("name", title));
-        HeroArt.saveMatch(key, tmdbId, isMovie, realTitle,
-                d.optString("poster_path", ""));
+        if (!prefetchAmbiguous)
+            HeroArt.saveMatch(key, tmdbId, isMovie, realTitle,
+                    d.optString("poster_path", ""));
 
         // 3) 素材写回 HeroArt 缓存：详情页首帧种子带横图/logo/简介/评分
         HeroArt art = artOf(d, tmdbId, isMovie);
@@ -153,7 +168,7 @@ final class TmdbPrefetch {
                 seasonThread = new Thread(() -> {
                     try {
                         HeroArt.tmdbGetCached("/tv/" + fid + "/season/" + season);
-                    } catch (Throwable ignored) {}
+                    } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchSeason", e); }
                 });
                 seasonThread.start();
             }
@@ -161,19 +176,35 @@ final class TmdbPrefetch {
         Thread ratingsThread = new Thread(() -> {
             try {
                 DoubanRatings.loadItem(app, fid, fMovie, realTitle, fYear);
-            } catch (Throwable ignored) {}
+            } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchDouban", e); }
             try {
                 String apiKey = Prefs.str("tmdbMdbListApiKey", "");
                 if (apiKey != null && !apiKey.trim().isEmpty())
                     MdbRatings.loadDetail(app, fid, fMovie, apiKey);
-            } catch (Throwable ignored) {}
+            } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchMdb", e); }
         });
         ratingsThread.start();
 
-        // 5) 首屏图片预载进 Glide 磁盘/内存缓存（尺寸照详情页实际请求）
-        preload(app, art.backdrop, 960, 540);
-        preload(app, art.logo, 0, 0);
-        preload(app, art.poster, 0, 0);
+        // 5) 首屏图片预载进直连缓存（尺寸照详情页实际请求同钥匙）
+        // 详情页横图按 dp(960)xdp(540) 直连加载；预取若按裸
+        // 960x540 预解码，密度不是 1 的电视内存钥匙尺寸对不上、
+        // 进页还要重解码一遍。32/64 同按密度预取（32 位原口径
+        // 不变，64 位补齐同钥匙）。
+        preload(app, art.backdrop, Ui.dp(app, 960), Ui.dp(app, 540));
+        // logo 按样式二大字 logo 的实际加载框 dp300x84 预（Ui
+        // 入口再 imgDim 降解码、与详情 loadDirectImage 同钥匙），
+        // 进页 logo 秒出不现下载；不再按 720x200/原图尺寸预载
+        // 一张详情页根本不用的钥匙白占缓存。32 位生成处已降一档
+        // （logo w500→w342），Ui 加载处不再二次降。
+        preload(app, art.logo, Ui.dp(app, 300), Ui.dp(app, 84));
+        if (!Ui.lite32() && art.backdrop.isEmpty()) {
+            // 海报只在无横图时才是详情首屏图（样式一拿海报当
+            // 背景、按 dp960x540 加载），就按那个钥匙预；有横图
+            // 时海报首屏不用，不按原图/720x200 白预一张占缓存
+            // （字节落盘那份进普通详情仍可读盘解码，不白下）。
+            // 32 位轻量档海报仍不预取，省一下载，不回退。
+            preload(app, art.poster, Ui.dp(app, 960), Ui.dp(app, 540));
+        }
         if (seasonThread != null) seasonThread.join(15000);
         ratingsThread.join(15000);
         return true;
@@ -279,7 +310,7 @@ final class TmdbPrefetch {
         try {
             Ui.prefetchDirectImage(app, url,
                     w > 0 ? w : 720, h > 0 ? h : 200);
-        } catch (Throwable ignored) {}
+        } catch (Throwable e) { Ui.logIgnored("tmdbPrefetchPreload", e); }
     }
 
     private static int parseInt(String s) {

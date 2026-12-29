@@ -45,13 +45,11 @@ final class SettingsDetailViews {
     /** 真开关：轨道 52×32、圆角全圆；开=强调色轨道+白钮，关=淡轨道+灰钮+描边。 */
     static final class SwitchView extends View {
         boolean checked;
-        int accent;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        SwitchView(Context c, boolean checked, int accent) {
+        SwitchView(Context c, boolean checked) {
             super(c);
             this.checked = checked;
-            this.accent = accent;
             setFocusable(false);
             setDuplicateParentStateEnabled(true);
             setElevation(0);
@@ -75,7 +73,7 @@ final class SettingsDetailViews {
             cv.translate(padX, padY);
             boolean focused = parentFocused(this) && !isFocused();
             paint.setStyle(Paint.Style.FILL);
-            if (checked) paint.setColor(Ui.PINK);
+            if (checked) paint.setColor(Ui.PINK); // 绘制时读主题强调色，换主题当场跟
             else paint.setColor(focused ? Color.argb(46, 20, 20, 51)
                     : Color.argb(38, 255, 255, 255));
             cv.drawRoundRect(0, 0, width, height, r, r, paint);
@@ -108,13 +106,11 @@ final class SettingsDetailViews {
     /** 勾选框：20dp 圆角 4 框，选中强调色实底+白勾（照 A Checkbox 选中色=强调色）。 */
     static final class CheckView extends View {
         boolean checked;
-        int accent;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        CheckView(Context c, boolean checked, int accent) {
+        CheckView(Context c, boolean checked) {
             super(c);
             this.checked = checked;
-            this.accent = accent;
             setFocusable(false);
             setDuplicateParentStateEnabled(true);
             setElevation(0);
@@ -134,11 +130,11 @@ final class SettingsDetailViews {
             float s = getWidth();
             float box = Ui.dp(getContext(), 20);
             float l = (s - box) / 2f, t = (getHeight() - box) / 2f;
-            float rad = Ui.dp(getContext(), 4);
+            float rad = Ui.dp(getContext(), Ui.cornerDp(4));
             boolean focused = parentFocused(this) && !isFocused();
             paint.setStyle(Paint.Style.FILL);
             if (checked) {
-                paint.setColor(Ui.PINK);
+                paint.setColor(Ui.PINK); // 绘制时读主题强调色，换主题当场跟
                 cv.drawRoundRect(l, t, l + box, t + box, rad, rad, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeCap(Paint.Cap.ROUND);
@@ -172,13 +168,11 @@ final class SettingsDetailViews {
     /** 单选圆：18dp，选中实心圆+白勾，未选空心圈（照 A 子配置 CheckCircle/Radio）。 */
     static final class RadioView extends View {
         boolean checked;
-        int accent;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        RadioView(Context c, boolean checked, int accent) {
+        RadioView(Context c, boolean checked) {
             super(c);
             this.checked = checked;
-            this.accent = accent;
             setFocusable(false);
             setDuplicateParentStateEnabled(true);
             setElevation(0);
@@ -252,7 +246,9 @@ final class SettingsDetailViews {
         void setShare(float f) { fraction = Math.max(0f, Math.min(1f, f)); invalidate(); }
 
         @Override protected void onMeasure(int w, int h) {
-            setMeasuredDimension(MeasureSpec.getSize(w), Ui.dp(getContext(), heightDp));
+            int width = MeasureSpec.getMode(w) == MeasureSpec.UNSPECIFIED
+                    ? Ui.dp(getContext(), 48) : MeasureSpec.getSize(w);
+            setMeasuredDimension(width, Ui.dp(getContext(), heightDp));
         }
 
         @Override protected void onDraw(Canvas cv) {
@@ -292,7 +288,8 @@ final class SettingsDetailViews {
         @Override protected void onDraw(Canvas cv) {
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(color);
-            cv.drawCircle(getWidth() / 2f, getHeight() / 2f, getWidth() / 2f, paint);
+            cv.drawCircle(getWidth() / 2f, getHeight() / 2f,
+                    Math.min(getWidth(), getHeight()) / 2f, paint);
         }
     }
 
@@ -332,7 +329,7 @@ final class SettingsDetailViews {
 
         @Override protected void onDraw(Canvas cv) {
             float width = getWidth(), height = getHeight();
-            float rad = Ui.dp(getContext(), 12);
+            float rad = Ui.dp(getContext(), Ui.cornerDp(12));
             if (hueGrad == null || gradHue != hue || gradW != getWidth()
                     || gradH != getHeight()) {
                 gradHue = hue; gradW = getWidth(); gradH = getHeight();
@@ -351,13 +348,15 @@ final class SettingsDetailViews {
             if (isFocused()) {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(Ui.dp(getContext(), 2.5f));
-                paint.setColor(Color.WHITE);
+                paint.setColor(Ui.focusColor()); // 跟焦点样式走，不写死白框
                 float inset = paint.getStrokeWidth() / 2f;
                 cv.drawRoundRect(inset, inset, width - inset, height - inset,
                         rad, rad, paint);
             }
-            float cx = sat * width, cy = (1f - value) * height;
             float ringR = Ui.dp(getContext(), 11);
+            // 游标环贴边时收进面板内，不被裁掉一半
+            float cx = Math.max(ringR, Math.min(width - ringR, sat * width));
+            float cy = Math.max(ringR, Math.min(height - ringR, (1f - value) * height));
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(Ui.dp(getContext(), 4));
             paint.setColor(Color.argb(89, 0, 0, 0));
@@ -365,6 +364,12 @@ final class SettingsDetailViews {
             paint.setStrokeWidth(Ui.dp(getContext(), 2.5f));
             paint.setColor(Color.WHITE);
             cv.drawCircle(cx, cy, ringR, paint);
+        }
+
+        @Override protected void onFocusChanged(boolean gain, int dir,
+                android.graphics.Rect prev) {
+            super.onFocusChanged(gain, dir, prev);
+            invalidate(); // 焦点框出现/消失当场重绘
         }
     }
 
@@ -385,13 +390,13 @@ final class SettingsDetailViews {
             setStateListAnimator(null);
         }
 
-                void setHue(float h) {
+        void setHue(float h) {
             hue = h;
             invalidate();
             if (onChange != null) onChange.run();
         }
 
-@Override protected void onDraw(Canvas cv) {
+        @Override protected void onDraw(Canvas cv) {
             float width = getWidth(), height = getHeight(), r = height / 2f;
             if (grad == null || gradW != getWidth()) {
                 gradW = getWidth();
@@ -413,10 +418,17 @@ final class SettingsDetailViews {
             cv.drawCircle(cx, r, r - Ui.dp(getContext(), 2), paint);
             if (isFocused()) {
                 paint.setStrokeWidth(Ui.dp(getContext(), 2.5f));
+                paint.setColor(Ui.focusColor()); // 跟焦点样式走，不写死白框
                 float inset = paint.getStrokeWidth() / 2f;
                 cv.drawRoundRect(inset, inset, width - inset, height - inset,
                         r, r, paint);
             }
+        }
+
+        @Override protected void onFocusChanged(boolean gain, int dir,
+                android.graphics.Rect prev) {
+            super.onFocusChanged(gain, dir, prev);
+            invalidate();
         }
     }
 
@@ -443,7 +455,7 @@ final class SettingsDetailViews {
 
         private void box(Canvas cv, float l, float t, float r, float b,
                          int color, float radDp, int strokeColor, float strokeDp) {
-            float rad = Ui.dp(getContext(), radDp);
+            float rad = Ui.dp(getContext(), Ui.cornerDp(radDp));
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(color);
             cv.drawRoundRect(l, t, r, b, rad, rad, paint);
@@ -460,6 +472,10 @@ final class SettingsDetailViews {
         @Override protected void onDraw(Canvas cv) {
             float w = getWidth();
             float gap = Ui.dp(getContext(), 6);
+            // 四种示意图内容高不同（72/72/72/约87）：统一贴底对齐，
+            // 并排卡片底边齐，不一高一低悬空。
+            float contentH = Ui.dp(getContext(), kind == 3 ? 87 : 72);
+            if (getHeight() > contentH) cv.translate(0, getHeight() - contentH);
             if (kind == 0) {
                 float cw = (w - gap * 3) / 4f;
                 float h = Ui.dp(getContext(), 72);
@@ -553,7 +569,8 @@ final class SettingsDetailViews {
                 paint.setColor(Color.WHITE);
                 paint.setTextAlign(Paint.Align.CENTER);
                 paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-                paint.setTextSize(Ui.sp(getContext(), 19));
+                paint.setStyle(Paint.Style.FILL);
+                paint.setTextSize(Math.min(Ui.sp(getContext(), 19), r * 0.82f));
                 Paint.FontMetrics fm = paint.getFontMetrics();
                 cv.drawText(initial, cx, cy - (fm.ascent + fm.descent) / 2f, paint);
             } else {

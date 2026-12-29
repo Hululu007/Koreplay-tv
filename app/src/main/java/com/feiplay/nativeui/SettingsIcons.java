@@ -11,11 +11,11 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.StateListDrawable;
 
 /**
- * 设置页自创图标第二批（Koh：再换一批）：15 项原生 Canvas 自绘实心图形，
+ * 设置页自创图标第二批（Koh：再换一批）：14 项原生 Canvas 自绘实心图形，
  * 不抄原版素材、不引图库。统一语言：实心圆徽章 + 粗实心剪影 + 底色镂空细节，
  * 像一枚枚小印章；聚焦时徽章翻白、剪影变 accent 色。无模糊无阴影，
  * 每行只多一个 28dp 小 Drawable，滚动零负担。
- * 顺序与 SettingsActivity 左栏 15 项一致。
+ * 顺序与 SettingsActivity 左栏 14 项一致。
  */
 final class SettingsIcons {
     private SettingsIcons() {}
@@ -23,16 +23,11 @@ final class SettingsIcons {
     /** 绘制复用 Path（主线程绘制，无嵌套），免每帧分配。 */
     private static final Path TMP_PATH = new Path();
 
-    /** 每项 accent 色（自选色板，深底上都够亮，彼此可区分）。 */
-    private static final int[] ACCENTS = {
-            0xFF38BDF8, 0xFFF43F5E, 0xFFFB923C, 0xFF2DD4BF, 0xFF4ADE80,
-            0xFFF472B6, 0xFFA78BFA, 0xFFFACC15, 0xFF34D399, 0xFF60A5FA,
-            0xFFA3E635, 0xFFFB7185, 0xFF22D3EE, 0xFFC084FC, 0xFFF5A623,
-    };
+    private static final int COUNT = 14;
 
     /** 左栏行图标：状态列表，聚焦/未聚焦两态。 */
     static Drawable icon(Context c, int index) {
-        int i = Math.max(0, Math.min(ACCENTS.length - 1, index));
+        int i = Math.max(0, Math.min(COUNT - 1, index));
         int size = Ui.dp(c, 24);
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused}, new IconDrawable(i, true, size));
@@ -43,7 +38,7 @@ final class SettingsIcons {
 
     /** 选中态（白胶囊）图标：不依赖焦点，左栏选中项常显黑线。 */
     static Drawable iconSelected(Context c, int index, boolean selected) {
-        int i = Math.max(0, Math.min(ACCENTS.length - 1, index));
+        int i = Math.max(0, Math.min(COUNT - 1, index));
         int size = Ui.dp(c, 24);
         IconDrawable d = new IconDrawable(i, selected, size);
         d.setBounds(0, 0, size, size);
@@ -54,6 +49,7 @@ final class SettingsIcons {
         private final int index;
         private final boolean focused;
         private final int size;
+        private int alpha = 255;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         IconDrawable(int index, boolean focused, int size) {
@@ -64,8 +60,14 @@ final class SettingsIcons {
 
         @Override public int getIntrinsicWidth() { return size; }
         @Override public int getIntrinsicHeight() { return size; }
-        @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
-        @Override public void setColorFilter(ColorFilter cf) { paint.setColorFilter(cf); }
+        @Override public void setAlpha(int alpha) {
+            this.alpha = alpha;
+            invalidateSelf();
+        }
+        @Override public void setColorFilter(ColorFilter cf) {
+            paint.setColorFilter(cf);
+            invalidateSelf();
+        }
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
 
         // 单位坐标（0..1）换算到像素，图形区内缩 22%
@@ -99,23 +101,30 @@ final class SettingsIcons {
             paint.setStyle(Paint.Style.STROKE);
         }
 
-        private void arc(Canvas cv, float l, float t, float r, float b, float start, float sweep) {
-            cv.drawArc(x(l), y(t), x(r), y(b), start, sweep, false, paint);
-        }
-
         @Override public void draw(Canvas cv) {
+            // 按实际 bounds 画（不假设左上角 0,0、边长等于预设 size），
+            // 宿主给的框偏了图标不跟着偏位；alpha 在 setColor 后补回。
+            android.graphics.Rect b = getBounds();
+            int save = cv.save();
+            if (b.left != 0 || b.top != 0) cv.translate(b.left, b.top);
+            if (b.width() > 0 && b.width() != size) {
+                cv.scale(b.width() / (float) size, b.height() / (float) size);
+            }
             // 定版图：圆角小方框 + 线条图标；选中白胶囊上框和线变黑
             paint.setStrokeCap(Paint.Cap.ROUND);
             paint.setStrokeJoin(Paint.Join.ROUND);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(size * 0.055f);
             paint.setColor(focused ? 0xFF111116 : 0xFF55555F);
+            paint.setAlpha(alpha);
             float inset = size * 0.06f;
             cv.drawRoundRect(inset, inset, size - inset, size - inset,
                     size * 0.22f, size * 0.22f, paint);
             paint.setStrokeWidth(size * 0.085f);
             paint.setColor(focused ? 0xFF111116 : 0xFFD8D8E0);
+            paint.setAlpha(alpha);
             glyph(cv);
+            cv.restoreToCount(save);
         }
 
         private void glyph(Canvas cv) {
@@ -173,19 +182,13 @@ final class SettingsIcons {
                     circle(cv, 0.34f, 0.34f, 0.20f, true);
                     line(cv, 0.46f, 0.46f, 0.80f, 0.80f);
                     break;
-                case 12: // 更新日志：上箭头
-                    path(cv, true, 0.50f, 0.12f, 0.82f, 0.48f, 0.62f, 0.48f,
-                            0.62f, 0.88f, 0.38f, 0.88f, 0.38f, 0.48f, 0.18f, 0.48f);
-                    break;
-                case 13: // 免责声明：盾实心
-                    Path shield = TMP_PATH; shield.reset();
-                    shield.moveTo(x(0.50f), y(0.08f));
-                    shield.lineTo(x(0.84f), y(0.20f));
-                    shield.cubicTo(x(0.84f), y(0.58f), x(0.68f), y(0.82f), x(0.50f), y(0.92f));
-                    shield.cubicTo(x(0.32f), y(0.82f), x(0.16f), y(0.58f), x(0.16f), y(0.20f));
-                    shield.close();
-                    paint.setStyle(Paint.Style.FILL);
-                    cv.drawPath(shield, paint);
+                case 12: // 更新日志：清单三行
+                    circle(cv, 0.24f, 0.28f, 0.07f, true);
+                    circle(cv, 0.24f, 0.50f, 0.07f, true);
+                    circle(cv, 0.24f, 0.72f, 0.07f, true);
+                    line(cv, 0.42f, 0.28f, 0.82f, 0.28f);
+                    line(cv, 0.42f, 0.50f, 0.82f, 0.50f);
+                    line(cv, 0.42f, 0.72f, 0.82f, 0.72f);
                     break;
                 default: // 关于：实心 F
                     rect(cv, 0.32f, 0.16f, 0.48f, 0.84f, 0.04f, true);

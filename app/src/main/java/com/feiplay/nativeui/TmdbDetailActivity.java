@@ -2,10 +2,11 @@ package com.feiplay.nativeui;
 
 import android.content.Intent;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.StateListDrawable;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -14,8 +15,8 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.graphics.Bitmap;
-import android.graphics.Matrix;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -57,10 +58,10 @@ import java.util.concurrent.Executors;
  * 文宽屏宽 38% 钳 340–520dp，字标 0.78 文宽×88dp 或片名 34sp，类型签+评分+年份·
  * 类型·时长，简介两行，多平台评分行，46dp 白色「搜索播放」主按钮）；
  * 分区顺序照 A：分集（季胶囊+288dp 16:9 卡）→ 演员（92dp 宽、84dp 圆头像）→
- * 主创团队 → 全部季（128×192）→ 预告片（240dp 16:9）→ 剧照（320dp 16:9）→
+ * 主创团队 → 全部季（128×192）→ 剧照（320dp 16:9）→
  * 猜你喜欢/相似推荐（136×204）→ 关于（简介全文+资料表）。
  * 数据走现有 TMDB Token/代理（HeroArt.token/apiBase/img，键与 A 同名）：
- * 主详情一次 append credits,videos,images,external_ids,recommendations,similar,
+ * 主详情一次 append credits,images,external_ids,recommendations,similar,
  * keywords（A 分路请求，字段等价、少往返保流畅），季详情按需拉；
  * 评分复用 MdbRatings/DoubanRatings（同 DetailActivity 消费方式）。
  * 豆瓣条目照 A：先进本页，先按片名+年份精确匹配 TMDB，匹配上走 TMDB 详情，
@@ -70,12 +71,25 @@ import java.util.concurrent.Executors;
  */
 public class TmdbDetailActivity extends TvActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService io = Executors.newFixedThreadPool(4);
+    // 队列有界：旧版固定池+无界队列，详情/评分/季/家长指导任务
+    // 可无限堆；满了丢最旧排队任务（代次守卫本就会作废旧任务）。
+    private final ExecutorService io =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    Ui.lite32() ? 2 : 4, Ui.lite32() ? 2 : 4,
+                    60, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(48),
+                    r -> {
+                        Thread t = new Thread(r, "tmdb-detail-io");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor
+                            .DiscardOldestPolicy());
 
     // 页底跟全局主题（样式二固定主题底不取色换底，取色只压暗）
     private static final int GUTTER = 56;         // 照 A Gutter
     private static final int ROW_HERO = 0, ROW_NOTICE = 1, ROW_EPISODES = 2,
-            ROW_CAST = 3, ROW_CREW = 4, ROW_SEASONS = 5, ROW_TRAILERS = 6,
+            ROW_CAST = 3, ROW_CREW = 4, ROW_SEASONS = 5,
             ROW_STILLS = 7, ROW_RECS = 8, ROW_SIMILAR = 9, ROW_ABOUT = 10,
             ROW_TEAM = 11, ROW_GUIDE = 12, ROW_GENRES = 13, ROW_GALLERY = 14,
             ROW_STUDIO = 15;
@@ -86,8 +100,7 @@ public class TmdbDetailActivity extends TvActivity {
     private static final int KIND_CARD = 0, KIND_CHIP = 1, KIND_HERO = 2;
     // hero 焦点稳定标识：数据回来 logo/简介出现会移位，按标识恢复不按旧序号
     private static final int HERO_LOGO = 0, HERO_OVERVIEW = 1, HERO_PLAY = 2,
-            HERO_CYCLE = 3, HERO_FAV = 4, HERO_EDIT = 5, HERO_DOTS = 6,
-            HERO_TRAILER = 7;
+            HERO_CYCLE = 3, HERO_FAV = 4, HERO_EDIT = 5, HERO_DOTS = 6;
 
     // ---- 种子（推荐页条目即时首屏） ----
     private int tmdbId = 0;
@@ -112,10 +125,6 @@ public class TmdbDetailActivity extends TvActivity {
         int id; boolean movie; String title = "", poster = "", backdrop = "";
         String year = "", overview = ""; double vote;
     }
-    private static class Trailer {
-        String name = "", key = "", type = "";
-    }
-
     private String title = "", tagline = "", overview = "", date = "", year = "";
     private String backdrop = "", poster = "", logo = "", imdbId = "";
     private final List<String> genres = new ArrayList<>();
@@ -127,7 +136,6 @@ public class TmdbDetailActivity extends TvActivity {
     private final List<Person> crew = new ArrayList<>();
     private final List<Season> seasons = new ArrayList<>();
     private final List<String> stills = new ArrayList<>();
-    private final List<Trailer> trailers = new ArrayList<>();
     private final List<Work> recs = new ArrayList<>();
     private final List<Work> similar = new ArrayList<>();
     private final Map<Integer, List<Episode>> seasonEpisodes = new HashMap<>();
@@ -164,7 +172,13 @@ public class TmdbDetailActivity extends TvActivity {
     // 取色页底（照 A sampleArtworkColors seam）：头图下沿加权色压暗，固定色兜底
     private int pageColor = 0;
     private String coloredBackdrop = "";
-    private static final Map<String, Integer> COLOR_CACHE = new HashMap<>();
+    private static final Map<String, Integer> COLOR_CACHE =
+            new java.util.LinkedHashMap<String, Integer>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, Integer> e) {
+                    return size() > 64; // LRU 淘汰，不整表清空重取色
+                }
+            };
     // 收藏/编辑匹配：带站源进页用 vodRef（照 A），推荐进页用 TMDB 伪源进收藏页
     private String vodSourceKey = "", vodId = "", vodName = "", vodPic = "";
     private boolean favoriteSaved = false, favoriteLoaded = false;
@@ -181,11 +195,12 @@ public class TmdbDetailActivity extends TvActivity {
     private LinearLayout hero2RatingsBox, hero2Dots;
     private Button hero2PlayBtn, hero2CycleBtn, hero2EditBtn;
     private String hero2LogoUrl = null;
-    private Button backBtn, trailerBtn;
+    private Button backBtn;
     private FrameLayout overlay;
     private int generation = 0;
     private boolean initialFocusDone = false;
-    private boolean userNavigated = false; // 用户没动过方向键前，焦点定「搜索播放」
+    private boolean userNavigated = false; // 用户没动过键前，焦点定「搜索播放」
+    private boolean playFocusSettled = false; // 播放钮已成功定焦过一次
     private int[] overlayReturnTag = null;
     private int overlayReturnType = -1;
     private int stillIndex = -1;
@@ -218,6 +233,11 @@ public class TmdbDetailActivity extends TvActivity {
         seedDoubanRating = in.getDoubleExtra("doubanRating", 0);
         style2 = Prefs.bool("tmdbIntegrationEnabled", true)
                 && Prefs.bool("tmdbInlinePlaybackStyle2Enabled", false);
+        // 工具名数据入口清：种子/站源/关键词里混的工具条目名入口即丢，
+        // 后面标题/搜索/收藏全链拿不到；再退到真名兜底。
+        seedTitle = cleanTopTitle(seedTitle);
+        vodName = cleanTopTitle(vodName);
+        keywordTitle = cleanTopTitle(keywordTitle);
         // 种子名可能是站源工具条目名（如「摸鱼弹幕搜索」），不是片名：
         // 入口即清洗，退到站源条目真名；左上动态剧名只显真片名。
         if (cleanTopTitle(seedTitle).isEmpty()
@@ -366,7 +386,7 @@ public class TmdbDetailActivity extends TvActivity {
         backBtn = new Button(this);
         backBtn.setText("‹");
         backBtn.setAllCaps(false);
-        backBtn.setTextSize(20);
+        backBtn.setTextSize(Ui.sp(this, 20));
         backBtn.setGravity(Gravity.CENTER);
         backBtn.setIncludeFontPadding(false);
         backBtn.setPadding(0, 0, 0, Ui.dp(this, 2));
@@ -398,7 +418,7 @@ public class TmdbDetailActivity extends TvActivity {
         topLogoIv.setAdjustViewBounds(true);
         topLogoIv.setVisibility(View.GONE);
         // 样式二左上剧名/艺术字小logo不要（Koh 2026-12-27），hero大字保留；
-        // 顶栏只留返回+弹性空位+右上预告。样式一顶栏剧名照旧。
+        // 顶栏只留返回+弹性空位。样式一顶栏剧名照旧。
         if (!style2) {
             LinearLayout.LayoutParams tllp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 28));
@@ -415,57 +435,19 @@ public class TmdbDetailActivity extends TvActivity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
         syncTopTitle();
-        if (style2) {
-            // 样式二右上预告钮 40dp（照 A Style2NavButton）
-            trailerBtn = new Button(this);
-            trailerBtn.setText("▶");
-            trailerBtn.setAllCaps(false);
-            trailerBtn.setTextSize(16);
-            trailerBtn.setGravity(Gravity.CENTER);
-            trailerBtn.setIncludeFontPadding(false);
-            trailerBtn.setPadding(0, 0, 0, 0);
-            trailerBtn.setMinWidth(0); trailerBtn.setMinHeight(0);
-            trailerBtn.setMinimumWidth(0); trailerBtn.setMinimumHeight(0);
-            trailerBtn.setStateListAnimator(null);
-            trailerBtn.setElevation(0);
-            trailerBtn.setTextColor(Ui.capsuleTextColor(Color.WHITE));
-            StateListDrawable trBg = new StateListDrawable();
-            trBg.addState(new int[]{android.R.attr.state_focused},
-                    circleBg(Ui.focusColor(), Ui.focusColor()));
-            trBg.addState(new int[]{}, circleBg(Color.argb(36, 255, 255, 255),
-                    Color.argb(82, 255, 255, 255)));
-            trailerBtn.setBackground(trBg);
-            trailerBtn.setContentDescription("播放预告片");
-            trailerBtn.setVisibility(View.GONE);
-            trailerBtn.setOnClickListener(v -> {
-                if (!trailers.isEmpty()) openTrailer(trailers.get(0));
-            });
-            top.addView(trailerBtn, new LinearLayout.LayoutParams(
-                    Ui.dp(this, 40), Ui.dp(this, 40)));
-        }
-        if (style2) {
-            // 右上角摸鱼标若是背景图自带水印，顶栏摘孩子摘不掉：右上角
-            // 渐变压暗盖住该区域（预告钮在顶栏层、盖在其上不受影响）。
-            View corner = new View(this);
-            corner.setBackground(new android.graphics.drawable.GradientDrawable(
-                    android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
-                    new int[]{Color.TRANSPARENT, Color.argb(190, 17, 22, 27)}));
-            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                    Ui.dp(this, 190), Ui.dp(this, 76));
-            clp.gravity = Gravity.TOP | Gravity.END;
-            root.addView(corner, clp);
-        }
+        // 右上摸鱼暗斑已撤：背景图是 TMDB 横图没水印，不无条件盖暗斑
+        // 遮画面；工具名在数据入口清（onCreate/parseDetail），不靠遮。
         FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         topLp.gravity = Gravity.TOP;
         root.addView(top, topLp);
-        // 右上摸鱼标全局删（Koh 2026-12-27 真机：预告圆钮旁鱼形标）：
-        // 本仓顶栏只建返回/剧名/logo/预告，鱼标来路不在本仓；绘制前强制
-        // 顶栏只许这四件，多出的孩子画出来之前摘掉，预告钮不动、不闪现。
+        // 右上摸鱼标全局删（Koh 2026-12-27 真机）：
+        // 本仓顶栏只建返回/剧名/logo，鱼标来路不在本仓；绘制前强制
+        // 顶栏只许这三件，多出的孩子画出来之前摘掉，不闪现。
         top.getViewTreeObserver().addOnPreDrawListener(() -> {
             for (int i = top.getChildCount() - 1; i >= 0; i--) {
                 View c = top.getChildAt(i);
-                if (c != backBtn && c != topTitle && c != topLogoIv && c != trailerBtn
+                if (c != backBtn && c != topTitle && c != topLogoIv
                         && c.getClass() != View.class)
                     top.removeViewAt(i);
             }
@@ -557,7 +539,8 @@ public class TmdbDetailActivity extends TvActivity {
     private void samplePageColor(String url) {
         if (url == null || url.isEmpty() || url.equals(coloredBackdrop)) return;
         coloredBackdrop = url;
-        Integer cached = COLOR_CACHE.get(url);
+        Integer cached;
+        synchronized (COLOR_CACHE) { cached = COLOR_CACHE.get(url); }
         if (cached != null) { applyPageColor(cached); return; }
         io.execute(() -> {
             try {
@@ -587,7 +570,6 @@ public class TmdbDetailActivity extends TvActivity {
                         (int) (gg / (float) weight * 0.38f),
                         (int) (bb / (float) weight * 0.38f));
                 synchronized (COLOR_CACHE) {
-                    if (COLOR_CACHE.size() > 64) COLOR_CACHE.clear();
                     COLOR_CACHE.put(url, color);
                 }
                 main.post(() -> {
@@ -629,7 +611,7 @@ public class TmdbDetailActivity extends TvActivity {
                                 tmdbGet(HeroArt.detailPath(isMovie, tmdbId)));
                     }
                     final JSONObject detailJson = d;
-                    // 大 JSON（演职/图片/预告/推荐）遍历解析在 io 线程做完，
+                    // 大 JSON（演职/图片/推荐）遍历解析在 io 线程做完，
                     // 主线程只刷界面；旧版 parseDetail 在 main.post 里跑，
                     // 进页卡一帧就是它。代次过期不解析，免得污染新一轮字段。
                     if (gen == generation) parseDetail(detailJson);
@@ -737,7 +719,7 @@ public class TmdbDetailActivity extends TvActivity {
     }
 
     private void parseDetail(JSONObject d) {
-        String t = d.optString("title", d.optString("name", ""));
+        String t = cleanTopTitle(d.optString("title", d.optString("name", "")));
         if (!t.isEmpty()) title = t;
         tagline = d.optString("tagline", "").trim();
         String ov = d.optString("overview", "").trim();
@@ -969,22 +951,6 @@ public class TmdbDetailActivity extends TvActivity {
             s.airDate = o.optString("air_date", "");
             seasons.add(s);
         }
-        trailers.clear();
-        JSONObject videos = d.optJSONObject("videos");
-        JSONArray vs = videos == null ? null : videos.optJSONArray("results");
-        if (vs != null) for (int i = 0; i < vs.length(); i++) {
-            JSONObject o = vs.optJSONObject(i);
-            if (o == null || !"YouTube".equals(o.optString("site", ""))) continue;
-            String type = o.optString("type", "");
-            if (!"Trailer".equals(type) && !"Teaser".equals(type)) continue;
-            Trailer tr = new Trailer();
-            tr.name = o.optString("name", "预告片");
-            tr.key = o.optString("key", "");
-            tr.type = type;
-            if (!tr.key.isEmpty()) trailers.add(tr);
-        }
-        trailers.sort((a, b) -> Boolean.compare(
-                "Trailer".equals(b.type), "Trailer".equals(a.type)));
         parseWorks(d.optJSONObject("recommendations"), recs);
         parseWorks(d.optJSONObject("similar"), similar);
         keywords.clear();
@@ -1238,8 +1204,8 @@ public class TmdbDetailActivity extends TvActivity {
             Work w = new Work();
             w.id = o.optInt("id");
             w.movie = mt.isEmpty() ? isMovie : "movie".equals(mt);
-            w.title = o.optString("title", o.optString("name", ""));
-            if (w.title.isEmpty()) continue;
+            w.title = cleanTopTitle(o.optString("title", o.optString("name", "")));
+            if (w.title.isEmpty()) continue; // 工具名条目不进推荐数据
             w.poster = HeroArt.img(o.optString("poster_path", ""), "w342");
             w.backdrop = HeroArt.img(o.optString("backdrop_path", ""), "w780");
             String d = o.optString("release_date", o.optString("first_air_date", ""));
@@ -1537,7 +1503,6 @@ public class TmdbDetailActivity extends TvActivity {
             return -1;
         }
         if (id == HERO_PLAY) return pos; pos++;
-        if (!trailers.isEmpty()) { if (id == HERO_TRAILER) return pos; pos++; }
         if (id == HERO_FAV) return pos; pos++;
         if (id == HERO_EDIT) return pos;
         return -1;
@@ -1575,11 +1540,8 @@ public class TmdbDetailActivity extends TvActivity {
         int focusType = focusTag != null && focusTag[0] >= 0
                 && focusTag[0] < rows.size() ? rows.get(focusTag[0]).type : -1;
         rows.clear();
-        if (trailerBtn != null)
-            trailerBtn.setVisibility(trailers.isEmpty() ? View.GONE : View.VISIBLE);
         Row hero = new Row(ROW_HERO);
-        hero.count = style2 ? heroFocusCount()
-                : 3 + (trailers.isEmpty() ? 0 : 1); // 播放/预告?/收藏/编辑匹配
+        hero.count = style2 ? heroFocusCount() : 3; // 播放/收藏/编辑匹配
         rows.add(hero);
         if (!notice.isEmpty()) {
             Row n = new Row(ROW_NOTICE);
@@ -1593,16 +1555,13 @@ public class TmdbDetailActivity extends TvActivity {
             rows.add(r);
         }
         if (style2) {
-            // 照 A Style2DetailBody 顺序：团队→家长指导→类型→预告片→相册→厂牌→相似作品
+            // 照 A Style2DetailBody 顺序：团队→家长指导→类型→相册→厂牌→相似作品
             List<Person> team = teamPeople();
             if (!team.isEmpty()) {
                 Row r = new Row(ROW_TEAM); r.count = team.size(); rows.add(r);
             }
             if (!parentalGuide.isEmpty()) rows.add(new Row(ROW_GUIDE));
             if (!genres.isEmpty()) rows.add(new Row(ROW_GENRES));
-            if (!trailers.isEmpty()) {
-                Row r = new Row(ROW_TRAILERS); r.count = trailers.size(); rows.add(r);
-            }
             if (!galleryBackdrops.isEmpty() || !galleryPosters.isEmpty()
                     || !galleryLogos.isEmpty()) {
                 Row r = new Row(ROW_GALLERY);
@@ -1619,9 +1578,6 @@ public class TmdbDetailActivity extends TvActivity {
             if (!crew.isEmpty()) { Row r = new Row(ROW_CREW); r.count = crew.size(); rows.add(r); }
             if (!isMovie && seasons.size() > 1) {
                 Row r = new Row(ROW_SEASONS); r.count = seasons.size(); rows.add(r);
-            }
-            if (!trailers.isEmpty()) {
-                Row r = new Row(ROW_TRAILERS); r.count = trailers.size(); rows.add(r);
             }
             if (!stills.isEmpty()) {
                 Row r = new Row(ROW_STILLS); r.count = stills.size(); rows.add(r);
@@ -1693,12 +1649,26 @@ public class TmdbDetailActivity extends TvActivity {
         }
     }
 
-    /** 样式二唯一落焦权威：同步把焦点定在「搜索播放」，已在则不动。 */
+    /** 样式二唯一落焦权威（36）：首次同步把焦点定在「搜索播放」；
+     *  定焦成功后，后续数据批次/窗口获焦/hero 重绑只在焦点真丢
+     *  （空/不可见/不可聚焦）时才恢复。旧版只要没按过方向键就
+     *  反复抢回播放钮，用户点选/返回子页后停在返回/收藏钮也会被拽走。
+     *  覆盖层开着绝不抢；播放钮还没建也要解除根布局焦点封锁（23）。 */
     private void ensurePlayFocus() {
-        if (hero2PlayBtn == null || getCurrentFocus() == hero2PlayBtn) return;
         if (rootView != null) rootView.setDescendantFocusability(
                 ViewGroup.FOCUS_AFTER_DESCENDANTS);
-        hero2PlayBtn.requestFocus();
+        if (hero2PlayBtn == null) return;
+        if (overlay != null && overlay.getVisibility() == View.VISIBLE)
+            return;
+        View cur = getCurrentFocus();
+        if (cur == hero2PlayBtn) { playFocusSettled = true; return; }
+        boolean focusValid = cur != null && cur.isShown()
+                && cur.isFocusable();
+        if (playFocusSettled && focusValid) return;
+        if (userNavigated && focusValid) return;
+        if (hero2PlayBtn.requestFocus()
+                && getCurrentFocus() == hero2PlayBtn)
+            playFocusSettled = true;
     }
 
     private void refreshHeroPreserveFocus() {
@@ -1719,7 +1689,13 @@ public class TmdbDetailActivity extends TvActivity {
             }
             final int[] target = new int[]{0, pos, KIND_HERO,
                     tag.length > 3 ? tag[3] : -1};
-            list.post(() -> focusTag(target, false));
+            final long keyAtRefresh = keySeq;
+            list.post(() -> {
+                if (keySeq == keyAtRefresh
+                        && (overlay == null
+                            || overlay.getVisibility() != View.VISIBLE))
+                    focusTag(target, false);
+            });
         }
     }
 
@@ -1756,7 +1732,6 @@ public class TmdbDetailActivity extends TvActivity {
                 case ROW_CAST: bindPeople(h.root, pos, "演员", cast); break;
                 case ROW_CREW: bindPeople(h.root, pos, "主创团队", crew); break;
                 case ROW_SEASONS: bindSeasons(h.root, pos); break;
-                case ROW_TRAILERS: bindTrailers(h.root, pos); break;
                 case ROW_STILLS: bindStills(h.root, pos); break;
                 case ROW_RECS: bindWorks(h.root, pos, "猜你喜欢", recs); break;
                 case ROW_SIMILAR:
@@ -1848,6 +1823,48 @@ public class TmdbDetailActivity extends TvActivity {
         return d;
     }
 
+    /** 卡图容器真裁圆角：只给 ImageView 圆角背景没用，位图方角会盖住
+     *  圆角底。容器 clipToOutline 后图、遮罩、底栏一起按同半径裁。
+     *  半径过 Ui.cornerDp 与焦点框同口径（方正/圆润档一起变）。 */
+    private void clipRound(View v, float radiusDp) {
+        final float r = Ui.dp(this, Ui.cornerDp(radiusDp));
+        v.setClipToOutline(true);
+        v.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                float rad = Math.min(r,
+                        Math.min(view.getWidth(), view.getHeight()) / 2f);
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), rad);
+            }
+        });
+    }
+
+    /** 卡图焦点框：照 Ui.posterFrame 两层描边（黑衬+白/粉框），
+     *  但半径跟卡图走——posterFrame 写死 10dp，12/14/16 的卡框图对不上。
+     *  radiusDp 传 999 即圆框（圆头像）。 */
+    private StateListDrawable cardFrame(float radiusDp) {
+        float r = Ui.cornerDp(radiusDp);
+        // 细框黑1+白2贴边（同 Ui.posterFrame）：旧三层共11dp吃图边缘，
+        // 选中看着封面被裁。
+        LayerDrawable layer = new LayerDrawable(new android.graphics.drawable.Drawable[]{
+                frameLayer(Color.BLACK, 1, r),
+                frameLayer(Ui.focusColor(), 2, Math.max(0, r - 1))});
+        int i1 = Ui.dp(this, 1);
+        layer.setLayerInset(1, i1, i1, i1, i1);
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_focused}, layer);
+        s.addState(new int[]{}, roundBg(Color.TRANSPARENT, 0, Math.max(0, r - 2)));
+        return s;
+    }
+
+    private GradientDrawable frameLayer(int stroke, int strokeDp, float radiusDp) {
+        GradientDrawable d = stroke == Ui.focusColor()
+                ? Ui.focusDrawable() : new GradientDrawable();
+        d.setColor(Color.TRANSPARENT);
+        d.setCornerRadius(Ui.dp(this, radiusDp));
+        d.setStroke(Ui.dp(this, strokeDp), stroke);
+        return d;
+    }
+
     private String minutesText(int minutes) {
         int h = minutes / 60, m = minutes % 60;
         if (h == 0) return m + "分钟";
@@ -1929,9 +1946,26 @@ public class TmdbDetailActivity extends TvActivity {
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                     Ui.dp(this, textWidth), ViewGroup.LayoutParams.WRAP_CONTENT);
             rlp.topMargin = Ui.dp(this, 10);
-            col.addView(MdbRatings.buildRow(this, ratings), rlp);
+            View ratingRow = MdbRatings.buildRow(this, ratings);
+            // 票数缺失占位基线齐（同 Detail 口径）：没票数的格补空行
+            if (ratingRow instanceof ViewGroup
+                    && ((ViewGroup) ratingRow).getChildCount() > 0
+                    && ((ViewGroup) ratingRow).getChildAt(0) instanceof ViewGroup) {
+                ViewGroup firstRow =
+                        (ViewGroup) ((ViewGroup) ratingRow).getChildAt(0);
+                for (int i = 0; i < firstRow.getChildCount(); i++) {
+                    View cell = firstRow.getChildAt(i);
+                    if (cell instanceof ViewGroup
+                            && ((ViewGroup) cell).getChildCount() == 1) {
+                        TextView ph = Ui.text(this, " ", 10, Ui.MUTED);
+                        ph.setSingleLine(true);
+                        ((ViewGroup) cell).addView(ph);
+                    }
+                }
+            }
+            col.addView(ratingRow, rlp);
         }
-        // 操作行：白色主按钮 46dp + 预告片次级胶囊（照 A PlayButton/GlassAction 等高）
+        // 操作行：白色主按钮 46dp + 次级胶囊（照 A PlayButton/GlassAction 等高）
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setGravity(Gravity.CENTER_VERTICAL);
@@ -1946,7 +1980,7 @@ public class TmdbDetailActivity extends TvActivity {
         Button play = new Button(this);
         play.setText("▶ 搜索播放" + (subtitle.isEmpty() ? "" : "  ·  " + subtitle));
         play.setAllCaps(false);
-        play.setTextSize(15);
+        play.setTextSize(Ui.sp(this, 15));
         play.setTypeface(Typeface.DEFAULT_BOLD);
         play.setGravity(Gravity.CENTER);
         play.setIncludeFontPadding(false);
@@ -1968,15 +2002,6 @@ public class TmdbDetailActivity extends TvActivity {
         actions.addView(play, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 46)));
         int actionPos = 1;
-        if (!trailers.isEmpty()) {
-            Button trailer = Ui.capsule(this, "预告片");
-            trailer.setTag(new int[]{rowIdx, actionPos++, KIND_HERO, HERO_TRAILER});
-            trailer.setOnClickListener(v -> openTrailer(trailers.get(0)));
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 46));
-            tlp.leftMargin = Ui.dp(this, 10);
-            actions.addView(trailer, tlp);
-        }
         favBtn = Ui.capsule(this, favoriteSaved ? "★ 已收藏" : "☆ 收藏");
         favBtn.setTag(new int[]{rowIdx, actionPos++, KIND_HERO, HERO_FAV});
         favBtn.setOnClickListener(v -> toggleFavorite());
@@ -2002,7 +2027,13 @@ public class TmdbDetailActivity extends TvActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 720)));
         if (!initialFocusDone) {
             initialFocusDone = true;
-            play.post(play::requestFocus);
+            final long keyAtBind = keySeq;
+            play.post(() -> {
+                if (keySeq != keyAtBind || userNavigated) return;
+                View cur = getCurrentFocus();
+                if (cur == null || !cur.isShown() || cur == backBtn)
+                    play.requestFocus();
+            });
         }
     }
 
@@ -2104,7 +2135,7 @@ public class TmdbDetailActivity extends TvActivity {
         hero2PlayBtn = new Button(this);
         hero2PlayBtn.setText("▶ 搜索播放");
         hero2PlayBtn.setAllCaps(false);
-        hero2PlayBtn.setTextSize(16);
+        hero2PlayBtn.setTextSize(Ui.sp(this, 16));
         hero2PlayBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         hero2PlayBtn.setGravity(Gravity.CENTER);
         hero2PlayBtn.setIncludeFontPadding(false);
@@ -2130,7 +2161,7 @@ public class TmdbDetailActivity extends TvActivity {
         hero2CycleBtn = new Button(this);
         hero2CycleBtn.setText("↻");
         hero2CycleBtn.setAllCaps(false);
-        hero2CycleBtn.setTextSize(18);
+        hero2CycleBtn.setTextSize(Ui.sp(this, 18));
         hero2CycleBtn.setGravity(Gravity.CENTER);
         hero2CycleBtn.setIncludeFontPadding(false);
         hero2CycleBtn.setPadding(0, 0, 0, 0);
@@ -2298,7 +2329,7 @@ public class TmdbDetailActivity extends TvActivity {
         Button b = new Button(this);
         b.setText(glyph);
         b.setAllCaps(false);
-        b.setTextSize(17);
+        b.setTextSize(Ui.sp(this, 17));
         b.setGravity(Gravity.CENTER);
         b.setIncludeFontPadding(false);
         b.setPadding(0, 0, 0, 0);
@@ -2347,7 +2378,7 @@ public class TmdbDetailActivity extends TvActivity {
     private View style2Ratings(int widthDp) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setGravity(Gravity.TOP); // 各格顶基线齐，不按高矮居中错位
         if ((ratings == null || ratings.length() == 0) && !detailLoaded) {
             row.setLayoutParams(new LinearLayout.LayoutParams(
                     Ui.dp(this, widthDp), ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -2402,14 +2433,14 @@ public class TmdbDetailActivity extends TvActivity {
             top.addView(score, slp);
             cell.addView(top);
             long votes = item.optLong("votes", -1);
-            if (votes >= 0) {
-                TextView voteTv = oneLine(fmt.format(votes)
-                        + (votes == 1 ? " vote" : " votes"), 9,
-                        Color.argb(184, 255, 255, 255), false);
-                LinearLayout.LayoutParams vtlp = wrapLp(2);
-                vtlp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
-                cell.addView(voteTv, vtlp);
-            }
+            // 票数缺失占位基线齐：没票数也占一行同字号空位，
+            // 同排各格等高、分数顶基线对齐。票数文案中文统一「x 票」。
+            TextView voteTv = oneLine(votes >= 0
+                    ? fmt.format(votes) + " 票" : " ", 9,
+                    Color.argb(184, 255, 255, 255), false);
+            LinearLayout.LayoutParams vtlp = wrapLp(2);
+            vtlp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
+            cell.addView(voteTv, vtlp);
             LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2495,8 +2526,9 @@ public class TmdbDetailActivity extends TvActivity {
             LinearLayout card = cardRoot(86, 12, rowIdx, i);
             FrameLayout box = new FrameLayout(this);
             box.setDuplicateParentStateEnabled(true);
+            clipRound(box, 12);
             box.setBackground(roundBg(Color.argb(20, 255, 255, 255),
-                    Color.argb(15, 255, 255, 255), 12));
+                    Color.argb(15, 255, 255, 255), Ui.cornerDp(12)));
             TextView initial = Ui.text(this,
                     p.name.length() >= 2 ? p.name.substring(0, 2) : p.name,
                     20, Color.rgb(138, 153, 168));
@@ -2509,7 +2541,7 @@ public class TmdbDetailActivity extends TvActivity {
                     Ui.dp(this, 86), Ui.dp(this, 116)));
             deferImage(avatar, p.avatar, Ui.dp(this, 86), Ui.dp(this, 116));
             View ring = new View(this);
-            ring.setBackground(Ui.posterFrame(this));
+            ring.setBackground(cardFrame(12));
             ring.setDuplicateParentStateEnabled(true);
             box.addView(ring, new FrameLayout.LayoutParams(
                     Ui.dp(this, 86), Ui.dp(this, 116)));
@@ -2519,7 +2551,8 @@ public class TmdbDetailActivity extends TvActivity {
                     Color.argb(242, 255, 255, 255), true), wrapLp(6));
             card.addView(oneLine(p.subtitle.isEmpty() ? " " : p.subtitle, 11,
                     Color.argb(140, 255, 255, 255), false), wrapLp(2));
-            card.addView(oneLine(castMember ? "演员" : p.role, 10.5f,
+            card.addView(oneLine(castMember ? "演员"
+                    : p.role.isEmpty() ? " " : p.role, 10.5f,
                     Color.argb(102, 255, 255, 255), false), wrapLp(0));
             card.setOnClickListener(v -> openPerson(p));
             cards.add(card);
@@ -2593,6 +2626,13 @@ public class TmdbDetailActivity extends TvActivity {
             lp.rightMargin = Ui.dp(this, 10);
             row.addView(chip, lp);
         }
+        if (row.getChildCount() > 0) {
+            View last = row.getChildAt(row.getChildCount() - 1);
+            LinearLayout.LayoutParams lp =
+                    (LinearLayout.LayoutParams) last.getLayoutParams();
+            lp.rightMargin = 0; // 末签右距清零
+            last.setLayoutParams(lp);
+        }
         LinearLayout.LayoutParams lp = wrapLp(0);
         lp.leftMargin = Ui.dp(this, GUTTER);
         lp.rightMargin = Ui.dp(this, GUTTER);
@@ -2622,7 +2662,7 @@ public class TmdbDetailActivity extends TvActivity {
             Button tab = new Button(this);
             tab.setText(labels[i]);
             tab.setAllCaps(false);
-            tab.setTextSize(12.5f);
+            tab.setTextSize(Ui.sp(this, 12.5f));
             tab.setGravity(Gravity.CENTER);
             tab.setIncludeFontPadding(false);
             tab.setPadding(Ui.dp(this, 14), Ui.dp(this, 4),
@@ -2679,8 +2719,9 @@ public class TmdbDetailActivity extends TvActivity {
             if (galleryTab == 2) {
                 FrameLayout box = new FrameLayout(this);
                 box.setDuplicateParentStateEnabled(true);
+                clipRound(box, 14);
                 box.setBackground(roundBg(Color.argb(18, 255, 255, 255),
-                        Color.argb(18, 255, 255, 255), 14));
+                        Color.argb(18, 255, 255, 255), Ui.cornerDp(14)));
                 ImageView img = new ImageView(this);
                 img.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
@@ -2689,7 +2730,7 @@ public class TmdbDetailActivity extends TvActivity {
                 box.addView(img, ilp);
                 deferImage(img, HeroArt.img(items.get(i), "w500"), Ui.dp(this, w - 32), Ui.dp(this, h - 32));
                 View ring = new View(this);
-                ring.setBackground(Ui.posterFrame(this));
+                ring.setBackground(cardFrame(14));
                 ring.setDuplicateParentStateEnabled(true);
                 box.addView(ring, new FrameLayout.LayoutParams(
                         Ui.dp(this, w), Ui.dp(this, h)));
@@ -2713,7 +2754,7 @@ public class TmdbDetailActivity extends TvActivity {
         if (studioId == 1024 || studioName.toLowerCase(Locale.ROOT)
                 .contains("prime video")
                 || studioName.toLowerCase(Locale.ROOT).contains("amazon")) {
-            TextView prime = oneLine("prime video", 19,
+            TextView prime = oneLine("亚马逊视频", 19,
                     Color.rgb(0, 168, 225), true);
             prime.setGravity(Gravity.CENTER);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -2766,19 +2807,21 @@ public class TmdbDetailActivity extends TvActivity {
             LinearLayout card = cardRoot(360, 20, rowIdx, i);
             card.addView(imageBox(360, 203,
                     w.backdrop.isEmpty() ? w.poster : w.backdrop, 12));
-            card.addView(oneLine(w.title, 15, Color.WHITE, true), wrapLp(10));
-            card.addView(oneLine(w.year, 12.5f,
+            card.addView(oneLine(w.title.isEmpty() ? " " : w.title, 15, Color.WHITE, true), wrapLp(10));
+            // 年份空占位同排等高
+            card.addView(oneLine(w.year.isEmpty() ? " " : w.year, 12.5f,
                     Color.argb(128, 255, 255, 255), false), wrapLp(2));
             int filled = (int) Math.round(w.vote / 2);
             StringBuilder stars = new StringBuilder();
             for (int s = 0; s < 5; s++) stars.append(s < filled ? "★" : "☆");
             card.addView(oneLine(stars + "  "
                     + (w.vote > 0 ? String.format(Locale.US, "%.1f", w.vote)
-                    : "N/A"), 12, Color.rgb(250, 204, 21), true), wrapLp(4));
-            TextView ov = Ui.text(this, w.overview.isEmpty()
-                    ? "点击查看该作品的完整 TMDB 详情、剧集与预告片。" : w.overview,
+                    : "暂无评分"), 12, Color.rgb(250, 204, 21), true), wrapLp(4));
+            // 空简介不塞假文案：空占位恒三行高，同排卡等高
+            TextView ov = Ui.text(this, w.overview,
                     12, Color.argb(140, 255, 255, 255));
             ov.setMaxLines(3);
+            ov.setMinLines(3);
             ov.setEllipsize(TextUtils.TruncateAt.END);
             ov.setLineSpacing(0, 18.24f / 12f);
             ov.setIncludeFontPadding(false);
@@ -2905,6 +2948,16 @@ public class TmdbDetailActivity extends TvActivity {
     }
 
     private RecyclerView horizontalRow(List<View> cards) {
+        // 末卡右距清零：行右内边距已是边距，不再叠一层卡距
+        if (cards != null && !cards.isEmpty()) {
+            View last = cards.get(cards.size() - 1);
+            if (last.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+                ViewGroup.MarginLayoutParams lp =
+                        (ViewGroup.MarginLayoutParams) last.getLayoutParams();
+                lp.rightMargin = 0;
+                last.setLayoutParams(lp);
+            }
+        }
         RecyclerView rv = new RecyclerView(this);
         rv.setLayoutManager(new LinearLayoutManager(this,
                 LinearLayoutManager.HORIZONTAL, false));
@@ -2976,14 +3029,17 @@ public class TmdbDetailActivity extends TvActivity {
     private FrameLayout imageBox(int wDp, int hDp, String url, float radiusDp) {
         FrameLayout box = new FrameLayout(this);
         box.setDuplicateParentStateEnabled(true);
+        // 容器统一真裁：后加的徽标/遮罩/底栏也一起裁，不露方角
+        clipRound(box, radiusDp);
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        img.setBackground(roundBg(Color.argb(15, 255, 255, 255), 0, radiusDp));
+        img.setBackground(roundBg(Color.argb(15, 255, 255, 255), 0,
+                Ui.cornerDp(radiusDp)));
         box.addView(img, new FrameLayout.LayoutParams(
                 Ui.dp(this, wDp), Ui.dp(this, hDp)));
         deferImage(img, url, Ui.dp(this, wDp), Ui.dp(this, hDp));
         View ring = new View(this);
-        ring.setBackground(Ui.posterFrame(this));
+        ring.setBackground(cardFrame(radiusDp));
         ring.setDuplicateParentStateEnabled(true);
         box.addView(ring, new FrameLayout.LayoutParams(
                 Ui.dp(this, wDp), Ui.dp(this, hDp)));
@@ -3002,7 +3058,7 @@ public class TmdbDetailActivity extends TvActivity {
                 Button chip = new Button(this);
                 chip.setText(s.name.isEmpty() ? "第 " + s.number + " 季" : s.name);
                 chip.setAllCaps(false);
-                chip.setTextSize(13);
+                chip.setTextSize(Ui.sp(this, 13));
                 chip.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
                 chip.setGravity(Gravity.CENTER);
                 chip.setIncludeFontPadding(false);
@@ -3078,15 +3134,15 @@ public class TmdbDetailActivity extends TvActivity {
             card.addView(oneLine(ep.name.isEmpty()
                     ? "第 " + ep.number + " 集" : ep.name, 14, Color.WHITE, true),
                     wrapLp(10));
-            if (!ep.overview.isEmpty()) {
-                TextView ov = Ui.text(this, ep.overview, 12,
-                        Color.argb(140, 255, 255, 255));
-                ov.setMaxLines(2);
-                ov.setEllipsize(TextUtils.TruncateAt.END);
-                ov.setLineSpacing(0, 17f / 12f);
-                ov.setIncludeFontPadding(false);
-                card.addView(ov, wrapLp(4));
-            }
+            // 空简介占位恒两行、不塞假文案，同排分集卡等高
+            TextView ov = Ui.text(this, ep.overview, 12,
+                    Color.argb(140, 255, 255, 255));
+            ov.setMaxLines(2);
+            ov.setMinLines(2);
+            ov.setEllipsize(TextUtils.TruncateAt.END);
+            ov.setLineSpacing(0, 17f / 12f);
+            ov.setIncludeFontPadding(false);
+            card.addView(ov, wrapLp(4));
             final int epSeason = selectedSeason;
             final int epNumber = ep.number;
             card.setOnClickListener(v -> openSearch(epSeason, epNumber));
@@ -3108,7 +3164,7 @@ public class TmdbDetailActivity extends TvActivity {
             Button seasonBtn = new Button(this);
             seasonBtn.setText(seasonLabel + "  ⌄");
             seasonBtn.setAllCaps(false);
-            seasonBtn.setTextSize(20);
+            seasonBtn.setTextSize(Ui.sp(this, 20));
             seasonBtn.setTypeface(Typeface.create("sans-serif-medium",
                     Typeface.NORMAL));
             seasonBtn.setGravity(Gravity.CENTER_VERTICAL);
@@ -3144,7 +3200,7 @@ public class TmdbDetailActivity extends TvActivity {
                 range.setText(first == last ? String.valueOf(first)
                         : first + "-" + last);
                 range.setAllCaps(false);
-                range.setTextSize(14);
+                range.setTextSize(Ui.sp(this, 14));
                 range.setGravity(Gravity.CENTER);
                 range.setIncludeFontPadding(false);
                 range.setPadding(Ui.dp(this, 12), Ui.dp(this, 4),
@@ -3202,10 +3258,11 @@ public class TmdbDetailActivity extends TvActivity {
                     selectedSeason, ep.number), 10, Color.WHITE, true));
             LinearLayout bottom = new LinearLayout(this);
             bottom.setOrientation(LinearLayout.HORIZONTAL);
-            bottom.addView(oneLine(ep.runtime > 0 ? ep.runtime + "分钟" : "",
+            bottom.addView(oneLine(ep.runtime > 0 ? ep.runtime + "分钟" : " ",
                     9, Color.WHITE, false), new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            bottom.addView(oneLine(ep.airDate, 9, Color.WHITE, false));
+            bottom.addView(oneLine(ep.airDate.isEmpty() ? " " : ep.airDate,
+                    9, Color.WHITE, false));
             info.addView(bottom);
             FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3277,60 +3334,6 @@ public class TmdbDetailActivity extends TvActivity {
         }
     }
 
-    /** 样式二预告卡照 A：288×162 圆角 16、标题底栏、时长签。 */
-    private void bindTrailers2(LinearLayout root, int rowIdx) {
-        s2Heading(root, "预告片", 28, trailers.size());
-        List<View> cards = new ArrayList<>();
-        for (int i = 0; i < trailers.size(); i++) {
-            Trailer tr = trailers.get(i);
-            LinearLayout card = cardRoot(288, 12, rowIdx, i);
-            FrameLayout box = imageBox(288, 162,
-                    "https://i.ytimg.com/vi/" + tr.key + "/hqdefault.jpg", 16);
-            View dim = new View(this);
-            dim.setBackgroundColor(Color.argb(51, 0, 0, 0));
-            box.addView(dim, new FrameLayout.LayoutParams(
-                    Ui.dp(this, 288), Ui.dp(this, 162)));
-            TextView play = Ui.text(this, "▶", 24, Color.WHITE);
-            play.setGravity(Gravity.CENTER);
-            play.setBackground(circleBg(Color.argb(89, 0, 0, 0),
-                    Color.argb(64, 255, 255, 255)));
-            FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                    Ui.dp(this, 48), Ui.dp(this, 48));
-            plp.gravity = Gravity.CENTER;
-            box.addView(play, plp);
-            LinearLayout bottom = new LinearLayout(this);
-            bottom.setOrientation(LinearLayout.HORIZONTAL);
-            bottom.setGravity(Gravity.BOTTOM);
-            bottom.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), Ui.dp(this, 10));
-            bottom.setBackground(new GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[]{Color.TRANSPARENT, Color.argb(217, 0, 0, 0)}));
-            bottom.addView(oneLine(tr.name.isEmpty() ? "预告片" : tr.name,
-                    12.5f, Color.WHITE, false), new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView badge = oneLine("YouTube", 10.5f,
-                    Color.argb(204, 255, 255, 255), false);
-            badge.setBackground(roundBg(Color.argb(115, 0, 0, 0), 0, 4));
-            badge.setPadding(Ui.dp(this, 6), Ui.dp(this, 2),
-                    Ui.dp(this, 6), Ui.dp(this, 2));
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.leftMargin = Ui.dp(this, 8);
-            bottom.addView(badge, blp);
-            FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56));
-            bottomLp.gravity = Gravity.BOTTOM;
-            box.addView(bottom, bottomLp);
-            card.addView(box);
-            card.setOnClickListener(v -> openTrailer(tr));
-            cards.add(card);
-        }
-        LinearLayout.LayoutParams lp = wrapLp(0);
-        lp.bottomMargin = Ui.dp(this, 4);
-        root.addView(s2Row(cards), lp);
-    }
-
     // ---- 演员 / 主创 ----
     private void bindPeople(LinearLayout root, int rowIdx, String heading,
                             List<Person> people) {
@@ -3342,6 +3345,8 @@ public class TmdbDetailActivity extends TvActivity {
             card.setGravity(Gravity.CENTER_HORIZONTAL);
             FrameLayout avatarBox = new FrameLayout(this);
             avatarBox.setDuplicateParentStateEnabled(true);
+            // 圆头像真裁圆（999=胶囊口径不随方正/圆润档变），框同为圆框
+            clipRound(avatarBox, 999);
             ImageView avatar = new ImageView(this);
             avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
             avatar.setBackground(circleBg(Color.rgb(38, 50, 56), 0));
@@ -3358,13 +3363,13 @@ public class TmdbDetailActivity extends TvActivity {
                         Ui.dp(this, 84), Ui.dp(this, 84)));
             }
             View ring = new View(this);
-            ring.setBackground(Ui.posterFrame(this));
+            ring.setBackground(cardFrame(999));
             ring.setDuplicateParentStateEnabled(true);
             avatarBox.addView(ring, new FrameLayout.LayoutParams(
                     Ui.dp(this, 84), Ui.dp(this, 84)));
             card.addView(avatarBox, new LinearLayout.LayoutParams(
                     Ui.dp(this, 84), Ui.dp(this, 84)));
-            TextView name = oneLine(p.name, 13, Color.WHITE, true);
+            TextView name = oneLine(p.name.isEmpty() ? " " : p.name, 13, Color.WHITE, true);
             name.setGravity(Gravity.CENTER);
             card.addView(name, wrapLp(9));
             TextView role = oneLine(p.role.isEmpty() ? " " : p.role, 11.5f,
@@ -3388,48 +3393,14 @@ public class TmdbDetailActivity extends TvActivity {
             card.addView(oneLine(s.name.isEmpty()
                     ? "第 " + s.number + " 季" : s.name, 13, Color.WHITE, true),
                     wrapLp(8));
-            if (s.episodeCount > 0)
-                card.addView(oneLine(s.episodeCount + " 集", 11.5f,
-                        Color.argb(128, 255, 255, 255), false), wrapLp(2));
+            // 集数空占位同排等高
+            card.addView(oneLine(s.episodeCount > 0
+                    ? s.episodeCount + " 集" : " ", 11.5f,
+                    Color.argb(128, 255, 255, 255), false), wrapLp(2));
             card.setOnClickListener(v -> loadSeason(s.number, true));
             cards.add(card);
         }
         root.addView(horizontalRow(cards));
-    }
-
-    // ---- 预告片 ----
-    private void bindTrailers(LinearLayout root, int rowIdx) {
-        if (style2) { bindTrailers2(root, rowIdx); return; }
-        shelfTitle(root, "预告片");
-        List<View> cards = new ArrayList<>();
-        for (int i = 0; i < trailers.size(); i++) {
-            Trailer tr = trailers.get(i);
-            LinearLayout card = cardRoot(240, 14, rowIdx, i);
-            FrameLayout box = imageBox(240, 135,
-                    "https://i.ytimg.com/vi/" + tr.key + "/hqdefault.jpg", 12);
-            TextView play = Ui.text(this, "▶", 26, Color.WHITE);
-            play.setGravity(Gravity.CENTER);
-            play.setBackground(circleBg(Color.argb(122, 0, 0, 0), 0));
-            FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                    Ui.dp(this, 48), Ui.dp(this, 48));
-            plp.gravity = Gravity.CENTER;
-            box.addView(play, plp);
-            card.addView(box);
-            card.addView(oneLine(tr.name, 13, Color.WHITE, false), wrapLp(8));
-            card.setOnClickListener(v -> openTrailer(tr));
-            cards.add(card);
-        }
-        root.addView(horizontalRow(cards));
-    }
-
-    private void openTrailer(Trailer tr) {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW,
-                    Uri.parse("https://www.youtube.com/watch?v=" + tr.key)));
-        } catch (Throwable e) {
-            Toast.makeText(this, "电视上没有可打开预告片的应用",
-                    Toast.LENGTH_SHORT).show();
-        }
     }
 
     // ---- 剧照 ----
@@ -3455,10 +3426,10 @@ public class TmdbDetailActivity extends TvActivity {
             Work w = works.get(i);
             LinearLayout card = cardRoot(136, 16, rowIdx, i);
             card.addView(imageBox(136, 204, w.poster, 10));
-            card.addView(oneLine(w.title, 13, Color.WHITE, true), wrapLp(8));
-            if (!w.year.isEmpty())
-                card.addView(oneLine(w.year, 11.5f,
-                        Color.argb(128, 255, 255, 255), false), wrapLp(2));
+            card.addView(oneLine(w.title.isEmpty() ? " " : w.title, 13, Color.WHITE, true), wrapLp(8));
+            // 年份空占位同排等高
+            card.addView(oneLine(w.year.isEmpty() ? " " : w.year, 11.5f,
+                    Color.argb(128, 255, 255, 255), false), wrapLp(2));
             card.setOnClickListener(v -> openWork(w));
             cards.add(card);
         }
@@ -3683,7 +3654,7 @@ public class TmdbDetailActivity extends TvActivity {
         editQuery.setText(title.isEmpty() ? seedTitle : title);
         editQuery.setHint("输入影视名称搜索...");
         editQuery.setSingleLine(true);
-        editQuery.setTextSize(15);
+        editQuery.setTextSize(Ui.sp(this, 15));
         editQuery.setTextColor(Color.WHITE);
         editQuery.setHintTextColor(Color.argb(140, 255, 255, 255));
         editQuery.setBackground(roundBg(Color.argb(33, 255, 255, 255), 0, 12));
@@ -3826,7 +3797,8 @@ public class TmdbDetailActivity extends TvActivity {
             row.setBackground(bg);
             ImageView posterIv = new ImageView(this);
             posterIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            posterIv.setBackground(roundBg(Ui.PANEL, 0, 8));
+            clipRound(posterIv, 8);
+            posterIv.setBackground(roundBg(Ui.PANEL, 0, Ui.cornerDp(8)));
             Ui.loadDirectImage(this, posterIv, HeroArt.img(o.optString("poster_path", ""), "w185"), Ui.dp(this, 50), Ui.dp(this, 75), null);
             row.addView(posterIv, new LinearLayout.LayoutParams(
                     Ui.dp(this, 50), Ui.dp(this, 75)));
@@ -3983,9 +3955,10 @@ public class TmdbDetailActivity extends TvActivity {
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         FrameLayout avatarBox = new FrameLayout(this);
+        clipRound(avatarBox, 16);
         ImageView avatar = new ImageView(this);
         avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        avatar.setBackground(roundBg(Ui.PANEL, 0, 16));
+        avatar.setBackground(roundBg(Ui.PANEL, 0, Ui.cornerDp(16)));
         avatarBox.addView(avatar, new FrameLayout.LayoutParams(
                 Ui.dp(this, 160), Ui.dp(this, 200)));
         String profile = HeroArt.img(d.optString("profile_path", ""), "w342");
@@ -4350,13 +4323,59 @@ public class TmdbDetailActivity extends TvActivity {
         return null;
     }
 
+    private void collectTagged(View root, int kind, List<View> out) {
+        if (root.getTag() instanceof int[] && root.isFocusable()
+                && root.getVisibility() == View.VISIBLE) {
+            int[] t = (int[]) root.getTag();
+            if (t.length > 2 && t[2] == kind) out.add(root);
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) root;
+            for (int i = 0; i < g.getChildCount(); i++)
+                collectTagged(g.getChildAt(i), kind, out);
+        }
+    }
+
+    private static int centerXOnScreen(View v) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return loc[0] + v.getWidth() / 2;
+    }
+
+    /** 上下换行按当前焦点中心 x 找目标行最近的卡（不按序号硬对位：
+     *  卡宽不同/横滚偏移时序号对位会斜跳）。目标行还没绑定就退序号落焦。 */
+    private void focusRowByCenterX(View cur, int targetRow, int kind,
+                                   int fallbackPos) {
+        final int cx = cur == null ? -1 : centerXOnScreen(cur);
+        list.scrollToPosition(targetRow);
+        list.post(() -> {
+            RecyclerView.ViewHolder h =
+                    list.findViewHolderForAdapterPosition(targetRow);
+            if (h != null && cx >= 0) {
+                List<View> cands = new ArrayList<>();
+                collectTagged(h.itemView, kind, cands);
+                View best = null;
+                int bestDiff = Integer.MAX_VALUE;
+                for (View c : cands) {
+                    if (c.getWidth() <= 0) continue;
+                    int diff = Math.abs(centerXOnScreen(c) - cx);
+                    if (diff < bestDiff) { bestDiff = diff; best = c; }
+                }
+                if (best != null) {
+                    if (best != getCurrentFocus()) best.requestFocus();
+                    return;
+                }
+            }
+            focusTag(new int[]{targetRow, fallbackPos, kind}, true);
+        });
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        noteUserKey(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
-            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN
-                    || code == KeyEvent.KEYCODE_DPAD_LEFT
-                    || code == KeyEvent.KEYCODE_DPAD_RIGHT) userNavigated = true;
+            userNavigated = true; // 36：任意按键后不再自动抢回播放钮
             if (overlay.getVisibility() == View.VISIBLE) {
                 if (code == KeyEvent.KEYCODE_BACK) { closeOverlay(); return true; }
                 if (lightboxTab >= 0) {
@@ -4409,22 +4428,8 @@ public class TmdbDetailActivity extends TvActivity {
             }
             View cur = getCurrentFocus();
             if (cur == backBtn) {
-                if (code == KeyEvent.KEYCODE_DPAD_RIGHT && trailerBtn != null
-                        && trailerBtn.getVisibility() == View.VISIBLE) {
-                    trailerBtn.requestFocus(); return true;
-                }
                 if (code == KeyEvent.KEYCODE_DPAD_DOWN
                         || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                    focusTag(new int[]{0, heroPlayPos, KIND_HERO}, true);
-                    return true;
-                }
-                return super.dispatchKeyEvent(event);
-            }
-            if (trailerBtn != null && cur == trailerBtn) {
-                if (code == KeyEvent.KEYCODE_DPAD_LEFT) {
-                    backBtn.requestFocus(); return true;
-                }
-                if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
                     focusTag(new int[]{0, heroPlayPos, KIND_HERO}, true);
                     return true;
                 }
@@ -4470,8 +4475,11 @@ public class TmdbDetailActivity extends TvActivity {
                             boolean prevHero = rows.get(prev).type == ROW_HERO;
                             int p = prevHero ? heroPlayPosition()
                                     : Math.min(pos, Math.max(0, rows.get(prev).count - 1));
-                            int k = prevHero ? KIND_HERO : KIND_CARD;
-                            focusTag(new int[]{prev, p, k}, true);
+                            if (prevHero) {
+                                focusTag(new int[]{prev, p, KIND_HERO}, true);
+                            } else {
+                                focusRowByCenterX(cur, prev, KIND_CARD, p);
+                            }
                         }
                         return true;
                     }
@@ -4483,7 +4491,17 @@ public class TmdbDetailActivity extends TvActivity {
                             return true;
                         }
                         if (kind == KIND_CHIP) {
-                            focusTag(new int[]{rowIdx, 0, KIND_CARD}, true);
+                            // 芯片下键落该段首卡：样式二范围芯片每段10集，
+                            // 季钮/相册签/经典季签落首卡。
+                            int first = 0;
+                            if (style2 && row.type == ROW_EPISODES) {
+                                int seg = pos - (seasons.size() > 1 ? 1 : 0);
+                                List<Episode> eps =
+                                        seasonEpisodes.get(selectedSeason);
+                                if (seg > 0 && eps != null && !eps.isEmpty())
+                                    first = Math.min(seg * 10, eps.size() - 1);
+                            }
+                            focusTag(new int[]{rowIdx, first, KIND_CARD}, true);
                             return true;
                         }
                         int next = nextFocusableRow(rowIdx, 1);
@@ -4494,7 +4512,7 @@ public class TmdbDetailActivity extends TvActivity {
                             } else {
                                 int p = Math.min(pos,
                                         Math.max(0, nr.count - 1));
-                                focusTag(new int[]{next, p, KIND_CARD}, true);
+                                focusRowByCenterX(cur, next, KIND_CARD, p);
                             }
                         }
                         return true;
