@@ -2,7 +2,6 @@ package com.feiplay.nativeui;
 
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
@@ -26,7 +25,6 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.bumptech.glide.Glide;
-import com.github.catvod.crawler.JsLoader;
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.bean.AbsXml;
 import com.github.tvbox.osc.bean.Movie;
@@ -34,7 +32,6 @@ import com.github.tvbox.osc.bean.SourceBean;
 import com.github.tvbox.osc.util.HawkConfig;
 import com.github.tvbox.osc.util.HistoryHelper;
 import com.github.tvbox.osc.viewmodel.SourceViewModel;
-import com.lzy.okgo.OkGo;
 import com.orhanobut.hawk.Hawk;
 
 import org.json.JSONArray;
@@ -57,6 +54,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -80,8 +78,21 @@ public class SearchActivity extends TvActivity {
     private static final String ONLY_DEFAULT_KEY = "mobile_search_only_default";
     private static final int RESULT_COLS = 4;
     private static final int HOT_COLS = 4;
-    private static final int BATCH = 12;
-    private static final long ADVANCE_MS = 1200;
+    // 32 位轻量档搜索并发降档：首批 6 源、让位 2.5 秒（64 位不变）
+    private static final int BATCH = Ui.lite32() ? 6 : 12;
+    private static final long ADVANCE_MS = Ui.lite32() ? 2500 : 1200;
+    // 爬虫总量封顶：取消后阻塞中的爬虫不清退，旧池退役+新池开跑
+    // 会让并发爬虫堆到两三个池的量（14：64 位旧版无封顶，反复
+    // 取消重搜僵尸线程无限堆）。全局信号量封真正在跑爬虫的总数：
+    // 32 位 10（单池上限 8，取消重搜至少还能新起 2 个）；64 位
+    // 池上限+6（SDK35 池 24→总量 30，僵尸占满旧池新搜仍能起
+    // 一批，僵尸退一个补一个）。等名额的任务被取消/作废就放弃。
+    // 静态量跨搜索页实例也封得住。预热 30 源不走提交路径，不动。
+    private static final Semaphore SEARCH_PERMITS =
+            new Semaphore(Ui.lite32() ? 10
+                    : Math.max(android.os.Build.VERSION.SDK_INT >= 35 ? 24
+                            : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12,
+                            12 + 6) + 6);
     private static final long SITE_TIMEOUT_MS = 20000;
     private static final long SITE_HARD_MS = 60000;
     private static final String DESKTOP_UA =
@@ -125,7 +136,9 @@ public class SearchActivity extends TvActivity {
     }
     private class SearchTask {
         final String key, name, word; final int gen;
-        SourceViewModel vm; Observer<AbsXml> observer; boolean done;
+        SourceViewModel vm; Observer<AbsXml> observer;
+        // volatile：32 位等信号量的池线程要及时看见主线程的作废标记
+        volatile boolean done;
         volatile long execStartMs = 0; // 真正开始跑爬虫的时刻，硬截止从这里算
         long submitMs = 0;
         SearchTask(String k, String n, String w, int g) { key = k; name = n; word = w; gen = g; }
@@ -136,6 +149,12 @@ public class SearchActivity extends TvActivity {
     private String keyword = "";
     private Button lastKeyBtn;
     private View lastFocusView; // 焦点被刷新回收丢了时按方向键恢复到这里
+    private int userKeySeq; // 用户按键序号（每次 ACTION_DOWN +1）
+    // 开搜落「全部」的武装快照：落焦前序号变了=用户已按键，不抢已移走的焦点；
+    // 接口加载完自动重搜沿用首次快照（carry），不重置成重搜时刻。
+    private int searchFocusArmSeq = -1;
+    private View searchFocusArmView;
+    private boolean carrySearchFocusArm;
     private final List<List<Button>> keyBtns = new ArrayList<>();
     private Button filterBtn;
     private final List<Button> topBtns = new ArrayList<>();
@@ -173,7 +192,13 @@ public class SearchActivity extends TvActivity {
     private String hotGroupKey = "";
     private List<HotGroup> hotGroups = new ArrayList<>();
     private final Map<Integer, List<HotGroup>> hotCache = new HashMap<>();
-    private int hotGen = 0;
+    private final Map<Integer, Long> hotCacheAt = new HashMap<>();
+    private volatile int hotGen = 0; // 热搜后台线程读它判过期
+    // 在飞热搜请求登记：超时/切分类/离开页面真取消，不后台空跑
+    private final List<okhttp3.Call> hotCalls =
+            Collections.synchronizedList(new ArrayList<>());
+    private final List<HttpURLConnection> hotConns =
+            Collections.synchronizedList(new ArrayList<>());
 
     private RecyclerView railList;
     private RailAdapter railAdapter;
@@ -187,7 +212,7 @@ public class SearchActivity extends TvActivity {
     private int orderCounter = 0;
     private List<ResultItem> aggregated = new ArrayList<>();
     private boolean searching = false;
-    private int searchGen = 0;
+    private volatile int searchGen = 0; // 池线程判旧代次，见 SearchTask.done
     private final Set<String> pendingKeys = Collections.synchronizedSet(new HashSet<>());
     private final ArrayDeque<SearchTask> waiting = new ArrayDeque<>();
     private final Set<String> startedKeys = new HashSet<>();
@@ -211,11 +236,54 @@ public class SearchActivity extends TvActivity {
     private final Map<String, String> searchNames = new HashMap<>();
 
     private boolean warmScheduled = false;
+    private String warmFingerprint = "";
+    // 64：已预热接口指纹登记（进程内，封顶 4 个淘汰最旧）——同接口
+    // 只预热一轮，不反复调 core 预热堆爬虫缓存；切走再切回且已被
+    // 淘汰的才允许再预热。32 位不走这套，行为不变。
+    private static final java.util.LinkedHashMap<String, Boolean> WARMED_IFACES =
+            new java.util.LinkedHashMap<String, Boolean>(8, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        java.util.Map.Entry<String, Boolean> e) {
+                    return size() > 4;
+                }
+            };
+
+    /** 当前接口指纹：首页站源 + 站源数 + 站源 key 散列。 */
+    private String ifaceFingerprint() {
+        try {
+            SourceBean home = ApiConfig.get().getHomeSourceBean();
+            StringBuilder sb = new StringBuilder();
+            sb.append(home == null ? "" : home.getKey()).append('|');
+            List<SourceBean> list = ApiConfig.get().getSourceBeanList();
+            sb.append(list == null ? 0 : list.size()).append('|');
+            int hash = 0;
+            if (list != null) for (SourceBean b : list)
+                if (b != null && b.getKey() != null)
+                    hash = hash * 31 + b.getKey().hashCode();
+            return sb.append(hash).toString();
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
     private final Runnable warmRunnable = () -> {
         warmScheduled = false;
         // 预热 30 源与搜索抢同一把 loader 锁（JsLoader synchronized）：
         // 搜索进行中绝不预热，首次搜索先按搜索顺序自己冷启动。
         if (searching || isFinishing() || isDestroyed()) return;
+        if (!Ui.lite32()) {
+            // 64：排队期间切了接口，旧预热作废不跑（不给旧接口
+            // 爬虫占缓存/抢锁），按新接口空闲时重新排一轮。
+            String now = ifaceFingerprint();
+            if (!now.isEmpty() && !now.equals(warmFingerprint)) {
+                scheduleWarm(6_000);
+                return;
+            }
+            synchronized (WARMED_IFACES) {
+                if (WARMED_IFACES.containsKey(now)) return; // 同接口已预热
+                WARMED_IFACES.put(now, Boolean.TRUE);
+            }
+        }
         try { ApiConfig.get().warmSearchSpiders(); } catch (Throwable ignored) {}
     };
     private int railPendingPos = -1;
@@ -270,6 +338,7 @@ public class SearchActivity extends TvActivity {
     private void scheduleWarm(long delayMs) {
         if (warmScheduled) return;
         warmScheduled = true;
+        warmFingerprint = Ui.lite32() ? "" : ifaceFingerprint();
         main.postDelayed(warmRunnable, delayMs);
     }
 
@@ -294,14 +363,30 @@ public class SearchActivity extends TvActivity {
                 }
             }
             final int target = Math.min(pos, posterAdapter.getItemCount() - 1);
-            resultGrid.post(() -> Ui.focusGridItem(resultGrid, target));
+            final int keyAtResume = userKeySeq;
+            resultGrid.post(() -> {
+                // 30：回前台这帧用户已按键移焦就不延迟抢回旧海报
+                if (userKeySeq != keyAtResume) return;
+                View cur = getCurrentFocus();
+                if (cur != null && cur.isShown() && cur.isFocusable()
+                        && cur != resultGrid) return;
+                Ui.focusGridItem(resultGrid, target);
+            });
         }
+        // 离开时取消了在飞热搜：回来热搜区还空着就重新拉，不停在「加载中」
+        if (trendingView != null
+                && trendingView.getVisibility() == View.VISIBLE
+                && hotGroups.isEmpty()) loadTrending(false);
     }
 
     @Override
     protected void onPause() {
         // 离开搜索页（进详情等）暂停未搜完的源，回来续搜；真退出走 onDestroy 全取消
         if (!isFinishing()) pauseSearch();
+        // 33：联想/热搜离开就取消在飞请求，不后台空跑（回来重新拉）
+        hideSuggest();
+        hotGen++;
+        cancelHotCalls();
         super.onPause();
     }
 
@@ -359,6 +444,7 @@ public class SearchActivity extends TvActivity {
         suggestGen++;
         cancelSuggestCalls();
         hotGen++;
+        cancelHotCalls();
         super.onDestroy();
     }
 
@@ -888,10 +974,12 @@ public class SearchActivity extends TvActivity {
             LinkedHashSet<String> merged = new LinkedHashSet<>();
             Thread t1 = new Thread(() -> {
                 List<String> r = fetchIqiyiSuggest(word, gen);
+                if (gen != suggestGen) return; // 过期结果不写回
                 synchronized (merged) { merged.addAll(r); }
             });
             Thread t2 = new Thread(() -> {
                 List<String> r = fetchTencentSuggest(word, gen);
+                if (gen != suggestGen) return;
                 synchronized (merged) { merged.addAll(r); }
             });
             t1.start(); t2.start();
@@ -901,8 +989,15 @@ public class SearchActivity extends TvActivity {
                 t1.join(6000);
                 long left = deadline - System.currentTimeMillis();
                 if (left > 0) t2.join(left);
-            } catch (InterruptedException ignored) {}
-            List<String> out = new ArrayList<>(merged);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            // 33：超时还没回来的子线程真取消其在飞 Call，不让它
+            // 后台继续跑、回来再往 merged 里塞（旧版超时后 merged
+            // 被后台改、new ArrayList(merged) 还没加锁可能抛/串集）。
+            if (t1.isAlive() || t2.isAlive()) cancelSuggestCalls();
+            List<String> out;
+            synchronized (merged) { out = new ArrayList<>(merged); }
             if (out.size() > 15) out = out.subList(0, 15);
             final List<String> result = out;
             main.post(() -> {
@@ -1008,22 +1103,48 @@ public class SearchActivity extends TvActivity {
         }
     }
 
+    private void cancelHotCalls() {
+        List<okhttp3.Call> calls;
+        synchronized (hotCalls) {
+            calls = new ArrayList<>(hotCalls);
+            hotCalls.clear();
+        }
+        for (okhttp3.Call c : calls) {
+            try { c.cancel(); } catch (Throwable ignored) {}
+        }
+        List<HttpURLConnection> conns;
+        synchronized (hotConns) {
+            conns = new ArrayList<>(hotConns);
+            hotConns.clear();
+        }
+        for (HttpURLConnection c : conns) {
+            try { c.disconnect(); } catch (Throwable ignored) {}
+        }
+    }
+
     private void loadTrending(boolean force) {
         refreshHotCatBtns();
         final int cat = hotCat;
         final int gen = ++hotGen;
+        cancelHotCalls(); // 切分类/刷新：上一轮在飞热搜真取消
         List<HotGroup> cached = force ? null : hotCache.get(cat);
-        if (cached != null && !cached.isEmpty()) {
+        Long cachedAt = hotCacheAt.get(cat);
+        // 33：热榜缓存 30 分钟过期，旧版无时间戳、旧榜能用一整天
+        if (cached != null && !cached.isEmpty() && cachedAt != null
+                && System.currentTimeMillis() - cachedAt < 30 * 60 * 1000L) {
             applyTrending(cached);
             return;
         }
         hotStatusTv.setText("热搜加载中…");
         hotStatusTv.setVisibility(View.VISIBLE);
         new Thread(() -> {
-            List<HotGroup> groups = fetchTrending(cat);
+            List<HotGroup> groups = fetchTrending(cat, gen);
             main.post(() -> {
                 if (gen != hotGen || cat != hotCat) return;
-                if (!groups.isEmpty()) hotCache.put(cat, groups);
+                if (!groups.isEmpty()) {
+                    hotCache.put(cat, groups);
+                    hotCacheAt.put(cat, System.currentTimeMillis());
+                }
                 applyTrending(groups);
             });
         }, "search-trending").start();
@@ -1068,26 +1189,46 @@ public class SearchActivity extends TvActivity {
     /** 热榜照现版三源：komect/豆瓣/夸克 → 榜单A/B/C，每榜取 60。
      *  三源并发拉（旧版串行，每源连接+读各 5 秒超时，最坏拖 ~30 秒
      *  才出榜）；结果仍按 A/B/C 顺序组装，总截止 12 秒。 */
-    private List<HotGroup> fetchTrending(int cat) {
+    private List<HotGroup> fetchTrending(int cat, int gen) {
         @SuppressWarnings("unchecked")
         List<HotItem>[] parts = new List[3];
         Thread[] ts = new Thread[3];
-        ts[0] = new Thread(() -> parts[0] = fetchKomect(cat), "hot-komect");
-        ts[1] = new Thread(() -> parts[1] = fetchDouban(cat), "hot-douban");
-        ts[2] = new Thread(() -> parts[2] = fetchQuark(cat), "hot-quark");
+        // 33：子线程写回前校验代次，超时/切分类后的迟到结果不进集；
+        // parts 读写同锁，旧版无同步、超时后后台还在写 parts[]。
+        ts[0] = new Thread(() -> {
+            List<HotItem> r = fetchKomect(cat);
+            if (gen == hotGen) synchronized (parts) { parts[0] = r; }
+        }, "hot-komect");
+        ts[1] = new Thread(() -> {
+            List<HotItem> r = fetchDouban(cat);
+            if (gen == hotGen) synchronized (parts) { parts[1] = r; }
+        }, "hot-douban");
+        ts[2] = new Thread(() -> {
+            List<HotItem> r = fetchQuark(cat);
+            if (gen == hotGen) synchronized (parts) { parts[2] = r; }
+        }, "hot-quark");
         for (Thread t : ts) t.start();
         long deadline = System.currentTimeMillis() + 12000;
         for (Thread t : ts) {
             long left = deadline - System.currentTimeMillis();
             if (left <= 0) break;
-            try { t.join(left); } catch (InterruptedException ignored) { break; }
+            try { t.join(left); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
+        boolean anyAlive = false;
+        for (Thread t : ts) if (t.isAlive()) anyAlive = true;
+        if (anyAlive || gen != hotGen) cancelHotCalls(); // 超时真取消在飞请求
         List<HotGroup> out = new ArrayList<>();
         String[] keys = {"alpha", "beta", "gamma"};
         String[] labels = {"榜单A", "榜单B", "榜单C"};
-        for (int i = 0; i < 3; i++) {
-            if (parts[i] != null && !parts[i].isEmpty()) {
-                out.add(new HotGroup(keys[i], labels[i], cap60(parts[i])));
+        synchronized (parts) {
+            for (int i = 0; i < 3; i++) {
+                if (parts[i] != null && !parts[i].isEmpty()) {
+                    out.add(new HotGroup(keys[i], labels[i], cap60(parts[i])));
+                }
             }
         }
         return out;
@@ -1132,7 +1273,7 @@ public class SearchActivity extends TvActivity {
             headers.put("channelId", "H5");
             JSONObject json = httpPostJson(
                     "https://msi.nsoap.komect.com/msi/cbiz/dp/contentInfo/homePage/list",
-                    body.toString(), headers);
+                    body.toString(), headers, hotConns);
             if (json == null || json.optInt("recode", 0) != 1) return out;
             JSONArray items = json.optJSONObject("data") == null ? null
                     : json.optJSONObject("data").optJSONArray("items");
@@ -1171,7 +1312,8 @@ public class SearchActivity extends TvActivity {
             headers.put("Referer", "https://movie.douban.com");
             JSONObject json = httpGetJson(
                     "https://m.douban.com/rexxar/api/v2/subject_collection/" + type
-                            + "/items?start=0&count=20", headers, DESKTOP_UA);
+                            + "/items?start=0&count=20", headers, DESKTOP_UA,
+                    hotCalls, -1);
             if (json == null) return out;
             JSONArray items = json.optJSONArray("subject_collection_items");
             if (items == null) return out;
@@ -1217,7 +1359,8 @@ public class SearchActivity extends TvActivity {
                     + "&fi_area=" + urlEncode("全部")
                     + "&fi_year=" + urlEncode("全部")
                     + "&second_tag=true&_=" + System.currentTimeMillis();
-            JSONObject json = httpGetJson("https://quark.sm.cn/api/rest?" + query, null, null);
+            JSONObject json = httpGetJson("https://quark.sm.cn/api/rest?" + query,
+                    null, null, hotCalls, -1);
             if (json == null) return out;
             JSONArray items = json.optJSONArray("item");
             if (items == null) return out;
@@ -1277,10 +1420,25 @@ public class SearchActivity extends TvActivity {
     }
 
     private void doSearch(String wordRaw) {
+        boolean carryArm = carrySearchFocusArm;
+        carrySearchFocusArm = false;
         String word = wordRaw == null ? "" : wordRaw.trim();
         if (word.isEmpty()) {
             statusTv.setText("先输入片名首字母或关键词，再按「搜索」。");
             return;
+        }
+        // 落「全部」前先武装快照（须在隐藏联想/热搜前记原焦点）：
+        // 触发搜索的那次按键已在 dispatchKeyEvent 里计数，不算开搜后按键。
+        final int armSeq;
+        final View armView;
+        if (carryArm) {
+            armSeq = searchFocusArmSeq;
+            armView = searchFocusArmView;
+        } else {
+            armSeq = userKeySeq;
+            armView = getCurrentFocus();
+            searchFocusArmSeq = armSeq;
+            searchFocusArmView = armView;
         }
         hideSuggest();
         cancelWarm();
@@ -1339,9 +1497,18 @@ public class SearchActivity extends TvActivity {
         railAdapter.notifyDataSetChanged();
         // 出结果焦点落「全部」：开搜即定来源栏第一项，不等全部搜完，
         // 也不让隐藏联想/键盘后系统把焦点丢给顶栏「返回」。
+        // 但开搜后用户已按键、或焦点已从原处移走（原焦点还显示着，
+        // 不是被隐藏联想/热搜挤走的系统落点），就不抢已移走的焦点。
         railList.post(() -> {
-            if (gen == searchGen && resultsView.getVisibility() == View.VISIBLE)
-                Ui.focusGridItem(railList, 0);
+            if (gen != searchGen || resultsView.getVisibility() != View.VISIBLE) return;
+            View now = getCurrentFocus();
+            // 焦点已为空（被重置回收）时落「全部」是恢复，不算抢
+            if (now != null && userKeySeq != armSeq) return;
+            if (now != null && armView != null && now != armView
+                    && armView.isShown() && armView.isAttachedToWindow()) return;
+            // 守卫贯穿落焦重试全程：重试期间按键移走焦点立刻放弃，不抢回
+            Ui.focusGridItemGuarded(railList, 0,
+                    () -> gen == searchGen && userKeySeq == armSeq);
         });
         posterAdapter.setItems(aggregated);
         emptyTv.setText("正在搜索「" + word + "」…");
@@ -1354,7 +1521,14 @@ public class SearchActivity extends TvActivity {
             emptyTv.setText("正在加载接口站源…");
             new Thread(() -> ApiConfig.get().loadConfig(true, new ApiConfig.LoadConfigCallback() {
                 @Override public void success() {
-                    main.post(() -> { if (!isFinishing()) doSearch(word); });
+                    // 自动重搜沿用首次开搜的落焦快照：加载期间用户已按键/
+                    // 移走焦点，重搜落「全部」时同样不抢。
+                    main.post(() -> {
+                        if (!isFinishing()) {
+                            carrySearchFocusArm = true;
+                            doSearch(word);
+                        }
+                    });
                 }
                 @Override public void error(String msg) {
                     main.post(() -> {
@@ -1400,6 +1574,7 @@ public class SearchActivity extends TvActivity {
     }
 
     private int searchPoolMax() {
+        if (Ui.lite32()) return BATCH + 2; // 轻量档池上限 8
         int bySdk = android.os.Build.VERSION.SDK_INT >= 35 ? 24
                 : android.os.Build.VERSION.SDK_INT >= 30 ? 18 : 12;
         // 至少 BATCH+6：旧 SDK 上限 12=BATCH，慢源占满后 1.2 秒让位
@@ -1410,7 +1585,10 @@ public class SearchActivity extends TvActivity {
     private void ensureSearchRuntime() {
         if (searchExecutor == null || searchExecutor.isShutdown()) {
             int max = searchPoolMax();
-            searchExecutor = new ThreadPoolExecutor(0, max, 30, TimeUnit.SECONDS,
+            // 32 位空闲线程 5 秒清退（64 位 30 秒不变），取消后
+            // 没活的池线程不常驻占栈。
+            searchExecutor = new ThreadPoolExecutor(0, max,
+                    Ui.lite32() ? 5 : 30, TimeUnit.SECONDS,
                     new SynchronousQueue<>(), r -> {
                         Thread t = new Thread(r, "native-search");
                         t.setDaemon(true);
@@ -1454,14 +1632,20 @@ public class SearchActivity extends TvActivity {
                 if (ex.getActiveCount() == 0) it.remove();
                 else retiredActive += ex.getActiveCount();
             }
-            if (retiredActive < searchPoolMax()) {
+            // 退役门槛：退役僵尸已有一定量就不再退役开新池，沿用
+            // 现池等僵尸退（总量另有信号量封顶）；32 位 4 个、
+            // 64 位半个池量（旧版一个池量，退役+现池可堆到两倍）。
+            if (retiredActive < (Ui.lite32() ? 4 : searchPoolMax() / 2)) {
                 retiredSearchExecutors.add(searchExecutor);
                 searchExecutor.shutdownNow();
                 searchExecutor = null; // ensureSearchRuntime 建新池
             }
         }
-        try { OkGo.getInstance().cancelTag("detail_fallback_search"); } catch (Throwable ignored) {}
-        try { JsLoader.stopSearch(); } catch (Throwable ignored) {}
+        // 13：绝不在这里全局 cancelTag/stopSearch——详情换源与搜索
+        // 共用同一 tag、stopSearch 遍历全部爬虫，搜索取消/暂停会把
+        // 详情正在换的源一起掐死。本页靠 gen 作废+观察者摘除+任务
+        // done 丢弃迟到结果；阻塞中的爬虫在退役池里自生自灭，
+        // 总量由信号量封顶（14），不再误伤别页。
     }
 
     private void detachTask(SearchTask task) {
@@ -1505,13 +1689,28 @@ public class SearchActivity extends TvActivity {
         ensureSearchRuntime();
         try {
             searchExecutor.execute(() -> {
-                task.execStartMs = System.currentTimeMillis();
+                boolean permit = false;
                 try {
+                    {
+                        // 等总量名额：1 秒一查，取消/作废/换代就放弃
+                        // 不跑旧词；池 shutdownNow 中断也直接退。
+                        while (!SEARCH_PERMITS.tryAcquire(
+                                1, TimeUnit.SECONDS)) {
+                            if (task.done || task.gen != searchGen) return;
+                        }
+                        permit = true;
+                        if (task.done || task.gen != searchGen) return;
+                    }
+                    task.execStartMs = System.currentTimeMillis();
                     task.vm.getDetailFallbackSearch(task.key, task.word,
                             String.valueOf(task.gen));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    // 等名额时被取消中断：本轮已作废，不发布空结果
                 } catch (Throwable ignored) {
                     main.post(() -> onTaskResult(task, null));
                 } finally {
+                    if (permit) SEARCH_PERMITS.release();
                     // 僵尸/迟到任务真正结束时补位：池满被拒排队的源靠这里续上
                     main.post(() -> {
                         if (searching && !waiting.isEmpty()) startNextTask(searchGen);
@@ -1651,8 +1850,7 @@ public class SearchActivity extends TvActivity {
             tabs.get(0).loading = false;
             refreshRailRow(0);
         }
-        try { OkGo.getInstance().cancelTag("detail_fallback_search"); } catch (Throwable ignored) {}
-        try { JsLoader.stopSearch(); } catch (Throwable ignored) {}
+        // 13：搜完同样不全局取消（会误伤详情换源），迟到回包按 gen 丢弃
         updateResultStatus();
         // 搜完不抢焦、不擅自切回「全部」：焦点与当前来源保持用户所在处。
         // 空闲后再预热剩余源，为下一次搜索备着（搜索中不抢锁）。
@@ -1862,18 +2060,81 @@ public class SearchActivity extends TvActivity {
         if (best != null) best.requestFocus(); else backToKeyboard();
     }
 
-    /** RecyclerView 里与 from 同高的可见项位置，没有返回 -1。 */
+    private int topY(View v) {
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return loc[1];
+    }
+
+    /** from 的纵向中心到 child 纵向范围的间隙：中心落在范围内为 0（真同高）。 */
+    private int spanGapY(View from, View child) {
+        int y = centerY(from), top = topY(child), bottom = top + child.getHeight();
+        return y < top ? top - y : y > bottom ? y - bottom : 0;
+    }
+
+    /** RecyclerView 里与 from 同高的可见项位置，没有返回 -1。
+     *  纵距优先；同高并列（历史整行/海报整行纵距相等）再比横向距离，
+     *  落横向最近的，不再永远落第一个可见项（子项顺序还不保证是下标序）。 */
     private int sameHeightPos(RecyclerView rv, View from) {
         if (rv == null || from == null) return -1;
-        int y = centerY(from), best = -1, bestDiff = Integer.MAX_VALUE;
+        int y = centerY(from), x = centerX(from);
+        int best = -1, bestDiff = Integer.MAX_VALUE, bestXDiff = Integer.MAX_VALUE;
         for (int i = 0; i < rv.getChildCount(); i++) {
             View child = rv.getChildAt(i);
             int pos = rv.getChildAdapterPosition(child);
             if (pos < 0) continue;
             int diff = Math.abs(centerY(child) - y);
-            if (diff < bestDiff) { bestDiff = diff; best = pos; }
+            int xDiff = Math.abs(centerX(child) - x);
+            if (diff < bestDiff || (diff == bestDiff && xDiff < bestXDiff)) {
+                bestDiff = diff; bestXDiff = xDiff; best = pos;
+            }
         }
         return best;
+    }
+
+    /** 海报墙落点：先按行顶归行（同行同顶，不拿单卡中心比，
+     *  卡高不一时中心会把同行卡比出先后），选纵向离 from 最近的行
+     *  （from 中心落行内间隙为 0），同行再比横向距离落最近一张。 */
+    private int posterRowPos(RecyclerView rv, View from) {
+        if (rv == null || from == null) return -1;
+        int y = centerY(from), x = centerX(from);
+        // 行顶 -> 行底（同行取最大底）
+        Map<Integer, Integer> rowBottom = new LinkedHashMap<>();
+        for (int i = 0; i < rv.getChildCount(); i++) {
+            View child = rv.getChildAt(i);
+            if (rv.getChildAdapterPosition(child) < 0) continue;
+            int top = topY(child), bottom = top + child.getHeight();
+            Integer old = rowBottom.get(top);
+            if (old == null || bottom > old) rowBottom.put(top, bottom);
+        }
+        int bestTop = 0, bestGap = Integer.MAX_VALUE, bestCenterDiff = Integer.MAX_VALUE;
+        boolean found = false;
+        for (Map.Entry<Integer, Integer> row : rowBottom.entrySet()) {
+            int top = row.getKey(), bottom = row.getValue();
+            int gap = y < top ? top - y : y > bottom ? y - bottom : 0;
+            int centerDiff = Math.abs((top + bottom) / 2 - y);
+            if (!found || gap < bestGap
+                    || (gap == bestGap && centerDiff < bestCenterDiff)) {
+                found = true; bestTop = top; bestGap = gap; bestCenterDiff = centerDiff;
+            }
+        }
+        if (!found) return -1;
+        int best = -1, bestXDiff = Integer.MAX_VALUE;
+        for (int i = 0; i < rv.getChildCount(); i++) {
+            View child = rv.getChildAt(i);
+            int pos = rv.getChildAdapterPosition(child);
+            if (pos < 0 || topY(child) != bestTop) continue;
+            int xDiff = Math.abs(centerX(child) - x);
+            if (xDiff < bestXDiff || (xDiff == bestXDiff && (best < 0 || pos < best))) {
+                bestXDiff = xDiff; best = pos;
+            }
+        }
+        return best;
+    }
+
+    private View childAtPos(RecyclerView rv, int pos) {
+        RecyclerView.ViewHolder vh = rv.findViewHolderForAdapterPosition(pos);
+        return vh == null ? null : vh.itemView;
     }
 
     /** 来源栏左键回键盘：落与当前站源同高的最右键
@@ -1893,21 +2154,52 @@ public class SearchActivity extends TvActivity {
         else backToKeyboard();
     }
 
-    /** 键盘最右列右键进来源栏：落与当前键同高的站源。 */
+    /** 键盘最右列右键：进来源栏落与当前键同高的站源；
+     *  热搜页进历史/热搜落同高最近的一边。 */
     private void exitKeyboardRight(View from) {
         if (suggestOverlay.getVisibility() == View.VISIBLE && !suggestions.isEmpty()) {
-            Ui.focusGridItem(suggestList, 0);
+            int same = sameHeightPos(suggestList, from);
+            Ui.focusGridItem(suggestList, same >= 0 ? same : 0);
         } else if (resultsView.getVisibility() == View.VISIBLE && !tabs.isEmpty()) {
             int target = selectedTabIndex();
             int same = sameHeightPos(railList, from);
             if (same >= 0) target = same;
             Ui.focusGridItem(railList, target);
-        } else if (!history.isEmpty()) {
-            int pos = sameHeightPos(historyList, from);
-            Ui.focusGridItem(historyList, pos >= 0 ? pos : 0);
-        } else if (hotAdapter.getItemCount() > 0) {
-            int pos = sameHeightPos(hotGrid, from);
-            Ui.focusGridItem(hotGrid, pos >= 0 ? pos : 0);
+        } else if (!history.isEmpty() || hotAdapter.getItemCount() > 0) {
+            // 历史/热搜右键落同高最近：两边各找同高候选（热搜网格按行顶归行），
+            // 再比纵向间隙（中心落候选范围内为 0），近者胜；间隙并列比横向距离。
+            // 旧版只要有历史就永远进历史，下排键右键也跳回顶部历史行。
+            int histPos = history.isEmpty() ? -1 : sameHeightPos(historyList, from);
+            int hotPos = hotAdapter.getItemCount() == 0 ? -1
+                    : hotCols() > 1 ? posterRowPos(hotGrid, from)
+                    : sameHeightPos(hotGrid, from);
+            boolean toHot;
+            if (histPos < 0 && hotPos < 0) {
+                toHot = history.isEmpty(); // 两边都无可见项，保持旧落点
+            } else if (histPos < 0) {
+                toHot = true;
+            } else if (hotPos < 0) {
+                toHot = false;
+            } else {
+                View histChild = childAtPos(historyList, histPos);
+                View hotChild = childAtPos(hotGrid, hotPos);
+                int histGap = histChild == null ? Integer.MAX_VALUE
+                        : spanGapY(from, histChild);
+                int hotGap = hotChild == null ? Integer.MAX_VALUE
+                        : spanGapY(from, hotChild);
+                if (hotGap != histGap) {
+                    toHot = hotGap < histGap;
+                } else {
+                    int x = centerX(from);
+                    int histX = histChild == null ? Integer.MAX_VALUE
+                            : Math.abs(centerX(histChild) - x);
+                    int hotX = hotChild == null ? Integer.MAX_VALUE
+                            : Math.abs(centerX(hotChild) - x);
+                    toHot = hotX < histX;
+                }
+            }
+            if (toHot) Ui.focusGridItem(hotGrid, hotPos >= 0 ? hotPos : 0);
+            else Ui.focusGridItem(historyList, histPos >= 0 ? histPos : 0);
         } else if (!hotCatBtns.isEmpty()) {
             hotCatBtns.get(Math.min(hotCat - 1, hotCatBtns.size() - 1)).requestFocus();
         }
@@ -1944,6 +2236,7 @@ public class SearchActivity extends TvActivity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            userKeySeq++;
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_BACK) {
                 if (filterOverlay.getVisibility() == View.VISIBLE) {
@@ -2058,7 +2351,11 @@ public class SearchActivity extends TvActivity {
                             selectTab(railPos);
                         }
                         if (posterAdapter.getItemCount() > 0) {
-                            int same = sameHeightPos(resultGrid, f);
+                            // 海报网格按行顶归行找最近行、同行比横距；
+                            // 列表视图单列仍按同高中心。
+                            int same = resultCols() > 1
+                                    ? posterRowPos(resultGrid, f)
+                                    : sameHeightPos(resultGrid, f);
                             Ui.focusGridItem(resultGrid, same >= 0 ? same : 0);
                         }
                         return true;
@@ -2319,7 +2616,7 @@ public class SearchActivity extends TvActivity {
             String note = TextUtils.isEmpty(item.pv) ? item.comment
                     : TextUtils.isEmpty(item.comment) ? item.pv
                     : item.pv + " · " + item.comment;
-            h.note.setText(note);
+            h.note.setText(TextUtils.isEmpty(note) ? " " : note);
             loadPoster(h.img, item.cover, 150, 196);
             h.itemView.setOnClickListener(v -> doSearch(item.title));
         }
@@ -2339,12 +2636,16 @@ public class SearchActivity extends TvActivity {
         @NonNull @Override public Holder onCreateViewHolder(@NonNull ViewGroup parent, int vt) {
             LinearLayout row = new LinearLayout(SearchActivity.this);
             row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
             row.setFocusable(true);
             row.setFocusableInTouchMode(true);
             row.setElevation(0);
             row.setBackground(railBg());
+            // 来源行定高：计数没到/为空时行高也不变，结果陆续回来
+            // 整栏不上下跳（旧版 WRAP_CONTENT+计数 GONE，计数一出
+            // 行就长高、下面所有来源行被顶下去）。
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(SearchActivity.this, 68));
             lp.bottomMargin = Ui.dp(SearchActivity.this, 4);
             row.setLayoutParams(lp);
             View bar = new View(SearchActivity.this);
@@ -2354,8 +2655,9 @@ public class SearchActivity extends TvActivity {
             LinearLayout texts = new LinearLayout(SearchActivity.this);
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setDuplicateParentStateEnabled(true);
-            texts.setPadding(Ui.dp(SearchActivity.this, 11), Ui.dp(SearchActivity.this, 8),
-                    Ui.dp(SearchActivity.this, 8), Ui.dp(SearchActivity.this, 8));
+            texts.setGravity(Gravity.CENTER_VERTICAL);
+            texts.setPadding(Ui.dp(SearchActivity.this, 11), Ui.dp(SearchActivity.this, 6),
+                    Ui.dp(SearchActivity.this, 8), Ui.dp(SearchActivity.this, 6));
             TextView name = Ui.text(SearchActivity.this, "", 15, Ui.TEXT);
             name.setDuplicateParentStateEnabled(true);
             name.setTextColor(Ui.capsuleTextColor(Ui.TEXT));
@@ -2368,7 +2670,7 @@ public class SearchActivity extends TvActivity {
             count.setSingleLine(true);
             texts.addView(count);
             row.addView(texts, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    ViewGroup.LayoutParams.MATCH_PARENT, 1f));
             return new Holder(row, bar, name, count);
         }
         @Override public void onBindViewHolder(@NonNull Holder h, int pos) {
@@ -2381,9 +2683,11 @@ public class SearchActivity extends TvActivity {
             h.name.setTypeface(selected || ALL_SOURCE.equals(tab.key)
                     ? android.graphics.Typeface.DEFAULT_BOLD
                     : android.graphics.Typeface.DEFAULT);
+            // 计数占位常驻：没计数时留一个空格占住第二行，
+            // 不 GONE，行高/文字位置不随计数到达跳动。
             h.count.setText(tab.loading ? "搜索中…"
-                    : tab.count > 0 ? tab.count + " 个结果" : "");
-            h.count.setVisibility(h.count.getText().length() == 0 ? View.GONE : View.VISIBLE);
+                    : tab.count > 0 ? tab.count + " 个结果" : " ");
+            h.count.setVisibility(View.VISIBLE);
             h.bar.setBackgroundColor(selected ? Color.WHITE : Color.TRANSPARENT);
             h.row.setBackground(selected ? h.bgSelected : h.bgNormal);
             h.itemView.setOnClickListener(v -> {
@@ -2454,7 +2758,7 @@ public class SearchActivity extends TvActivity {
             StringBuilder sb = new StringBuilder(item.sourceName);
             if (!year.isEmpty()) sb.append(" · ").append(year);
             if (!note.isEmpty()) sb.append(" · ").append(note);
-            h.note.setText(sb.toString());
+            h.note.setText(sb.length() == 0 ? " " : sb.toString());
             loadPoster(h.img, v.pic, 150, 196);
             h.itemView.setOnClickListener(view -> {
                 int p = h.getBindingAdapterPosition();
@@ -2473,7 +2777,7 @@ public class SearchActivity extends TvActivity {
                     prefetchRunnable = () ->
                             TmdbPrefetch.warm(SearchActivity.this,
                                     focusedItem.sourceKey, focusedItem.video);
-                    main.postDelayed(prefetchRunnable, 350);
+                    main.postDelayed(prefetchRunnable, Ui.lite32() ? 800 : 350);
                 }
             });
         }
@@ -2543,14 +2847,21 @@ public class SearchActivity extends TvActivity {
         frame.addView(ring, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, imgH));
         card.addView(frame);
+        // 标题离图、备注离标题都留间距，不贴图不贴行
         TextView title = Ui.text(this, "", 14, Ui.TEXT);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(title);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = Ui.dp(this, 8);
+        card.addView(title, titleLp);
         TextView note = Ui.text(this, "", 12, Ui.MUTED);
         note.setSingleLine(true);
         note.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(note);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = Ui.dp(this, 3);
+        card.addView(note, noteLp);
         lastImg = img;
         lastTitle = title;
         lastNote = note;
@@ -2585,7 +2896,8 @@ public class SearchActivity extends TvActivity {
         card.addView(frame);
         LinearLayout texts = new LinearLayout(this);
         texts.setOrientation(LinearLayout.VERTICAL);
-        texts.setPadding(Ui.dp(this, 14), 0, 0, 0);
+        // 列表文字右边留距：标题/备注不贴卡片右边缘被裁
+        texts.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 12), 0);
         TextView title = Ui.text(this, "", 16, Ui.TEXT);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
@@ -2593,7 +2905,10 @@ public class SearchActivity extends TvActivity {
         TextView note = Ui.text(this, "", 13, Ui.MUTED);
         note.setSingleLine(true);
         note.setEllipsize(TextUtils.TruncateAt.END);
-        texts.addView(note);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = Ui.dp(this, 4);
+        texts.addView(note, noteLp);
         card.addView(texts, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         lastImg = img;
@@ -2695,10 +3010,13 @@ public class SearchActivity extends TvActivity {
         }
     }
 
-    private JSONObject httpPostJson(String url, String body, Map<String, String> headers) {
+    private JSONObject httpPostJson(String url, String body,
+                                    Map<String, String> headers,
+                                    List<HttpURLConnection> connSink) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
+            if (connSink != null) connSink.add(conn);
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
             conn.setRequestMethod("POST");
@@ -2719,6 +3037,7 @@ public class SearchActivity extends TvActivity {
         } catch (Exception e) {
             return null;
         } finally {
+            if (connSink != null && conn != null) connSink.remove(conn);
             if (conn != null) conn.disconnect();
         }
     }

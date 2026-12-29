@@ -21,6 +21,8 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -63,7 +65,49 @@ final class MdbRatings {
 
     private static final long DAY = 24L * 60 * 60 * 1000;
     private static final ConcurrentHashMap<String, Boolean> INFLIGHT = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, String> MEMORY = new ConcurrentHashMap<>();
+    // 24：内存缓存有界 LRU + 带时间戳（旧版无界且命中绕过可用期，
+    // 进程常驻永不过期）。值 {savedAt, body}，命中先验可用期。
+    private static final int MEMORY_MAX = Ui.lite32() ? 80 : 200;
+    private static final LinkedHashMap<String, String[]> MEMORY =
+            new LinkedHashMap<String, String[]>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, String[]> e) {
+                    return size() > MEMORY_MAX;
+                }
+            };
+    private static int writeCount = 0;
+
+    private static void memoryPut(String key, long savedAt, String body) {
+        synchronized (MEMORY) {
+            MEMORY.put(key, new String[]{String.valueOf(savedAt), body});
+        }
+    }
+
+    private static String memoryGet(String key) {
+        synchronized (MEMORY) {
+            String[] v = MEMORY.get(key);
+            if (v == null) return null;
+            long age = System.currentTimeMillis() - parseLong(v[0]);
+            if (age < 0 || age >= usableMs()) {
+                MEMORY.remove(key);
+                return null;
+            }
+            return v[1];
+        }
+    }
+
+    /** 24：磁盘缓存数量封顶，写后偶尔清最旧（只清本前缀）。 */
+    private static void trimDisk(Context c) {
+        try {
+            File dir = new File(c.getCacheDir(), "tmdb");
+            File[] files = dir.listFiles((d, n) -> n.startsWith("mdb_"));
+            int max = Ui.lite32() ? 300 : 800;
+            if (files == null || files.length <= max) return;
+            java.util.Arrays.sort(files,
+                    java.util.Comparator.comparingLong(File::lastModified));
+            for (int i = 0; i < files.length - max; i++) files[i].delete();
+        } catch (Throwable ignored) {}
+    }
 
     private static String path(int id, boolean isMovie) {
         return "/tmdb/" + (isMovie ? "movie" : "show") + "/" + id + "/";
@@ -144,7 +188,8 @@ final class MdbRatings {
             try (FileOutputStream out = new FileOutputStream(f)) {
                 out.write((System.currentTimeMillis() + "\n" + body).getBytes(StandardCharsets.UTF_8));
             }
-            MEMORY.put(key, body);
+            memoryPut(key, System.currentTimeMillis(), body);
+            if (++writeCount % 32 == 0) trimDisk(c);
         } catch (Throwable ignored) {}
     }
 
@@ -153,14 +198,14 @@ final class MdbRatings {
         String clean = sanitizeKey(apiKey);
         if (clean.isEmpty() || tmdbId <= 0) return null;
         String key = allCacheKey(tmdbId, isMovie, clean);
-        String body = MEMORY.get(key);
+        String body = memoryGet(key);
         if (body == null) {
             String[] disk = readDisk(c, key);
             if (disk == null) return null;
             long age = System.currentTimeMillis() - parseLong(disk[0]);
             if (age < 0 || age >= usableMs()) return null;
             body = disk[1];
-            MEMORY.put(key, body);
+            memoryPut(key, parseLong(disk[0]), body);
         }
         try {
             JSONArray all = new JSONArray(body);

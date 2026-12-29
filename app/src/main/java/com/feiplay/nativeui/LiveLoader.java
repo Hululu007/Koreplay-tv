@@ -30,7 +30,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
@@ -452,13 +451,25 @@ final class LiveLoader {
             java.util.Collections.synchronizedSet(new java.util.HashSet<>());
 
     private static String readTextFile(java.io.File f) {
-        try {
-            if (f.length() > 32L * 1024 * 1024) return null;
-            byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
-            return new String(bytes, StandardCharsets.UTF_8);
-        } catch (Throwable th) {
-            return null;
+        // 41：与并发写 rename 的删旧窗口撞上时文件短暂不存在，
+        // 重试一次再判无缓存，不误走全量联网
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                if (!f.isFile()) {
+                    if (attempt == 0) Thread.sleep(30);
+                    continue;
+                }
+                if (f.length() > 32L * 1024 * 1024) return null;
+                byte[] bytes = java.nio.file.Files.readAllBytes(f.toPath());
+                return new String(bytes, StandardCharsets.UTF_8);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (Throwable th) {
+                if (attempt == 1) return null;
+            }
         }
+        return null;
     }
 
     private static void writeTextFileAtomic(java.io.File f, String body) {
@@ -479,11 +490,46 @@ final class LiveLoader {
                     if (f.exists()) f.delete();
                     if (!tmp.renameTo(f)) tmp.delete();
                 }
+                trimSubscriptionCache(f);
             } catch (Throwable th) {
                 try { tmp.delete(); } catch (Throwable ignored) {}
                 Log.w(TAG, "write live subscription cache failed", th);
             }
         }
+    }
+
+    /** 41：订阅缓存只增不清理修复——live_sub_* 每换一个源/UA
+     *  多一份文件永不删。写后修剪：保留最新 8 份、总量 64MB，
+     *  当前文件不删；过期 .tmp（1 小时前）一并清。调用方已持写锁。 */
+    private static void trimSubscriptionCache(java.io.File keep) {
+        try {
+            java.io.File dir = keep.getParentFile();
+            if (dir == null) return;
+            java.io.File[] files = dir.listFiles(
+                    (d, n) -> n.startsWith("live_sub_"));
+            if (files == null) return;
+            long now = System.currentTimeMillis();
+            java.util.List<java.io.File> caches = new java.util.ArrayList<>();
+            for (java.io.File f : files) {
+                if (f.getName().endsWith(".tmp")) {
+                    if (now - f.lastModified() > 3600_000L) f.delete();
+                } else {
+                    caches.add(f);
+                }
+            }
+            caches.sort((a, b) -> Long.compare(
+                    b.lastModified(), a.lastModified()));
+            long total = 0;
+            int kept = 0;
+            for (java.io.File f : caches) {
+                total += f.length();
+                kept++;
+                boolean isKeep = f.getAbsolutePath()
+                        .equals(keep.getAbsolutePath());
+                if (!isKeep && (kept > 8 || total > 64L * 1024 * 1024))
+                    f.delete();
+            }
+        } catch (Throwable ignored) {}
     }
 
     /** 缓存命中后的后台刷新：10 分钟内刷过就跳过；只写文件，

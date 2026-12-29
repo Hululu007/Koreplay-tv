@@ -1,6 +1,5 @@
 package com.feiplay.nativeui;
 
-import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
@@ -64,6 +63,14 @@ public class MainActivity extends TvActivity {
 
     private SourceViewModel sortVm;
     private SourceViewModel listVm;
+    // 观察者存字段供销毁摘除：方法引用每次新对象，旧版 observeForever
+    // 后永不摘，关页后旧结果还回调（21 同类）
+    private final androidx.lifecycle.Observer<com.github.tvbox.osc.bean.AbsSortXml>
+            sortObserver = this::onSortResult;
+    private final androidx.lifecycle.Observer<com.github.tvbox.osc.bean.AbsXml>
+            listObserver = this::onListResult;
+    private int crashDialogRetries = 0;
+    private int updateCheckRetries = 0;
     // getSort/getList 必须后台派发：type4 分支在调用线程同步等
     // getFixUrl（future.get 20 秒），主线程直调就是冻屏 20 秒。
     // sort/list 各一条单线程保同类请求顺序、互不堵（并行拉分类+列表）。
@@ -125,6 +132,12 @@ public class MainActivity extends TvActivity {
     // 快照分类已铺上时与 homeContent 并行拉首分类列表（仅 HTTP 型站源），
     // 不串行等两轮网络；并行拉的分类 id 记下，分类变了就重拉。
     private boolean snapshotCategories = false;
+    // 屏幕上分类/海报属于哪个站源、哪个分类：联网失败或空返回时
+    // 照上游 2.0.0 保留已显示内容，不清屏、不冲快照（首页秒开失效根子）。
+    private String shownContentSourceKey = "";
+    private String postersCategoryId = "";
+    // 启动那轮接口/分类没拉成：回首页或点首页自动补拉，不用手动刷新
+    private boolean homeRefreshPending = false;
     // 冷启动计时（缓存三指标「首页出现」）：进程内只记一次，照 A HomeViewModel
     private static boolean startupRecorded = false;
     private static long startupInstantMs = -1;
@@ -141,6 +154,20 @@ public class MainActivity extends TvActivity {
     }
     private final java.util.Map<String, HomeSnapshot> homeSnapshots =
             new java.util.LinkedHashMap<>();
+    // 各分类第一页快照（照上游 HomeSnapshotStore feeds）：按接口+站源+分类
+    // 区分，点别的分类先铺快照秒出、后台拉最新替换；失败/空不许清。
+    // 数量封顶：最多 16 个分类（32 位轻量档 8 个），每份最多 48 条
+    // （轻量档 24 条），落盘在首页快照 JSON 的 feeds 里，30 天过期清理。
+    private final java.util.Map<String, List<Movie.Video>> categorySnapshots =
+            new java.util.LinkedHashMap<String, List<Movie.Video>>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        java.util.Map.Entry<String, List<Movie.Video>> eldest) {
+                    return size() > (Ui.lite32() ? 8 : 16);
+                }
+            };
+    private String categorySnapshotKey(String api, String srcKey, String catId) {
+        return api + "|" + srcKey + "|" + catId;
+    }
     private int lastPosterPos = -1;
     private String lastPosterKey = "";
     private boolean firstFocusDone = false;
@@ -193,8 +220,6 @@ public class MainActivity extends TvActivity {
     private LinearLayout sideCol;
     private final FrameLayout[] sideCards = new FrameLayout[3];
     private final ImageView[] sideImgs = new ImageView[3];
-    private final ImageView[] sidePosterFits = new ImageView[3];
-    private final View[] sideDims = new View[3];
     private final ImageView[] sideLogos = new ImageView[3];
     private final TextView[] sideTitles = new TextView[3];
     private final TextView[] sideRatings = new TextView[3];
@@ -205,6 +230,8 @@ public class MainActivity extends TvActivity {
     private final java.util.Map<String, Long> heroImgBad = new java.util.HashMap<>();
     private boolean bannerPicLandscape = false;
     private int heroIndex = 0;
+    private int categoryReturnPos = -1; // 分类行↓离开时记下，横幅/海报↑回原分类
+    private int bannerReturnPosterPos = 0; // 海报↑进横幅记列，横幅↓回原海报
     private boolean resumed = false;
     private final Runnable heroRotate = new Runnable() {
         @Override public void run() {
@@ -222,6 +249,50 @@ public class MainActivity extends TvActivity {
             main.postDelayed(this, 12000);
         }
     };
+
+    private boolean anyPanelVisible() {
+        return (sourcePanel != null && sourcePanel.getVisibility() == View.VISIBLE)
+                || (apiPanel != null && apiPanel.getVisibility() == View.VISIBLE)
+                || (managePanel != null && managePanel.getVisibility() == View.VISIBLE)
+                || (disclaimerPanel != null
+                    && disclaimerPanel.getVisibility() == View.VISIBLE);
+    }
+
+    /** 面板行落焦重试验真（20）：旧版只 post 一次，目标行未挂载
+     *  焦点就留在面板后面的按钮上、方向键被面板吞掉像死机。
+     *  每 50ms 重找至多 12 次；面板关了/退页/焦点已进面板就停，
+     *  绝不异步退页后还抢焦（18）。 */
+    private void focusPanelRow(RecyclerView list, int pos, View panel) {
+        focusPanelRowAttempt(list, pos, panel, 0);
+    }
+
+    private void focusPanelRowAttempt(RecyclerView list, int pos,
+                                      View panel, int attempt) {
+        if (list == null || panel == null || !resumed || isFinishing()
+                || isDestroyed() || panel.getVisibility() != View.VISIBLE)
+            return;
+        View cur = getCurrentFocus();
+        if (cur != null && cur != list && isDescendant(panel, cur)) return;
+        RecyclerView.ViewHolder vh =
+                list.findViewHolderForAdapterPosition(pos);
+        if (vh != null) {
+            vh.itemView.requestFocus();
+            if (vh.itemView.isFocused()) return;
+        }
+        if (attempt >= 12) return;
+        list.scrollToPosition(pos);
+        list.postDelayed(() -> focusPanelRowAttempt(list, pos, panel,
+                attempt + 1), 50);
+    }
+
+    /** 面板高钳到可用高（48/51）：520dp 写死在字体放大/矮屏上
+     *  上下裁切，列表本身可滚、钳高不丢项。 */
+    private int panelHeightDp() {
+        float density = getResources().getDisplayMetrics().density;
+        int screenDp = density > 0 ? (int) (Ui.realMetrics(this).heightPixels
+                / density) : 720;
+        return Math.max(280, Math.min(520, screenDp - 64));
+    }
 
     /** 横幅真在屏上：可见、没被滚走、没被面板/免责门盖住。 */
     private boolean bannerOnScreen() {
@@ -260,7 +331,8 @@ public class MainActivity extends TvActivity {
         else { maybeStartupRecommend(); scheduleUpdateCheck(); }
         // 首帧先画骨架，接口加载延后到首帧后，不挡画面出现。
         rootFrame.post(this::reloadConfig);
-        rootFrame.postDelayed(this::showLastCrashIfAny, 1500);
+        rootFrame.postDelayed(this::showLastCrashIfAny,
+                Ui.lite32() ? 4000 : 1500);
     }
 
     /** 上次崩溃日志弹窗：崩过一次下次进首页直接弹原因前几行，
@@ -268,6 +340,13 @@ public class MainActivity extends TvActivity {
     private void showLastCrashIfAny() {
         try {
             if (isFinishing() || isDestroyed()) return;
+            // 18/31：用户已进详情/设置或面板开着时不弹窗抢焦，
+            // 延后重试（至多 6 次），且没真弹出来不标记已看
+            if (!resumed || anyPanelVisible()) {
+                if (crashDialogRetries++ < 6 && rootFrame != null)
+                    rootFrame.postDelayed(this::showLastCrashIfAny, 3000);
+                return;
+            }
             java.io.File dir = new java.io.File(
                     getExternalFilesDir(null), "diagnostics");
             java.io.File[] logs = dir.listFiles(
@@ -311,6 +390,8 @@ public class MainActivity extends TvActivity {
         String currentApi = Hawk.get(HawkConfig.API_URL, "");
         if (!currentApi.equals(shownApiUrl) && !configLoading) {
             switchApiUi(shownApiUrl, currentApi);
+        } else if (homeRefreshPending && !configLoading) {
+            rootFrame.post(this::reloadConfig);
         } else if (categories.isEmpty() && posterAdapter != null
                 && posterAdapter.getItemCount() == 0 && !configLoading) {
             // 回首页时分类海报还是空的就补加载（首启被免责门/启动时序挡住时不空屏）。
@@ -321,7 +402,8 @@ public class MainActivity extends TvActivity {
         main.removeCallbacks(clockTick);
         main.post(clockTick);
         main.removeCallbacks(heroRotate);
-        main.postDelayed(heroRotate, 12000);
+        // 32 位轻量档关横幅自动轮播（动画关），手动换分类照常
+        if (!Ui.lite32()) main.postDelayed(heroRotate, 12000);
         // 接口 logo 动图回前台续播（后台可能被系统停掉）。
         startLogoAnimation(apiLogoImg == null ? null : apiLogoImg.getDrawable());
         // 从详情/接口页回来：按站源+编号找原海报（列表在后台被分类加载
@@ -330,6 +412,34 @@ public class MainActivity extends TvActivity {
                 && disclaimerPanel.getVisibility() == View.VISIBLE) {
             // 免责门焦点陷阱：回前台也只落同意钮，不落下层海报/导航
             disclaimerAcceptBtn.post(disclaimerAcceptBtn::requestFocus);
+            return;
+        }
+        // 31：站源/接口/管理面板开着回前台，绝不把焦点拉回旧海报
+        // 串到面板底下；焦点丢了就落回最上层面板
+        if (anyPanelVisible()) {
+            View curFocus = getCurrentFocus();
+            boolean inPanel = curFocus != null
+                    && ((managePanel != null
+                            && isDescendant(managePanel, curFocus))
+                        || (sourcePanel != null
+                            && isDescendant(sourcePanel, curFocus))
+                        || (apiPanel != null
+                            && isDescendant(apiPanel, curFocus)));
+            if (!inPanel) {
+                if (managePanel != null
+                        && managePanel.getVisibility() == View.VISIBLE) {
+                    View first = managePinBtn != null
+                            && managePinBtn.getVisibility() == View.VISIBLE
+                            ? managePinBtn : manageCancelBtn;
+                    if (first != null) first.post(first::requestFocus);
+                } else if (sourcePanel != null
+                        && sourcePanel.getVisibility() == View.VISIBLE) {
+                    focusPanelRow(sourceList, 0, sourcePanel);
+                } else if (apiPanel != null
+                        && apiPanel.getVisibility() == View.VISIBLE) {
+                    focusPanelRow(apiList, 0, apiPanel);
+                }
+            }
             return;
         }
         int backPos = -1;
@@ -350,13 +460,35 @@ public class MainActivity extends TvActivity {
             // 下一帧直接落原海报；焦点本就在海报上不动它。
             View cur = getCurrentFocus();
             if (cur == null || cur == homeBtn) Ui.parkGridFocus(posterGrid);
-            posterGrid.post(() -> focusPoster(pos));
+            final long keyAtResume = keySeq;
+            posterGrid.post(() -> {
+                // 30：这帧用户已按键移焦就不延迟抢回旧海报，并解除停靠
+                if (keySeq != keyAtResume || anyPanelVisible()) {
+                    Ui.releaseGridPark(posterGrid);
+                    return;
+                }
+                focusPoster(pos);
+            });
         } else if (lastNavBtn != null && lastNavBtn != homeBtn) {
             Button target = lastNavBtn;
             lastNavBtn = null;
             // 同步落回原导航项，不 post 免得先在「首页」闪一帧
             target.requestFocus();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (sortVm != null) {
+            try { sortVm.sortResult.removeObserver(sortObserver); }
+            catch (Throwable ignored) {}
+        }
+        if (listVm != null) {
+            try { listVm.listResult.removeObserver(listObserver); }
+            catch (Throwable ignored) {}
+        }
+        if (posterGrid != null) Ui.releaseGridPark(posterGrid); // 23
+        super.onDestroy();
     }
 
     @Override
@@ -378,7 +510,11 @@ public class MainActivity extends TvActivity {
         startupRecommendDone = true;
         if (Prefs.bool("recommendCalendarEnabled", false)
                 && Prefs.bool("recommendStartupTab", false)) {
-            rootFrame.post(() -> startActivity(new Intent(this, RecommendActivity.class)));
+            // 32 位轻量档启动推荐页延后，先让首页站稳
+            rootFrame.postDelayed(() -> {
+                if (!isFinishing() && !isDestroyed())
+                    startActivity(new Intent(this, RecommendActivity.class));
+            }, Ui.lite32() ? 4000 : 0);
         }
     }
 
@@ -389,11 +525,26 @@ public class MainActivity extends TvActivity {
         if (updateCheckScheduled) return;
         updateCheckScheduled = true;
         rootFrame.postDelayed(() -> {
-            if (isFinishing() || !resumed) return;
-            if (disclaimerPanel != null
-                    && disclaimerPanel.getVisibility() == View.VISIBLE) return;
+            if (isFinishing() || isDestroyed()) return;
+            // 31：面板/免责门开着或不在前台不叠弹窗，延后重试至多 3 次
+            if (!resumed || anyPanelVisible()) {
+                if (updateCheckRetries++ < 3)
+                    rootFrame.postDelayed(this::scheduleUpdateCheckRetry,
+                            15000);
+                return;
+            }
             AppUpdater.check(this, false);
-        }, 3000);
+        }, 15000); // 启动优化：查更新延后 15 秒不抢首帧（32/64 同）
+    }
+
+    private void scheduleUpdateCheckRetry() {
+        if (isFinishing() || isDestroyed()) return;
+        if (!resumed || anyPanelVisible()) {
+            if (updateCheckRetries++ < 3)
+                rootFrame.postDelayed(this::scheduleUpdateCheckRetry, 15000);
+            return;
+        }
+        AppUpdater.check(this, false);
     }
 
     private void updateClock() {
@@ -603,12 +754,15 @@ public class MainActivity extends TvActivity {
         flp.topMargin = Ui.dp(this, 6);
         root.addView(filterList, flp);
 
-        status = Ui.text(this, "", 15, Ui.MUTED);
+        // 状态提示做覆盖层（见 contentFrame 组装处）：已到底/失败提示
+        // 出现消失都不占布局高，不顶整页上下跳。
+        status = Ui.text(this, "", 15, Ui.TEXT);
         status.setVisibility(View.GONE);
-        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 24));
-        stlp.topMargin = Ui.dp(this, 8);
-        root.addView(status, stlp);
+        status.setGravity(Gravity.CENTER);
+        status.setPadding(Ui.dp(this, 18), Ui.dp(this, 7),
+                Ui.dp(this, 18), Ui.dp(this, 7));
+        status.setBackground(Ui.capsuleBg(this));
+        status.setFocusable(false);
 
         // 大海报行做覆盖层压在海报墙顶部，海报墙 paddingTop 让出其高度；
         // 下翻时覆盖层随滚动量上移（translationY，不改布局不重测），
@@ -620,11 +774,11 @@ public class MainActivity extends TvActivity {
         homeLayout = Ui.homeLayout();
         columns = columnsForLayout(homeLayout);
         GridLayoutManager gridLm = new GridLayoutManager(this, columns);
-        gridLm.setInitialPrefetchItemCount(columns * 3);
+        gridLm.setInitialPrefetchItemCount(Ui.lite32() ? columns / 2 : columns);
         posterGrid.setLayoutManager(gridLm);
         Ui.tune(posterGrid);
         posterGrid.setHasFixedSize(true);
-        posterGrid.setItemViewCacheSize(columns * 3);
+        posterGrid.setItemViewCacheSize(Ui.lite32() ? columns : columns * 2);
         posterGrid.setClipToPadding(false);
         posterAdapter = new PosterAdapter();
         posterGrid.setAdapter(posterAdapter);
@@ -649,6 +803,11 @@ public class MainActivity extends TvActivity {
         contentFrame.addView(bannerOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        statusLp.bottomMargin = Ui.dp(this, 10);
+        contentFrame.addView(status, statusLp);
         LinearLayout.LayoutParams cflp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         cflp.topMargin = Ui.dp(this, 6);
@@ -659,10 +818,10 @@ public class MainActivity extends TvActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         rootLp.gravity = Gravity.TOP | Gravity.START;
         rootFrame.addView(root, rootLp);
-        buildSourcePanel();
-        buildApiPanel();
-        buildManagePanel();
-        buildDisclaimerPanel();
+        // 首次启动优化（32/64 同）：站源/接口/管理三个隐藏面板延后
+        // 到第一次打开才建，免责面板已同意过就不建（首次没同意照常
+        // 建）；冷启动少建四棵隐藏视图树。
+        if (!disclaimerAccepted()) buildDisclaimerPanel();
         setContentView(rootFrame);
         applyHomeLayout(true);
     }
@@ -670,18 +829,52 @@ public class MainActivity extends TvActivity {
     /** 站源右键落点：分类行当前项（精选），没有分类回首页导航。 */
     private void focusFirstCategory() {
         int pos = categoryIndex >= 0 && categoryIndex < categories.size() ? categoryIndex : 0;
-        RecyclerView.ViewHolder vh = categoryList.findViewHolderForAdapterPosition(pos);
-        if (vh != null) { vh.itemView.requestFocus(); return; }
-        if (!categories.isEmpty()) {
-            categoryList.scrollToPosition(pos);
-            categoryList.post(() -> {
-                RecyclerView.ViewHolder v2 = categoryList.findViewHolderForAdapterPosition(pos);
-                if (v2 != null) v2.itemView.requestFocus();
-                else homeBtn.requestFocus();
-            });
-            return;
+        focusCategoryPos(pos);
+    }
+
+    /** 落分类胶囊：未挂载先滚再重试几帧；实在落不上停原地，
+     *  绝不甩「首页」导航闪一帧（旧版失败回 homeBtn）。 */
+    private void focusCategoryPos(int pos) {
+        if (categories.isEmpty()) { sourceBtn.requestFocus(); return; }
+        final int target = Math.min(Math.max(pos, 0), categories.size() - 1);
+        RecyclerView.ViewHolder vh =
+                categoryList.findViewHolderForAdapterPosition(target);
+        if (vh != null && vh.itemView.requestFocus()) return;
+        categoryList.scrollToPosition(target);
+        retryCategoryFocus(target, 0);
+    }
+
+    private void retryCategoryFocus(int target, int attempt) {
+        categoryList.post(() -> {
+            RecyclerView.ViewHolder vh =
+                    categoryList.findViewHolderForAdapterPosition(target);
+            if (vh != null && vh.itemView.requestFocus()) return;
+            if (attempt < 5) retryCategoryFocus(target, attempt + 1);
+            // 重试耗尽停原地：焦点还在来处，不甩首页/站源
+        });
+    }
+
+    /** 按横坐标回分类：取中心离来处中心最近的已挂载胶囊；
+     *  没有已挂载胶囊才退回记住的原分类/当前分类。 */
+    private void focusCategoryNearestX(View from) {
+        if (from != null && from.getWidth() > 0 && !categories.isEmpty()) {
+            int[] loc = new int[2];
+            from.getLocationOnScreen(loc);
+            int centerX = loc[0] + from.getWidth() / 2;
+            int best = -1, bestDist = Integer.MAX_VALUE;
+            for (int i = 0; i < categoryList.getChildCount(); i++) {
+                View child = categoryList.getChildAt(i);
+                int pos = categoryList.getChildAdapterPosition(child);
+                if (pos < 0 || child.getWidth() <= 0) continue;
+                int[] cl = new int[2];
+                child.getLocationOnScreen(cl);
+                int dist = Math.abs(cl[0] + child.getWidth() / 2 - centerX);
+                if (dist < bestDist) { bestDist = dist; best = pos; }
+            }
+            if (best >= 0) { focusCategoryPos(best); return; }
         }
-        homeBtn.requestFocus();
+        focusCategoryPos(categoryReturnPos >= 0 ? categoryReturnPos
+                : Math.max(0, categoryIndex));
     }
 
     private void onNav(String name) {
@@ -689,7 +882,7 @@ public class MainActivity extends TvActivity {
         if (!name.equals("首页")) { lastPosterPos = -1; lastPosterKey = ""; } // 从导航页回来焦点回原导航项
         switch (name) {
             case "首页":
-                if (categories.isEmpty()) reloadConfig();
+                if (categories.isEmpty() || homeRefreshPending) reloadConfig();
                 break;
             case "直播":
                 startActivity(new Intent(this, LiveActivity.class));
@@ -929,17 +1122,19 @@ public class MainActivity extends TvActivity {
                 android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD));
         bannerTitle.setLetterSpacing(0.04f);
         bannerTitle.setMaxLines(2);
+        bannerTitle.setGravity(Gravity.CENTER_VERTICAL);
         bannerTitle.setEllipsize(TextUtils.TruncateAt.END);
         bannerTitle.setShadowLayer(Ui.dp(this, 6), 0, Ui.dp(this, 1),
                 android.graphics.Color.argb(153, 0, 0, 0));
+        // logo 与标题字同占 62dp 高槽位：换片/logo 出图/失败退字都不跳高
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 62));
         titleLp.topMargin = Ui.dp(this, 8);
         bannerTexts.addView(bannerTitle, titleLp);
         LinearLayout metaRow = new LinearLayout(this);
         metaRow.setOrientation(LinearLayout.HORIZONTAL);
         metaRow.setGravity(Gravity.CENTER_VERTICAL);
-        bannerRating = Ui.text(this, "", 16, 0xFFF5BD55);
+        bannerRating = Ui.text(this, "", 16, Ui.focusColor());
         bannerRating.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         bannerRating.setSingleLine(true);
         metaRow.addView(bannerRating);
@@ -1034,21 +1229,6 @@ public class MainActivity extends TvActivity {
         img.setBackgroundColor(Ui.PANEL);
         card.addView(img, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        View dim = new View(this);
-        dim.setBackgroundColor(android.graphics.Color.argb(140, 11, 14, 19));
-        dim.setVisibility(View.GONE);
-        card.addView(dim, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        sideDims[i] = dim;
-        ImageView posterFit = new ImageView(this);
-        posterFit.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        posterFit.setVisibility(View.GONE);
-        FrameLayout.LayoutParams pfLp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 82), Ui.dp(this, 122));
-        pfLp.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-        pfLp.rightMargin = Ui.dp(this, 14);
-        card.addView(posterFit, pfLp);
-        sidePosterFits[i] = posterFit;
         View g = new View(this);
         g.setBackground(grad(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
                 0x000B0E13, 0x000B0E13, 0xD90B0E13));
@@ -1063,6 +1243,7 @@ public class MainActivity extends TvActivity {
         texts.addView(logo, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 40)));
         TextView title = Ui.text(this, "", 21, Ui.TEXT);
+        title.setGravity(Gravity.CENTER_VERTICAL);
         title.setTypeface(android.graphics.Typeface.create(
                 android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD));
         title.setLetterSpacing(0.05f);
@@ -1070,11 +1251,13 @@ public class MainActivity extends TvActivity {
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setShadowLayer(Ui.dp(this, 4), 0, Ui.dp(this, 1),
                 android.graphics.Color.argb(153, 0, 0, 0));
-        texts.addView(title);
+        // logo 与标题字同占 40dp 高槽位，互换不跳高
+        texts.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 40)));
         LinearLayout metaRow = new LinearLayout(this);
         metaRow.setOrientation(LinearLayout.HORIZONTAL);
         metaRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView rating = Ui.text(this, "", 14, 0xFFF5BD55);
+        TextView rating = Ui.text(this, "", 14, Ui.focusColor());
         rating.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
         rating.setSingleLine(true);
         metaRow.addView(rating);
@@ -1129,12 +1312,18 @@ public class MainActivity extends TvActivity {
     }
 
     private void loadImg(ImageView iv, String raw, int wPx, int hPx) {
+        loadImg(iv, raw, wPx, hPx, false);
+    }
+
+    private void loadImg(ImageView iv, String raw, int wPx, int hPx,
+                         boolean fit) {
         // 同图去重：横幅 12 秒轮播/onResume 重填时图没变不重发 Glide。
         // 失败回调里退源图也走这里：页面已销毁/视图为空绝不崩
         // （真机崩溃栈：Glide onLoadFailed→本页 lambda 里崩）。
         try {
             if (iv == null || isFinishing() || isDestroyed()) return;
-            Ui.loadPoster(this, iv, raw, wPx, hPx);
+            if (fit) Ui.loadImageFit(this, iv, raw, wPx, hPx, 0);
+            else Ui.loadPoster(this, iv, raw, wPx, hPx);
         } catch (Throwable ignored) {}
     }
 
@@ -1148,20 +1337,26 @@ public class MainActivity extends TvActivity {
      */
     private void loadHeroImg(ImageView iv, String primary, String fallbackPic,
                              int wPx, int hPx) {
-        try { loadHeroImgInner(iv, primary, fallbackPic, wPx, hPx); }
+        loadHeroImg(iv, primary, fallbackPic, wPx, hPx, false);
+    }
+
+    private void loadHeroImg(ImageView iv, String primary, String fallbackPic,
+                             int wPx, int hPx, boolean fit) {
+        try { loadHeroImgInner(iv, primary, fallbackPic, wPx, hPx, fit); }
         catch (Throwable ignored) {}
     }
 
     private void loadHeroImgInner(ImageView iv, String primary,
-                                  String fallbackPic, int wPx, int hPx) {
+                                  String fallbackPic, int wPx, int hPx,
+                                  boolean fit) {
         String fb = fallbackPic == null ? "" : fallbackPic;
         if (primary == null || primary.isEmpty() || primary.equals(fb)) {
-            loadImg(iv, fb, wPx, hPx);
+            loadImg(iv, fb, wPx, hPx, fit);
             return;
         }
         Long badAt = heroImgBad.get(primary);
         if (badAt != null && System.currentTimeMillis() - badAt < 180_000L) {
-            if (!fb.isEmpty()) { loadImg(iv, fb, wPx, hPx); return; }
+            if (!fb.isEmpty()) { loadImg(iv, fb, wPx, hPx, fit); return; }
         }
         if (primary.contains("/t/p/")) {
             // 字是本地数据立刻画、刮削图要等下载：图没在内存里时先垫
@@ -1171,11 +1366,16 @@ public class MainActivity extends TvActivity {
             if (!fb.isEmpty() && !Ui.hasDirectCached(primary, wPx, hPx)) {
                 Object fbModel = Ui.picModel(fb);
                 if (fbModel != null) {
-                    Glide.with(this).load(fbModel)
-                            .override(Math.max(1, wPx), Math.max(1, hPx))
-                            .dontAnimate().centerCrop()
-                            .placeholder(new android.graphics.drawable
-                                    .ColorDrawable(Ui.PANEL))
+                    com.bumptech.glide.RequestBuilder<
+                            android.graphics.drawable.Drawable> pad =
+                            Glide.with(this).load(fbModel)
+                            .override(Ui.imgDim(Math.max(1, wPx)), Ui.imgDim(Math.max(1, hPx)))
+                            .dontAnimate();
+                    pad = fit ? pad.fitCenter() : pad.centerCrop();
+                    pad.placeholder(new android.graphics.drawable
+                                    .ColorDrawable(fit
+                                            ? android.graphics.Color.TRANSPARENT
+                                            : Ui.PANEL))
                             .into(iv);
                 }
             }
@@ -1183,11 +1383,11 @@ public class MainActivity extends TvActivity {
                 try {
                     heroImgBad.put(primary, System.currentTimeMillis());
                     if (!fb.isEmpty() && !isFinishing() && !isDestroyed())
-                        loadImg(iv, fb, wPx, hPx);
+                        loadImg(iv, fb, wPx, hPx, fit);
                 } catch (Throwable ignored) {}
             });
         } else {
-            loadImg(iv, primary, wPx, hPx);
+            loadImg(iv, primary, wPx, hPx, fit);
         }
     }
 
@@ -1200,8 +1400,12 @@ public class MainActivity extends TvActivity {
 
     private void loadLogoOrTitleInner(ImageView logoIv, TextView titleIv,
                                       String logo, int wPx, int hPx) {
-        // logo 没到先显标题字垫底（调用方已把标题字设好），logo
-        // 出图再换掉；失败保留标题字。不留空标题区干等图。
+        // 换片先清旧 logo 并藏起，只显新标题字（同高槽位不跳）：
+        // 旧版旧 logo 还挂着压在新标题上方，logo 出图才换。
+        try { Glide.with(this).clear(logoIv); } catch (Throwable ignored) {}
+        logoIv.setImageDrawable(null);
+        logoIv.setVisibility(View.GONE);
+        titleIv.setVisibility(View.VISIBLE);
         Ui.loadDirectImage(this, logoIv, logo, wPx, hPx, () -> {
             if (isFinishing() || isDestroyed()) return;
             logoIv.setVisibility(View.GONE);
@@ -1264,6 +1468,14 @@ public class MainActivity extends TvActivity {
     private void updateBannerInner() {
         if (bannerRow == null) return;
         if (!bannerAllowed()) {
+            // 隐藏前救焦点：焦点在横幅/右卡上先落海报/分类，
+            // 不让系统把焦点甩回「首页」闪一帧。
+            View curFocus = getCurrentFocus();
+            if (curFocus == bannerView || sideIndexOf(curFocus) >= 0) {
+                if (posterAdapter.getItemCount() > 0) focusPoster(0);
+                else if (!categories.isEmpty()) focusFirstCategory();
+                else sourceBtn.requestFocus();
+            }
             bannerRow.setVisibility(View.GONE);
             if (bannerOverlay != null) bannerOverlay.setVisibility(View.GONE);
             if (sectionTitle != null) sectionTitle.setVisibility(View.GONE);
@@ -1339,19 +1551,11 @@ public class MainActivity extends TvActivity {
                 * (homeLayout == Ui.HOME_TENCENT ? 0.52f : 0.60f));
         bannerTexts.setLayoutParams(textsLp);
         // 眉标按档位
-        if (homeLayout == Ui.HOME_EMBY) {
-            bannerEyebrow.setText("EMBY · 今日放映");
-            bannerEyebrow.setTextColor(0xFF52B54B);
-            bannerEyebrowBar.setBackgroundColor(0xFF52B54B);
-        } else if (homeLayout == Ui.HOME_TENCENT) {
-            bannerEyebrow.setText("今日推荐");
-            bannerEyebrow.setTextColor(0xFFFF7A1A);
-            bannerEyebrowBar.setBackgroundColor(0xFFFF7A1A);
-        } else {
-            bannerEyebrow.setText("今日推荐");
-            bannerEyebrow.setTextColor(Ui.PINK);
-            bannerEyebrowBar.setBackgroundColor(Ui.PINK);
-        }
+        // 眉标颜色口径统一跟焦点框（粉框=粉/白框=白），不按档位绿/橙/粉各一份
+        bannerEyebrow.setText(homeLayout == Ui.HOME_EMBY
+                ? "EMBY · 今日放映" : "今日推荐");
+        bannerEyebrow.setTextColor(Ui.focusColor());
+        bannerEyebrowBar.setBackgroundColor(Ui.focusColor());
         if (sectionTitle != null) {
             sectionTitle.setVisibility(View.VISIBLE);
             String t = categoryIndex >= 0 && categoryIndex < categories.size()
@@ -1371,6 +1575,12 @@ public class MainActivity extends TvActivity {
         HeroArt art = HeroArt.cached(this, sourceKey, v);
         fillBanner(v, art);
         int[] sides = sideIndices();
+        // 右卡隐藏前救焦点：焦点在将隐藏的右卡上先落横幅/剩余右卡
+        int focusedSide = sideIndexOf(getCurrentFocus());
+        if (focusedSide >= sides.length) {
+            if (sides.length > 0) sideCards[sides.length - 1].requestFocus();
+            else bannerView.requestFocus();
+        }
         sideCol.setVisibility(sides.length == 0 ? View.GONE : View.VISIBLE);
         for (int i = 0; i < sideCards.length; i++) {
             if (i < sides.length) {
@@ -1392,7 +1602,7 @@ public class MainActivity extends TvActivity {
         for (int idx : sides) heroItems.add(posterAdapter.item(idx));
         // 已刮到的下一张横图/logo 先预取进内存+落盘，12 秒轮播
         // 轮到它时图字一起出，不再字先出图慢慢来。
-        for (int n = 1; n < pool; n++) {
+        for (int n = 1; n < (Ui.lite32() ? Math.min(pool, 2) : pool); n++) {
             HeroArt na = HeroArt.cached(this, sourceKey, heroItems.get(n));
             if (na != null) {
                 if (!na.backdrop.isEmpty())
@@ -1414,6 +1624,8 @@ public class MainActivity extends TvActivity {
             // 尺寸不同不预取，免得同图占两份内存）
             java.util.List<Integer> poolIdx = heroIndices();
             for (int n = 0; n < Math.min(heroPoolSize(), poolIdx.size()); n++) {
+                if (Ui.lite32() && n != (heroIndex + 1) % Math.max(1, poolIdx.size()))
+                    continue; // 轻量档回调只预取下一张，不整池白解码
                 if (k.equals(HeroArt.keyOf(sourceKey,
                         posterAdapter.item(poolIdx.get(n))))) {
                     Ui.prefetchDirectImage(this, a.backdrop,
@@ -1475,9 +1687,16 @@ public class MainActivity extends TvActivity {
             Object model = Ui.picModel(poster);
             String fitKey = "fit|" + poster;
             if (model == null) {
+                // 刮削竖海报为空/无效退源图，不留蓝块
                 bannerPosterFit.setTag(null);
-                Glide.with(this).clear(bannerPosterFit);
-                bannerPosterFit.setImageDrawable(null);
+                if (!TextUtils.isEmpty(v.pic) && !v.pic.equals(poster)) {
+                    int fh = bannerHeightDp() - 36;
+                    Ui.loadImageFit(this, bannerPosterFit, v.pic,
+                            Ui.dp(this, fh * 2f / 3f), Ui.dp(this, fh));
+                } else {
+                    Glide.with(this).clear(bannerPosterFit);
+                    bannerPosterFit.setImageDrawable(null);
+                }
             } else if (fitKey.equals(bannerPosterFit.getTag())
                     && bannerPosterFit.getDrawable() != null) {
                 // 同图已出图不重发 Glide（轮播/onResume 重填时）
@@ -1485,9 +1704,10 @@ public class MainActivity extends TvActivity {
                 bannerPosterFit.setTag(fitKey);
                 int fitH = bannerHeightDp() - 36;
                 Glide.with(this).load(model)
-                        .override(Ui.dp(this, fitH * 2f / 3f), Ui.dp(this, fitH))
+                        .override(Ui.imgDim(Ui.dp(this, fitH * 2f / 3f)), Ui.imgDim(Ui.dp(this, fitH)))
                         .placeholder(new android.graphics.drawable.ColorDrawable(Ui.PANEL))
-                        .error(new android.graphics.drawable.ColorDrawable(Ui.PANEL))
+                        .error(new android.graphics.drawable.ColorDrawable(
+                                android.graphics.Color.TRANSPARENT))
                         .dontAnimate().fitCenter()
                         .listener(new com.bumptech.glide.request.RequestListener<
                                 android.graphics.drawable.Drawable>() {
@@ -1497,8 +1717,21 @@ public class MainActivity extends TvActivity {
                                     com.bumptech.glide.request.target.Target<
                                             android.graphics.drawable.Drawable> t,
                                     boolean first) {
-                                if (fitKey.equals(bannerPosterFit.getTag()))
+                                if (fitKey.equals(bannerPosterFit.getTag())) {
                                     bannerPosterFit.setTag(null);
+                                    // 竖海报失败退源图，不留 PANEL 蓝块
+                                    if (!TextUtils.isEmpty(v.pic)
+                                            && !v.pic.equals(poster)
+                                            && !isFinishing() && !isDestroyed()) {
+                                        int fh = bannerHeightDp() - 36;
+                                        bannerPosterFit.post(() ->
+                                                Ui.loadImageFit(MainActivity.this,
+                                                        bannerPosterFit, v.pic,
+                                                        Ui.dp(MainActivity.this,
+                                                                fh * 2f / 3f),
+                                                        Ui.dp(MainActivity.this, fh)));
+                                    }
+                                }
                                 return false;
                             }
                             @Override public boolean onResourceReady(
@@ -1524,23 +1757,26 @@ public class MainActivity extends TvActivity {
         // 标题：刮到官方 logo 艺术字就用 logo，没有退回衬线大字（照 A 字号档）
         String logo = art == null ? "" : art.logo;
         if (!logo.isEmpty()) {
-            bannerLogo.setVisibility(View.VISIBLE);
-            // 标题字先垫底，logo 出图再藏（内存命中时同帧藏，不闪）
+            // 先藏旧 logo 只显标题字，logo 出图再换（同高槽位）
+            bannerLogo.setVisibility(View.GONE);
             bannerTitle.setText(name);
-            bannerTitle.setTextSize(name.length() > 22 ? 27
-                    : name.length() > 13 ? 32 : 39);
+            bannerTitle.setTextSize(Ui.sp(this, name.length() > 22 ? 27
+                    : name.length() > 13 ? 32 : 39));
             bannerTitle.setVisibility(View.VISIBLE);
             loadLogoOrTitle(bannerLogo, bannerTitle, logo, 720, 200);
         } else {
+            try { Glide.with(this).clear(bannerLogo); } catch (Throwable ignored) {}
+            bannerLogo.setImageDrawable(null);
             bannerLogo.setVisibility(View.GONE);
             bannerTitle.setVisibility(View.VISIBLE);
             bannerTitle.setText(name);
             float size = name.length() > 22 ? 27 : name.length() > 13 ? 32 : 39;
-            bannerTitle.setTextSize(size);
+            bannerTitle.setTextSize(Ui.sp(this, size));
             bannerTitle.setLineSpacing(0, 1.18f);
         }
         String rating = art != null && !art.rating.isEmpty() ? "★ " + art.rating
                 : stripHtml(v.note);
+        bannerRating.setTextColor(Ui.focusColor());
         bannerRating.setText(rating);
         bannerRating.setVisibility(rating.isEmpty() ? View.GONE : View.VISIBLE);
         String meta = joinMeta(
@@ -1560,51 +1796,42 @@ public class MainActivity extends TvActivity {
     private void fillSide(int i, Movie.Video v, HeroArt art) {
         String backdrop = art != null && !art.backdrop.isEmpty() ? art.backdrop
                 : (v.backdrop == null ? "" : v.backdrop);
-        if (!backdrop.isEmpty()) {
-            // 有横图铺满；竖海报绝不硬裁进宽卡（封面截断），
-            // 小图柔底+右侧完整竖海报 Fit，与大横幅同规则
-            sideDims[i].setVisibility(View.GONE);
-            sidePosterFits[i].setVisibility(View.GONE);
-            loadHeroImg(sideImgs[i], backdrop,
-                    (v.pic != null && !v.pic.equals(backdrop)) ? v.pic
-                            : (art != null ? art.poster : ""), 720, 280);
-        } else {
-            String poster = art != null && !art.poster.isEmpty() ? art.poster : v.pic;
-            sideDims[i].setVisibility(View.VISIBLE);
-            sidePosterFits[i].setVisibility(View.VISIBLE);
-            loadHeroImg(sideImgs[i], poster, v.pic, 96, 96);
-            // 竖海报 Fit 失败退源封面：刮削海报打不开不留蓝块
-            if (poster != null && !poster.equals(v.pic) && poster.contains("/t/p/")) {
-                final int fi = i;
-                Ui.loadDirectImage(this, sidePosterFits[i], poster,
-                        Ui.dp(this, 82), Ui.dp(this, 122), () -> {
-                            if (!isFinishing() && !isDestroyed())
-                                Ui.loadImageFit(this, sidePosterFits[fi], v.pic,
-                                        Ui.dp(this, 82), Ui.dp(this, 122));
-                        });
-            } else {
-                Ui.loadImageFit(this, sidePosterFits[i], poster,
-                        Ui.dp(this, 82), Ui.dp(this, 122));
-            }
-        }
+        String poster = art != null && !art.poster.isEmpty() ? art.poster : v.pic;
+        // 右卡就铺满：有横图用横图，没有用海报，整卡 CENTER_CROP，
+        // 不柔底、不前景小图，卡尺寸/比例/焦点/文字不动。
+        String primary = !backdrop.isEmpty() ? backdrop : poster;
+        String fallback = v.pic != null && !v.pic.equals(primary) ? v.pic
+                : (art != null && !art.poster.equals(primary) ? art.poster : "");
+        int sideCount = Math.max(1, sideIndices().length);
+        int cardH = (bannerHeightDp() - 16 * (sideCount - 1)) / sideCount;
+        float contentW = 1280f - Ui.EDGE_DP * 2;
+        float weight = homeLayout == Ui.HOME_EMBY ? 1.85f : 1.9f;
+        float cardWDp = (contentW - 16f) / (weight + 1f);
+        loadHeroImg(sideImgs[i], primary, fallback,
+                Math.min(1280, Ui.dp(this, cardWDp)),
+                Math.min(1280, Ui.dp(this, cardH)));
         String name = v.name == null ? "" : v.name;
         String logo = art == null ? "" : art.logo;
         if (!logo.isEmpty()) {
-            sideLogos[i].setVisibility(View.VISIBLE);
+            sideLogos[i].setVisibility(View.GONE);
             sideTitles[i].setText(name);
-            sideTitles[i].setTextSize(name.length() > 18 ? 16
-                    : name.length() > 11 ? 18 : 21);
+            sideTitles[i].setTextSize(Ui.sp(this, name.length() > 18 ? 16
+                    : name.length() > 11 ? 18 : 21));
             sideTitles[i].setVisibility(View.VISIBLE);
             loadLogoOrTitle(sideLogos[i], sideTitles[i], logo, 480, 160);
         } else {
+            try { Glide.with(this).clear(sideLogos[i]); } catch (Throwable ignored) {}
+            sideLogos[i].setImageDrawable(null);
             sideLogos[i].setVisibility(View.GONE);
             sideTitles[i].setVisibility(View.VISIBLE);
             sideTitles[i].setText(name);
-            sideTitles[i].setTextSize(name.length() > 18 ? 16 : name.length() > 11 ? 18 : 21);
+            sideTitles[i].setTextSize(Ui.sp(this,
+                    name.length() > 18 ? 16 : name.length() > 11 ? 18 : 21));
             sideTitles[i].setLineSpacing(0, 1.18f);
         }
         String rating = art != null && !art.rating.isEmpty() ? "★ " + art.rating
                 : stripHtml(v.note);
+        sideRatings[i].setTextColor(Ui.focusColor());
         sideRatings[i].setText(rating);
         sideRatings[i].setVisibility(rating.isEmpty() ? View.GONE : View.VISIBLE);
         String meta = joinMeta(
@@ -1625,9 +1852,9 @@ public class MainActivity extends TvActivity {
         columns = columnsForLayout(layout);
         if (posterGrid != null) {
             GridLayoutManager lm2 = new GridLayoutManager(this, columns);
-            lm2.setInitialPrefetchItemCount(columns * 3);
+            lm2.setInitialPrefetchItemCount(Ui.lite32() ? columns / 2 : columns);
             posterGrid.setLayoutManager(lm2);
-            posterGrid.setItemViewCacheSize(columns * 3);
+            posterGrid.setItemViewCacheSize(Ui.lite32() ? columns : columns * 2);
             posterGrid.getRecycledViewPool().clear();
             if (posterAdapter != null) {
                 posterGrid.setAdapter(posterAdapter);
@@ -1816,6 +2043,7 @@ public class MainActivity extends TvActivity {
     }
 
     private void showDisclaimerGate() {
+        if (disclaimerPanel == null) buildDisclaimerPanel();
         disclaimerPanel.setVisibility(View.VISIBLE);
         disclaimerPanel.bringToFront();
         disclaimerAcceptBtn.post(disclaimerAcceptBtn::requestFocus);
@@ -1909,11 +2137,51 @@ public class MainActivity extends TvActivity {
                         }
                     }
                 }
+                // 各分类第一页快照一并读回内存（过期/串源的不收）
+                java.util.Map<String, List<Movie.Video>> snapFeeds =
+                        new java.util.LinkedHashMap<>();
+                org.json.JSONObject feedsObj = o.optJSONObject("feeds");
+                if (feedsObj != null && !snapSourceKey.isEmpty()) {
+                    long nowMs = System.currentTimeMillis();
+                    java.util.Iterator<String> feedKeys = feedsObj.keys();
+                    while (feedKeys.hasNext()) {
+                        String feedCatId = feedKeys.next();
+                        org.json.JSONObject feed = feedsObj.optJSONObject(feedCatId);
+                        if (feed == null) continue;
+                        long at = feed.optLong("at", 0);
+                        if (at > 0 && nowMs - at > 30L * 24 * 3600 * 1000)
+                            continue;
+                        List<Movie.Video> feedVideos = new ArrayList<>();
+                        org.json.JSONArray fv = feed.optJSONArray("videos");
+                        if (fv != null) for (int i = 0; i < fv.length(); i++) {
+                            org.json.JSONObject v = fv.optJSONObject(i);
+                            if (v == null) continue;
+                            Movie.Video video = new Movie.Video();
+                            video.id = v.optString("id");
+                            video.name = v.optString("name");
+                            video.pic = v.optString("pic");
+                            video.note = v.optString("note");
+                            video.sourceKey = v.optString("sourceKey");
+                            video.tag = v.optString("tag");
+                            video.action = v.optString("action");
+                            video.year = v.optInt("year");
+                            video.type = v.optString("type");
+                            video.area = v.optString("area");
+                            video.yearText = v.optString("yearText");
+                            video.style = v.optString("style");
+                            feedVideos.add(video);
+                        }
+                        if (!feedVideos.isEmpty())
+                            snapFeeds.put(categorySnapshotKey(api,
+                                    snapSourceKey, feedCatId), feedVideos);
+                    }
+                }
                 if (snapCats.isEmpty() && snapVideos.isEmpty()) return;
                 main.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     if (gen != homeCacheGen) return;
                     if (!api.equals(Hawk.get(HawkConfig.API_URL, ""))) return;
+                    categorySnapshots.putAll(snapFeeds);
                     commitHomeSnapshot(snapSourceKey, snapName, snapCats,
                             snapVideos, snapCatId, snapCatIndex);
                 });
@@ -1960,7 +2228,21 @@ public class MainActivity extends TvActivity {
         loadingList = false;
         setStatus("");
         snapshotCategories = !categories.isEmpty();
+        shownContentSourceKey = sourceKey;
+        postersCategoryId = snapCatId == null ? "" : snapCatId;
         updateFilterBar();
+    }
+
+    /** 联网失败/空返回保留已显示的同站源内容（上游 keepSnapshot）：
+     *  快照或真实内容还在屏上就不清分类海报，只提示未更新；
+     *  内容属于别的站源（刚切源）不保留，免得串源。 */
+    private boolean keepShownHomeContent() {
+        if (categories.isEmpty() && posterAdapter.getItemCount() == 0) return false;
+        if (!shownContentSourceKey.isEmpty()
+                && !shownContentSourceKey.equals(sourceKey)) return false;
+        homeRefreshPending = true;
+        setStatus("首页暂未更新，已保留上次的内容");
+        return true;
     }
 
     private void stashHomeSnapshot(String api) {
@@ -1991,6 +2273,17 @@ public class MainActivity extends TvActivity {
         return true;
     }
 
+    /** 快照条目字段（海报/标题/备注评分/年份/类型/地区等渲染要用的）。 */
+    private static org.json.JSONObject videoSnapshotJson(Movie.Video v)
+            throws Exception {
+        return new org.json.JSONObject()
+                .put("id", v.id).put("name", v.name).put("pic", v.pic)
+                .put("note", v.note).put("sourceKey", v.sourceKey)
+                .put("tag", v.tag).put("action", v.action)
+                .put("year", v.year).put("type", v.type).put("area", v.area)
+                .put("yearText", v.yearText).put("style", v.style);
+    }
+
     private void saveHomeCache(List<Movie.Video> videos, String catId) {
         if (categories.isEmpty() || videos == null || videos.isEmpty()
                 || TextUtils.isEmpty(catId)) return;
@@ -2010,8 +2303,19 @@ public class MainActivity extends TvActivity {
         final String sk = sourceKey;
         final String name = sourceBtn.getText().toString();
         final List<MovieSort.SortData> catsCopy = new ArrayList<>(categories);
+        final int feedCap = Ui.lite32() ? 24 : 48;
         final List<Movie.Video> vidsCopy =
-                new ArrayList<>(videos.subList(0, Math.min(videos.size(), 36)));
+                new ArrayList<>(videos.subList(0, Math.min(videos.size(), feedCap)));
+        // 各分类快照只存默认筛选的第一页：带筛选选择的结果不覆盖默认份，
+        // 点分类秒铺的才不会是上次筛选后的样子。空数据不许覆盖（入口已挡）。
+        boolean defaultFilter = categories.get(catIdx).filterSelect == null
+                || categories.get(catIdx).filterSelect.isEmpty();
+        if (defaultFilter && !sourceKey.isEmpty()) {
+            categorySnapshots.put(categorySnapshotKey(
+                    Hawk.get(HawkConfig.API_URL, ""), sourceKey, catId),
+                    new ArrayList<>(vidsCopy));
+        }
+        final boolean saveFeed = defaultFilter;
         new Thread(() -> {
             try {
                 org.json.JSONObject o = new org.json.JSONObject();
@@ -2054,14 +2358,76 @@ public class MainActivity extends TvActivity {
                 o.put("cats", cats);
                 org.json.JSONArray vids = new org.json.JSONArray();
                 for (Movie.Video v : vidsCopy) {
-                    vids.put(new org.json.JSONObject()
-                            .put("id", v.id).put("name", v.name).put("pic", v.pic)
-                            .put("note", v.note).put("sourceKey", v.sourceKey)
-                            .put("tag", v.tag).put("action", v.action));
+                    vids.put(videoSnapshotJson(v));
                 }
                 o.put("videos", vids);
-                Hawk.put(homeCacheKey(api), o.toString());
-                Hawk.put("native_home_cache", o.toString());
+                // 各分类第一页合并落盘：读旧 feeds 保留别的分类，只更新本分类；
+                // 过期（30 天）清理、份数封顶（16/轻量 8，留最近更新的）。
+                org.json.JSONObject feeds = new org.json.JSONObject();
+                try {
+                    String oldJson = Hawk.get(homeCacheKey(api), "");
+                    if (!oldJson.isEmpty()) {
+                        org.json.JSONObject old = new org.json.JSONObject(oldJson);
+                        // 旧快照属于别的站源时 feeds 不带过来，不串源
+                        if (sk.equals(old.optString("sourceKey"))) {
+                            org.json.JSONObject oldFeeds =
+                                    old.optJSONObject("feeds");
+                            if (oldFeeds != null) feeds = oldFeeds;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                if (saveFeed) {
+                    feeds.put(catId, new org.json.JSONObject()
+                            .put("at", System.currentTimeMillis())
+                            .put("videos", vids));
+                }
+                long nowMs = System.currentTimeMillis();
+                java.util.List<String> feedIds = new ArrayList<>();
+                java.util.Iterator<String> fk = feeds.keys();
+                while (fk.hasNext()) feedIds.add(fk.next());
+                final org.json.JSONObject feedsRef = feeds;
+                feedIds.sort((a, b) -> Long.compare(
+                        feedsRef.optJSONObject(b) == null ? 0
+                                : feedsRef.optJSONObject(b).optLong("at", 0),
+                        feedsRef.optJSONObject(a) == null ? 0
+                                : feedsRef.optJSONObject(a).optLong("at", 0)));
+                int feedMax = Ui.lite32() ? 8 : 16;
+                for (int i = 0; i < feedIds.size(); i++) {
+                    org.json.JSONObject f = feeds.optJSONObject(feedIds.get(i));
+                    long at = f == null ? 0 : f.optLong("at", 0);
+                    if (i >= feedMax
+                            || (at > 0 && nowMs - at > 30L * 24 * 3600 * 1000))
+                        feeds.remove(feedIds.get(i));
+                }
+                o.put("feeds", feeds);
+                String snapJson = o.toString();
+                Hawk.put(homeCacheKey(api), snapJson);
+                Hawk.put("native_home_cache", snapJson);
+                // 真落盘到存储页统计的目录：旧版只存 Hawk，存储页
+                // 首页快照恒 0B 0 项，看着像没存过。文件与 Hawk 同内容，
+                // 读取仍走 Hawk，文件供统计/清理，清理后下次保存重建。
+                try {
+                    java.io.File dir = new java.io.File(getFilesDir(),
+                            "home_snapshot");
+                    if (!dir.exists()) dir.mkdirs();
+                    java.io.File tmp = new java.io.File(dir,
+                            homeCacheKey(api) + ".json.tmp");
+                    try (java.io.FileOutputStream fos =
+                                 new java.io.FileOutputStream(tmp)) {
+                        fos.write(snapJson.getBytes(
+                                java.nio.charset.StandardCharsets.UTF_8));
+                    }
+                    java.io.File dst = new java.io.File(dir,
+                            homeCacheKey(api) + ".json");
+                    if (!tmp.renameTo(dst)) {
+                        try (java.io.FileOutputStream fos =
+                                     new java.io.FileOutputStream(dst)) {
+                            fos.write(snapJson.getBytes(
+                                    java.nio.charset.StandardCharsets.UTF_8));
+                        }
+                        tmp.delete();
+                    }
+                } catch (Throwable ignored) {}
             } catch (Throwable ignored) {}
         }, "save-home-cache").start();
     }
@@ -2105,11 +2471,11 @@ public class MainActivity extends TvActivity {
             // 只填了直播源、没填点播接口也要预加载直播：旧版预加载只挂
             // 点播接口就绪后（onConfigReady），这种填法永不预热，
             // 首次进直播现拉配置+订阅。preload 自带去重/失败重试。
-            main.postDelayed(LiveLoader::preload, 800);
+            main.postDelayed(LiveLoader::preload, Ui.lite32() ? 10000 : 800);
             return;
         }
         configLoading = true;
-        setStatus(""); // 后台加载不提示（Koh）
+        setStatus("");
         new Thread(() -> {
             ApiConfig.get().loadConfig(!forceRefresh, new ApiConfig.LoadConfigCallback() {
                 @Override public void success() {
@@ -2141,10 +2507,15 @@ public class MainActivity extends TvActivity {
                         configLoading = false;
                         if ("接口已切换".equals(msg)) return;
                         if (rollbackApiSwitch(apiUrl)) return;
+                        if (keepShownHomeContent()) return;
                         setStatus("接口加载失败：" + msg + "（去设置检查地址）");
                     });
                 }
-                @Override public void notice(String msg) {}
+                @Override public void notice(String msg) {
+                    main.post(() -> {
+                        if (gen == configGeneration) setStatus(msg);
+                    });
+                }
             }, MainActivity.this);
         }, "load-config").start();
     }
@@ -2175,13 +2546,13 @@ public class MainActivity extends TvActivity {
         if (bean == null || bean.getType() != 3) return false;
         String api = bean.getApi() == null ? "" : bean.getApi();
         if (api.contains(".js") || api.contains(".py")) return false;
-        if (ApiConfig.isNodeJsSource(bean)) return false;
         return TextUtils.isEmpty(bean.getJar());
     }
 
     private void onConfigReady(int gen) {
         if (gen != configGeneration) return;
         configLoading = false;
+        setStatus("");
         applySourcePrefs();
         SourceBean home = ApiConfig.get().getHomeSourceBean();
         if (home == null || TextUtils.isEmpty(home.getKey())) {
@@ -2189,6 +2560,7 @@ public class MainActivity extends TvActivity {
             if (list == null || list.isEmpty()) {
                 // 配置能解析但没站源同样算切换失败，回滚原接口
                 if (rollbackApiSwitch(Hawk.get(HawkConfig.API_URL, ""))) return;
+                if (keepShownHomeContent()) return;
                 setStatus("接口里没有站源，检查接口地址。");
                 return;
             }
@@ -2208,16 +2580,20 @@ public class MainActivity extends TvActivity {
             ArrayList<String> lines = Hawk.get(HawkConfig.API_LINE_LIST,
                     new ArrayList<String>());
             if (lines != null) {
+                int prefetched = 0;
                 for (String line : lines) {
                     String url = HistoryHelper.getApiLineUrl(line);
                     if (!TextUtils.isEmpty(url) && !url.equals(current)) {
                         ApiConfig.get().prefetchConfig(url);
+                        // 预取封顶：轻量档 1 条、64 位 8 条（31：旧版
+                        // 64 位全部接口一起预取抢带宽/线程）
+                        if (++prefetched >= (Ui.lite32() ? 1 : 8)) break;
                     }
                 }
             }
         } catch (Throwable ignored) {}
         // 首页就绪后空闲预加载直播，首次进直播不用现拉配置+订阅
-        main.postDelayed(LiveLoader::preload, 2500);
+        main.postDelayed(LiveLoader::preload, Ui.lite32() ? 10000 : 2500);
     }
 
     // ViewModel 与观察者只建一次：旧版每次切换新建 VM 加 observeForever，
@@ -2226,11 +2602,11 @@ public class MainActivity extends TvActivity {
     private void ensureVms() {
         if (sortVm == null) {
             sortVm = new SourceViewModel();
-            sortVm.sortResult.observeForever(this::onSortResult);
+            sortVm.sortResult.observeForever(sortObserver);
         }
         if (listVm == null) {
             listVm = new SourceViewModel();
-            listVm.listResult.observeForever(this::onListResult);
+            listVm.listResult.observeForever(listObserver);
         }
     }
 
@@ -2248,16 +2624,23 @@ public class MainActivity extends TvActivity {
                     && categoryIndex < categories.size()) {
                 prevCatId = categories.get(categoryIndex).id;
             }
-            categories = new ArrayList<>();
-            if (data.classes != null && data.classes.sortList != null) categories.addAll(data.classes.sortList);
-            if (!categories.isEmpty()) homeCacheGen++; // 真实数据已到，快照解析作废
-            if (categories.isEmpty()) {
+            List<MovieSort.SortData> nextCats = new ArrayList<>();
+            if (data.classes != null && data.classes.sortList != null) nextCats.addAll(data.classes.sortList);
+            if (nextCats.isEmpty()) {
+                // 失败/空对象 {} 不许清掉已铺快照或已显示分类（上游同修），
+                // 也不覆盖落盘快照；没内容可留才报失败等手动重试。
+                if (keepShownHomeContent()) return;
+                categories = new ArrayList<>();
                 categoryAdapter.notifyDataSetChanged();
                 categoryIndex = -1;
                 updateFilterBar();
                 setStatus(data.requestFailed ? "分类加载失败，按首页重试" : "这个站源没有分类");
                 return;
             }
+            categories = nextCats;
+            homeRefreshPending = false;
+            shownContentSourceKey = sourceKey;
+            homeCacheGen++; // 真实数据已到，快照解析作废
             if (prevCatId != null) {
                 for (int i = 0; i < categories.size(); i++) {
                     if (prevCatId.equals(categories.get(i).id)) {
@@ -2283,6 +2666,7 @@ public class MainActivity extends TvActivity {
                     : (data.list != null ? data.list.videoList : null);
             if (home != null && !home.isEmpty()) {
                 if (!samePosters(home)) posterAdapter.setItems(home);
+                postersCategoryId = categories.get(0).id;
                 setStatus("");
                 saveHomeCache(home, categories.get(0).id);
             }
@@ -2417,11 +2801,21 @@ public class MainActivity extends TvActivity {
         }
         filterAdapter.notifyDataSetChanged();
         boolean has = !filterChips.isEmpty();
-        filterList.setVisibility(has && showFilters() ? View.VISIBLE : View.GONE);
+        boolean showRow = has && showFilters();
+        // 筛选行/钮隐藏前救焦点，不甩首页
+        View curFocus = getCurrentFocus();
+        if (!showRow && curFocus != null && isDescendant(filterList, curFocus)) {
+            if (has && filterToggleBtn != null) filterToggleBtn.requestFocus();
+            else focusFirstCategory();
+        } else if (!has && curFocus == filterToggleBtn) {
+            focusFirstCategory();
+        }
+        filterList.setVisibility(showRow ? View.VISIBLE : View.GONE);
         if (filterToggleBtn != null) {
             filterToggleBtn.setVisibility(has ? View.VISIBLE : View.GONE);
+            // 筛选钮颜色口径统一跟焦点框
             filterToggleBtn.setTextColor(Ui.capsuleTextColor(
-                    showFilters() ? Ui.PINK : Ui.MUTED));
+                    showFilters() ? Ui.focusColor() : Ui.MUTED));
             filterToggleBtn.setContentDescription(
                     showFilters() ? "隐藏筛选" : "显示筛选");
         }
@@ -2463,32 +2857,31 @@ public class MainActivity extends TvActivity {
         for (int i = 0; i < filterChips.size(); i++) {
             if (chipSelected(filterChips.get(i))) { target = i; break; }
         }
-        final int t = target;
-        RecyclerView.ViewHolder vh = filterList.findViewHolderForAdapterPosition(t);
-        if (vh != null) { vh.itemView.requestFocus(); return; }
-        filterList.scrollToPosition(t);
-        filterList.post(() -> {
-            RecyclerView.ViewHolder v2 =
-                    filterList.findViewHolderForAdapterPosition(t);
-            if (v2 != null) v2.itemView.requestFocus();
-            else focusFirstCategory();
-        });
+        focusFilterAt(target);
     }
 
     private void focusFilterAt(int pos) {
         if (pos < 0 || pos >= filterChips.size()) return;
         RecyclerView.ViewHolder vh = filterList.findViewHolderForAdapterPosition(pos);
-        if (vh != null) { vh.itemView.requestFocus(); return; }
+        if (vh != null && vh.itemView.requestFocus()) return;
         filterList.scrollToPosition(pos);
+        retryFilterFocus(pos, 0);
+    }
+
+    private void retryFilterFocus(int pos, int attempt) {
         filterList.post(() -> {
-            RecyclerView.ViewHolder v2 =
+            RecyclerView.ViewHolder vh =
                     filterList.findViewHolderForAdapterPosition(pos);
-            if (v2 != null) v2.itemView.requestFocus();
+            if (vh != null && vh.itemView.requestFocus()) return;
+            if (attempt < 5) retryFilterFocus(pos, attempt + 1);
+            // 落不上停原地，不甩分类/首页
         });
     }
 
     /** 分类行下方落点：有筛选栏先落筛选栏，否则横幅/海报墙（原行为）。 */
     private void focusBelowCategoryRow() {
+        categoryReturnPos = Math.max(0, categoryIndex);
+        bannerReturnPosterPos = 0;
         if (filterVisible()) { focusFirstFilter(); return; }
         if (bannerVisible()) focusBanner();
         else if (posterAdapter.getItemCount() > 0) focusPoster(0);
@@ -2514,7 +2907,7 @@ public class MainActivity extends TvActivity {
             h.btn.setContentDescription(chip.groupName.isEmpty()
                     ? chip.label : chip.groupName + " " + chip.label);
             h.btn.setTextColor(Ui.capsuleTextColor(
-                    chipSelected(chip) ? Ui.PINK : Ui.TEXT));
+                    chipSelected(chip) ? Ui.focusColor() : Ui.MUTED));
             RecyclerView.LayoutParams lp =
                     (RecyclerView.LayoutParams) h.btn.getLayoutParams();
             lp.rightMargin = Ui.dp(MainActivity.this,
@@ -2583,7 +2976,14 @@ public class MainActivity extends TvActivity {
             if (pendingListCategoryId == null
                     || !pendingListCategoryId.equals(currentCatId)) return;
             loadingList = false;
-            if (data == null || data.movie == null || data.movie.videoList == null) {
+            if (data == null || data.movie == null || data.movie.videoList == null
+                    || (replace && targetPage == 1 && data.movie.videoList.isEmpty())) {
+                // 失败/空返回保留同分类已显示海报，不清墙、不冲快照；
+                // 换到别的分类的空结果照常报空，不拿旧分类海报冒充。
+                if (replace && folderId == null
+                        && pendingListCategoryId.equals(postersCategoryId)
+                        && posterAdapter.getItemCount() > 0
+                        && keepShownHomeContent()) return;
                 if (replace) setStatus("「" + title + "」加载失败或为空，返回换一个试试");
                 return;
             }
@@ -2596,6 +2996,7 @@ public class MainActivity extends TvActivity {
                 homeCacheGen++; // 真实列表已到，迟到的快照解析不许覆盖
                 if (!samePosters(data.movie.videoList))
                     posterAdapter.setItems(data.movie.videoList);
+                if (folderId == null) postersCategoryId = pendingListCategoryId;
                 if (targetPage == 1 && folderId == null)
                     saveHomeCache(data.movie.videoList, pendingListCategoryId);
                 if (replace && folderId != null && posterAdapter.getItemCount() > 0)
@@ -2638,7 +3039,9 @@ public class MainActivity extends TvActivity {
         int lastVisible = lm == null ? -1 : lm.findLastVisibleItemPosition();
         if (lastVisible >= 0) start = lastVisible + 1;
         else start = Math.min(from, columns * 2);
-        int end = Math.min(count, start + columns * 2);
+        // 预取只取下一行；32 位轻量档再减半行
+        int end = Math.min(count,
+                start + (Ui.lite32() ? Math.max(1, columns / 2) : columns));
         int w = posterWidth(), h = posterHeight();
         for (int i = start; i < end; i++) {
             String pic = posterAdapter.item(i).pic;
@@ -2650,7 +3053,10 @@ public class MainActivity extends TvActivity {
                 it.next(); it.remove();
             }
             Object model = Ui.picModel(pic);
-            if (model != null) Glide.with(this).load(model).override(w, h).preload();
+            if (model != null) Glide.with(this).load(model)
+                    .override(Ui.imgDim(w), Ui.imgDim(h))
+                    .format(com.bumptech.glide.load.DecodeFormat.PREFER_RGB_565)
+                    .preload();
         }
     }
 
@@ -2874,6 +3280,9 @@ public class MainActivity extends TvActivity {
     }
 
     private void showManagePanel(SourceBean bean) {
+        if (!resumed || isFinishing() || isDestroyed()) return; // 18
+        if (apiPanel != null) apiPanel.setVisibility(View.GONE); // 31 面板互斥
+        if (managePanel == null) buildManagePanel();
         manageBean = bean;
         manageDeleteArmed = false;
         manageDeleteBtn.setText("删除该站源");
@@ -2888,24 +3297,26 @@ public class MainActivity extends TvActivity {
         View first = managePinBtn.getVisibility() == View.VISIBLE ? managePinBtn
                 : manageDownBtn.getVisibility() == View.VISIBLE ? manageDownBtn
                 : manageDeleteBtn;
-        first.post(first::requestFocus);
+        first.postDelayed(() -> {
+            if (!resumed || managePanel.getVisibility() != View.VISIBLE)
+                return;
+            View cur = getCurrentFocus();
+            if (cur != null && isDescendant(managePanel, cur)) return;
+            first.requestFocus();
+        }, 50);
     }
 
     private void hideManagePanel(boolean backToPicker) {
-        managePanel.setVisibility(View.GONE);
+        if (managePanel != null) managePanel.setVisibility(View.GONE);
         manageBean = null;
-        if (backToPicker && sourcePanel.getVisibility() == View.VISIBLE) {
+        if (backToPicker && sourcePanel != null
+                && sourcePanel.getVisibility() == View.VISIBLE) {
             int target = 0;
             for (int i = 0; i < pickerSources.size(); i++) {
                 if (pickerSources.get(i).getKey() != null
                         && pickerSources.get(i).getKey().equals(sourceKey)) target = i;
             }
-            final int t = target;
-            sourceList.scrollToPosition(t);
-            sourceList.post(() -> {
-                RecyclerView.ViewHolder vh = sourceList.findViewHolderForAdapterPosition(t);
-                if (vh != null) vh.itemView.requestFocus();
-            });
+            focusPanelRow(sourceList, target, sourcePanel); // 20 重试验真
         }
     }
 
@@ -2974,16 +3385,11 @@ public class MainActivity extends TvActivity {
         Toast.makeText(this, "已删除「" + bean.getName() + "」", Toast.LENGTH_SHORT).show();
         if (wasCurrent && fallback != null) {
             // 删掉当前源自动切相邻源（照原版 A）
-            sourcePanel.setVisibility(View.GONE);
+            if (sourcePanel != null) sourcePanel.setVisibility(View.GONE);
             pickSource(fallback);
         } else {
             int target = Math.max(0, Math.min(idx, pickerSources.size() - 1));
-            sourceList.scrollToPosition(target);
-            sourceList.post(() -> {
-                RecyclerView.ViewHolder vh =
-                        sourceList.findViewHolderForAdapterPosition(target);
-                if (vh != null) vh.itemView.requestFocus();
-            });
+            focusPanelRow(sourceList, target, sourcePanel);
         }
     }
 
@@ -3029,7 +3435,7 @@ public class MainActivity extends TvActivity {
         llp.topMargin = Ui.dp(this, 10);
         panel.addView(sourceList, llp);
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 228), Ui.dp(this, 520));
+                Ui.dp(this, 228), Ui.dp(this, panelHeightDp()));
         plp.gravity = Gravity.CENTER;
         sourcePanel.addView(panel, plp);
         rootFrame.addView(sourcePanel, new FrameLayout.LayoutParams(
@@ -3037,11 +3443,16 @@ public class MainActivity extends TvActivity {
     }
 
     private void showSourcePicker() {
+        if (!resumed || isFinishing() || isDestroyed()) return; // 18
+        // 31：面板互斥，不与接口/管理面板叠
+        if (apiPanel != null) apiPanel.setVisibility(View.GONE);
+        if (managePanel != null) managePanel.setVisibility(View.GONE);
         List<SourceBean> list = ApiConfig.get().getSourceBeanList();
         if (list == null || list.isEmpty()) {
             Toast.makeText(this, "还没加载接口，先去设置填地址", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (sourcePanel == null) buildSourcePanel();
         pickerSources = new ArrayList<>(list);
         sourceList.getAdapter().notifyDataSetChanged();
         sourcePanel.setVisibility(View.VISIBLE);
@@ -3049,21 +3460,16 @@ public class MainActivity extends TvActivity {
         for (int i = 0; i < pickerSources.size(); i++) {
             if (pickerSources.get(i).getKey() != null && pickerSources.get(i).getKey().equals(sourceKey)) checked = i;
         }
-        final int target = checked;
-        sourceList.scrollToPosition(target);
-        sourceList.post(() -> {
-            RecyclerView.ViewHolder vh = sourceList.findViewHolderForAdapterPosition(target);
-            if (vh != null) vh.itemView.requestFocus();
-        });
+        focusPanelRow(sourceList, checked, sourcePanel); // 20 重试验真
     }
 
     private void hideSourcePicker() {
-        sourcePanel.setVisibility(View.GONE);
+        if (sourcePanel != null) sourcePanel.setVisibility(View.GONE);
         sourceBtn.requestFocus();
     }
 
     private void pickSource(SourceBean bean) {
-        sourcePanel.setVisibility(View.GONE);
+        if (sourcePanel != null) sourcePanel.setVisibility(View.GONE);
         ensureVms();
         if (!sourceKey.isEmpty() && !sourceKey.equals(bean.getKey())) {
             sortVm.cancelHomeRequests(sourceKey);
@@ -3071,6 +3477,7 @@ public class MainActivity extends TvActivity {
         }
         listGeneration++;
         loadingList = false;
+        setStatus(""); // 切站源清旧状态提示（已到底/失败不串到新站源）
         ApiConfig.get().setSourceBean(bean);
         sourceKey = bean.getKey();
         sourceBtn.setText(bean.getName());
@@ -3163,6 +3570,12 @@ public class MainActivity extends TvActivity {
     }
 
     private static void startLogoAnimation(android.graphics.drawable.Drawable d) {
+        if (Ui.lite32()) {
+            // 轻量档动图 logo 静止首帧：Glide 可见时会自动播，必须显式停
+            if (d instanceof android.graphics.drawable.Animatable)
+                ((android.graphics.drawable.Animatable) d).stop();
+            return;
+        }
         if (d instanceof android.graphics.drawable.Animatable) {
             android.graphics.drawable.Animatable a =
                     (android.graphics.drawable.Animatable) d;
@@ -3331,7 +3744,7 @@ public class MainActivity extends TvActivity {
         llp.topMargin = Ui.dp(this, 10);
         panel.addView(apiList, llp);
         FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 228), Ui.dp(this, 520));
+                Ui.dp(this, 228), Ui.dp(this, panelHeightDp()));
         plp.gravity = Gravity.CENTER;
         apiPanel.addView(panel, plp);
         rootFrame.addView(apiPanel, new FrameLayout.LayoutParams(
@@ -3339,6 +3752,11 @@ public class MainActivity extends TvActivity {
     }
 
     private void showApiPicker() {
+        if (!resumed || isFinishing() || isDestroyed()) return; // 18
+        // 31：面板互斥
+        if (sourcePanel != null) sourcePanel.setVisibility(View.GONE);
+        if (managePanel != null) managePanel.setVisibility(View.GONE);
+        if (apiPanel == null) buildApiPanel();
         String current = Hawk.get(HawkConfig.API_URL, "");
         pickerApis = new ArrayList<>();
         ArrayList<String> lines = Hawk.get(HawkConfig.API_LINE_LIST, new ArrayList<String>());
@@ -3363,9 +3781,15 @@ public class MainActivity extends TvActivity {
         pickerApis.add(new String[]{"接口管理（添加接口）", ""});
         // 打开切换面板就后台预取其他接口配置进缓存，点下去直接命中本地，
         // 不等配置网络往返（只补缺失缓存，异步不挡面板）。
+        // 31：预取封顶（轻量档 4 条、64 位 8 条），旧版全部接口
+        // 一起预取，接口多时打开面板就打爆带宽/线程。
+        int prefetchCap = Ui.lite32() ? 4 : 8;
+        int prefetched = 0;
         for (String[] it : pickerApis) {
+            if (prefetched >= prefetchCap) break;
             if (!it[1].isEmpty() && !it[1].equals(current)) {
                 ApiConfig.get().prefetchConfig(it[1]);
+                prefetched++;
             }
         }
         apiList.getAdapter().notifyDataSetChanged();
@@ -3374,12 +3798,7 @@ public class MainActivity extends TvActivity {
         for (int i = 0; i < pickerApis.size(); i++) {
             if (pickerApis.get(i)[1].equals(current)) { target = i; break; }
         }
-        final int t = target;
-        apiList.scrollToPosition(t);
-        apiList.post(() -> {
-            RecyclerView.ViewHolder vh = apiList.findViewHolderForAdapterPosition(t);
-            if (vh != null) vh.itemView.requestFocus();
-        });
+        focusPanelRow(apiList, target, apiPanel); // 20 重试验真
     }
 
     private String apiNameFromHistory(String url) {
@@ -3402,12 +3821,12 @@ public class MainActivity extends TvActivity {
     }
 
     private void hideApiPicker() {
-        apiPanel.setVisibility(View.GONE);
+        if (apiPanel != null) apiPanel.setVisibility(View.GONE);
         apiLogoBtn.requestFocus();
     }
 
     private void pickApi(String[] item) {
-        apiPanel.setVisibility(View.GONE);
+        if (apiPanel != null) apiPanel.setVisibility(View.GONE);
         if (TextUtils.isEmpty(item[1])) {
             // 接口管理：去设置填/加接口。回来 onResume 比对接口地址，
             // 变了就 switchApiUi 刷新，不再回来还是旧接口。
@@ -3426,6 +3845,7 @@ public class MainActivity extends TvActivity {
      *  加载失败按 pendingApiSwitch 回滚到原接口。 */
     private void switchApiUi(String from, String to) {
         if (to == null || to.equals(from)) return;
+        setStatus(""); // 切接口先清旧状态提示，秒显快照也不带旧「已到底」
         homeCacheGen++; // 旧接口在飞的快照解析作废
         if (!TextUtils.isEmpty(from)) stashHomeSnapshot(from);
         // 记回滚目标：连续切换时保留最初那个成功接口，不回滚到半路的坏接口
@@ -3456,11 +3876,14 @@ public class MainActivity extends TvActivity {
     }
 
     private void clearHomeUi() {
+        setStatus("");
         posterAdapter.setItems(new ArrayList<>());
         categories = new ArrayList<>();
         categoryIndex = -1;
         categoryAdapter.notifyDataSetChanged();
         snapshotCategories = false;
+        shownContentSourceKey = "";
+        postersCategoryId = "";
         page = 1;
         pageCount = 1;
         heroIndex = 0;
@@ -3494,6 +3917,7 @@ public class MainActivity extends TvActivity {
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        noteUserKey(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int code = event.getKeyCode();
             View cur = getCurrentFocus();
@@ -3566,11 +3990,14 @@ public class MainActivity extends TvActivity {
                 }
                 if (code == KeyEvent.KEYCODE_DPAD_UP) {
                     if (filterVisible()) focusFirstFilter();
-                    else focusFirstCategory();
+                    else focusCategoryPos(categoryReturnPos >= 0
+                            ? categoryReturnPos : Math.max(0, categoryIndex));
                     return true;
                 }
                 if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    if (posterAdapter.getItemCount() > 0) focusPoster(0);
+                    if (posterAdapter.getItemCount() > 0)
+                        focusPoster(Math.min(bannerReturnPosterPos,
+                                posterAdapter.getItemCount() - 1));
                     return true;
                 }
             }
@@ -3581,7 +4008,7 @@ public class MainActivity extends TvActivity {
                 if (code == KeyEvent.KEYCODE_DPAD_UP) {
                     if (sideIdx == 0) {
                         if (filterVisible()) focusFirstFilter();
-                        else focusFirstCategory();
+                        else focusCategoryNearestX(cur);
                     } else sideCards[sideIdx - 1].requestFocus();
                     return true;
                 }
@@ -3665,11 +4092,13 @@ public class MainActivity extends TvActivity {
                     focusPoster(0);
                     return true;
                 }
+                final View posterChild = child;
                 if (Ui.moveGridFocus(posterGrid, columns, posterAdapter.getItemCount(), pos, code,
                         () -> {
+                            bannerReturnPosterPos = Math.max(0, pos);
                             if (bannerVisible()) focusBanner();
                             else if (filterVisible()) focusFirstFilter();
-                            else focusCategoryAt(pos % columns);
+                            else focusCategoryNearestX(posterChild);
                         }, null, this::loadNextPage)) return true;
             }
             if (cur != null && isDescendant(categoryList, cur)) {
@@ -3694,8 +4123,9 @@ public class MainActivity extends TvActivity {
                 }
                 if (code == KeyEvent.KEYCODE_DPAD_UP) { homeBtn.requestFocus(); return true; }
                 if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    if (pos >= 0) categoryReturnPos = pos;
                     if (filterVisible()) focusFirstFilter();
-                    else if (bannerVisible()) focusBanner();
+                    else if (bannerVisible()) { bannerReturnPosterPos = 0; focusBanner(); }
                     else if (posterAdapter.getItemCount() > 0) {
                         // 分类序号不能直接当海报位置：抖音是第 7 个分类（序号 6），
                         // 6 列海报墙里位置 6 已是第二行，按↓会跳过第一行。
@@ -3716,11 +4146,11 @@ public class MainActivity extends TvActivity {
                 }
                 if (v != null) pos = filterList.getChildAdapterPosition(v);
                 if (code == KeyEvent.KEYCODE_DPAD_UP) {
-                    focusFirstCategory();
+                    focusCategoryNearestX(cur);
                     return true;
                 }
                 if (code == KeyEvent.KEYCODE_DPAD_DOWN) {
-                    if (bannerVisible()) focusBanner();
+                    if (bannerVisible()) { bannerReturnPosterPos = 0; focusBanner(); }
                     else if (posterAdapter.getItemCount() > 0) focusPoster(0);
                     return true;
                 }
@@ -3825,20 +4255,6 @@ public class MainActivity extends TvActivity {
         return Math.min(Math.max(col, 0), firstRow - 1);
     }
 
-    /** 海报第一行上键：回分类行同列那颗，没有分类回站源。 */
-    private void focusCategoryAt(int col) {
-        if (categories.isEmpty()) { sourceBtn.requestFocus(); return; }
-        int pos = Math.min(Math.max(col, 0), categories.size() - 1);
-        RecyclerView.ViewHolder vh = categoryList.findViewHolderForAdapterPosition(pos);
-        if (vh != null) { vh.itemView.requestFocus(); return; }
-        categoryList.scrollToPosition(pos);
-        categoryList.post(() -> {
-            RecyclerView.ViewHolder v2 = categoryList.findViewHolderForAdapterPosition(pos);
-            if (v2 != null) v2.itemView.requestFocus();
-            else sourceBtn.requestFocus();
-        });
-    }
-
     private void loadNextPage() {
         if (!loadingList && page < pageCount) loadPage(page + 1, false);
     }
@@ -3909,6 +4325,29 @@ public class MainActivity extends TvActivity {
             if (oldPos >= 0) notifyItemChanged(oldPos);
             notifyItemChanged(pos);
             updateFilterBar();
+            // 各分类快照秒出：先铺该分类上次第一页，后台拉最新替换；
+            // 拉失败/空返回时 onListResult 保留已铺快照不清墙。
+            // 带筛选选择的分类不铺默认快照（样子对不上）。
+            MovieSort.SortData target = categories.get(pos);
+            boolean defaultFilter = target.filterSelect == null
+                    || target.filterSelect.isEmpty();
+            if (defaultFilter
+                    && Prefs.bool("kp_cache_home_instant", true)) {
+                List<Movie.Video> snap = categorySnapshots.get(
+                        categorySnapshotKey(Hawk.get(HawkConfig.API_URL, ""),
+                                sourceKey, target.id));
+                if (snap != null && !snap.isEmpty()
+                        && !target.id.equals(postersCategoryId)) {
+                    posterAdapter.setItems(new ArrayList<>(snap));
+                    postersCategoryId = target.id;
+                    shownContentSourceKey = sourceKey;
+                    page = 1;
+                    pageCount = 1;
+                    heroIndex = 0;
+                    bannerItemKey = "";
+                    if (posterGrid != null) posterGrid.scrollToPosition(0);
+                }
+            }
             loadCurrentCategory();
         }
     }
@@ -3929,7 +4368,12 @@ public class MainActivity extends TvActivity {
             updateBanner();
             if (park) posterGrid.post(() -> {
                 // 期间焦点已被用户/其他落焦带走就不抢；还停靠着才落回。
-                if (getCurrentFocus() != posterGrid) return;
+                // 23：放弃时必须解除停靠封锁，旧版直接 return 残留
+                // FOCUS_BLOCK_DESCENDANTS，海报墙再也进不去。
+                if (getCurrentFocus() != posterGrid) {
+                    Ui.releaseGridPark(posterGrid);
+                    return;
+                }
                 int count = getItemCount();
                 if (count > 0) focusPoster(lastPosterPos >= 0
                         ? Math.min(lastPosterPos, count - 1) : 0);
@@ -3966,6 +4410,8 @@ public class MainActivity extends TvActivity {
             lp.setMargins(m, m, m, m);
             card.setLayoutParams(lp);
             FrameLayout frame = new FrameLayout(MainActivity.this);
+            // 海报图方角不戳圆角框：整框按焦点框外圆角裁切
+            clipRound(frame, Ui.cornerDp(10));
             // 焦点在卡片上，ring 是 frame 的子View：frame 必须先复制卡片状态，
             // ring 再复制 frame 的，焦点框才画得出来（只给 ring 开复制时
             // 它复制的是没焦点的 frame，白框永远不显示，真机找不到焦点）。
@@ -4003,7 +4449,7 @@ public class MainActivity extends TvActivity {
                 h.img.requestLayout();
             }
             h.title.setText(v.name == null ? "" : v.name);
-            h.note.setText(v.note == null ? "" : v.note);
+            h.note.setText(stripHtml(v.note)); // 备注剥 HTML 标签不显源码
             // 同图重绑跳过加载（Ui.loadPoster 内含 picModel 防盗链头处理）
             Ui.loadPoster(MainActivity.this, h.img, v.pic, posterWidth(), posterHeight());
             // 单击直达详情；长按封面拿片名进搜索搜各站源（照现版长按快搜）。

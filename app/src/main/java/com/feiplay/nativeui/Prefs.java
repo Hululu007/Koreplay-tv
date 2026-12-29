@@ -121,11 +121,27 @@ final class Prefs {
     static final String[] CORNER_NAMES = {"方正", "标准", "圆润"};
 
     static JSONObject themeConfig() {
+        String raw = "";
         try {
-            String raw = str("themeConfig", "");
+            raw = str("themeConfig", "");
             if (!raw.trim().isEmpty()) return new JSONObject(raw);
         } catch (Throwable ignored) {}
-        return new JSONObject();
+        // JSON 整体坏了逐项捞回能认的键值，不整份丢
+        JSONObject o = new JSONObject();
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "\"([A-Za-z0-9_]+)\"\\s*:\\s*(\"([^\"]*)\"|(-?\\d+(?:\\.\\d+)?)|(true|false))")
+                    .matcher(raw == null ? "" : raw);
+            while (m.find()) {
+                try {
+                    if (m.group(3) != null) o.put(m.group(1), m.group(3));
+                    else if (m.group(4) != null)
+                        o.put(m.group(1), Double.parseDouble(m.group(4)));
+                    else o.put(m.group(1), Boolean.parseBoolean(m.group(5)));
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return o;
     }
 
     static String themeField(String field, String def) {

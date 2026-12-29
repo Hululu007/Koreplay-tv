@@ -19,6 +19,7 @@ final class RatingMarks {
 
     private static Bitmap sprite;
     private static boolean spriteTried;
+    private static final Bitmap[] cuts = new Bitmap[6]; // 切图缓存不每绑重切
 
     private static int tile(String source) {
         switch (source == null ? "" : source) {
@@ -52,7 +53,8 @@ final class RatingMarks {
             TextView tv = new TextView(c);
             tv.setText("豆");
             tv.setTextColor(Color.WHITE);
-            tv.setTextSize(sizeDp * 0.64f);
+            // 47：徽标字号跟字体档（旧版裸 dp 数当 sp、不跟档）
+            tv.setTextSize(Ui.sp(c, sizeDp * 0.64f));
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setGravity(Gravity.CENTER);
             tv.setIncludeFontPadding(false);
@@ -69,7 +71,11 @@ final class RatingMarks {
         Bitmap sp = t >= 0 ? sprite(c) : null;
         if (sp == null) return null;
         int cell = sp.getHeight();
-        Bitmap cut = Bitmap.createBitmap(sp, t * cell, 0, cell, cell);
+        Bitmap cut = cuts[t];
+        if (cut == null || cut.isRecycled()) {
+            cut = Bitmap.createBitmap(sp, t * cell, 0, cell, cell);
+            cuts[t] = cut;
+        }
         ImageView iv = new ImageView(c);
         iv.setImageBitmap(cut);
         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);

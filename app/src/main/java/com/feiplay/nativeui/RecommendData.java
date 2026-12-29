@@ -11,9 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /**
@@ -329,9 +327,9 @@ final class RecommendData {
             if (p == null) return null;
             if (p.items.size() > pageSize)
                 p.items = new ArrayList<>(p.items.subList(0, pageSize));
-            if (withLogo && tmdbReady()) enrichArt(p.items, 8);
+            if (withLogo && tmdbReady()) enrichArt(p.items, Ui.lite32() ? 4 : 8);
             else if (tmdbReady() && (shelf.style == STYLE_STILL))
-                enrichArt(p.items, 8);
+                enrichArt(p.items, Ui.lite32() ? 4 : 8);
             return p;
         } catch (Throwable e) {
             return null;
@@ -498,11 +496,48 @@ final class RecommendData {
     }
 
     // ---------- TMDB 素材补齐：无字横图 + 中文 logo（照 A enrich） ----------
-    private static final ExecutorService POOL = Executors.newFixedThreadPool(6);
-    private static final Map<String, Item> MATCH_CACHE = new ConcurrentHashMap<>();
+    // 补图池队列有界：旧版固定池+无界队列，多货架同时补图全堆队列；
+    // 满了在调用线程直接跑（背压），不丢补图也不无限堆。
+    private static final ExecutorService POOL =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    Ui.lite32() ? 2 : 6, Ui.lite32() ? 2 : 6,
+                    30, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(
+                            Ui.lite32() ? 24 : 48),
+                    r -> {
+                        Thread t = new Thread(r, "recommend-enrich");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+    // 24：匹配缓存有界 LRU+7 天过期+存快照副本。旧版无界
+    // ConcurrentHashMap 存可变 Item 本体，永不过期且后续补图
+    // 字段修改串到缓存/其他货架。
+    private static final int MATCH_MAX = Ui.lite32() ? 120 : 300;
+    private static final long MATCH_TTL_MS = 7L * 24 * 3600 * 1000;
+    private static final Map<String, Object[]> MATCH_CACHE =
+            new LinkedHashMap<String, Object[]>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(
+                        Map.Entry<String, Object[]> e) {
+                    return size() > MATCH_MAX;
+                }
+            };
+
+    private static Item copyItem(Item it) {
+        Item c = new Item();
+        c.id = it.id; c.doubanId = it.doubanId; c.type = it.type;
+        c.title = it.title; c.year = it.year; c.poster = it.poster;
+        c.backdrop = it.backdrop; c.logo = it.logo; c.genre = it.genre;
+        c.sub = it.sub; c.episodes = it.episodes; c.desc = it.desc;
+        c.tmdbId = it.tmdbId; c.rating = it.rating;
+        c.doubanRating = it.doubanRating;
+        return c;
+    }
 
     /** 强制刷新时清 TMDB 匹配缓存，否则「刷新」仍吃旧匹配结果等于没刷。 */
-    static void clearMatchCache() { MATCH_CACHE.clear(); }
+    static void clearMatchCache() {
+        synchronized (MATCH_CACHE) { MATCH_CACHE.clear(); }
+    }
 
     private static void enrichArt(List<Item> items, int limit) {
         List<Future<?>> futures = new ArrayList<>();
@@ -514,14 +549,32 @@ final class RecommendData {
             }));
         }
         for (Future<?> f : futures) {
-            try { f.get(); } catch (Throwable ignored) {}
+            try {
+                f.get(25, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Throwable ignored) {
+                f.cancel(true); // 超时取消，不让一处挂死拖住整页
+            }
         }
     }
 
     private static void enrichOne(Item it) throws Exception {
         if (it.tmdbId <= 0) {
             String cacheKey = it.type + "|" + it.title + "|" + it.year;
-            Item cached = MATCH_CACHE.get(cacheKey);
+            Item cached = null;
+            synchronized (MATCH_CACHE) {
+                Object[] entry = MATCH_CACHE.get(cacheKey);
+                if (entry != null) {
+                    if (System.currentTimeMillis() - (Long) entry[0]
+                            < MATCH_TTL_MS) {
+                        cached = copyItem((Item) entry[1]);
+                    } else {
+                        MATCH_CACHE.remove(cacheKey); // 过期不吃旧匹配
+                    }
+                }
+            }
             if (cached != null) {
                 it.tmdbId = cached.tmdbId;
                 if (it.poster.isEmpty()) it.poster = cached.poster;
@@ -557,7 +610,10 @@ final class RecommendData {
             it.backdrop = matched.backdrop;
             if (it.genre.isEmpty()) it.genre = matched.genre;
             if (it.desc.isEmpty()) it.desc = matched.desc;
-            MATCH_CACHE.put(cacheKey, it);
+            synchronized (MATCH_CACHE) {
+                MATCH_CACHE.put(cacheKey, new Object[]{
+                        System.currentTimeMillis(), copyItem(it)});
+            }
         }
         if (it.tmdbId > 0 && it.logo.isEmpty()) {
             String mt = it.isMovie() ? "movie" : "tv";
