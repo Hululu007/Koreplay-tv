@@ -1,5 +1,7 @@
 package com.github.tvbox.osc.api;
 
+import com.github.tvbox.osc.util.BoundedBody;
+
 import static com.github.tvbox.osc.util.RegexUtils.getPattern;
 
 import android.app.Activity;
@@ -127,9 +129,20 @@ public class ApiConfig {
     }
     private final Gson gson;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService configLoadExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService jarLoadExecutor = Executors.newSingleThreadExecutor();
-    private final ExecutorService danmuSearchExecutor = Executors.newSingleThreadExecutor();
+    // 单线程保顺序，队列封顶：快速切接口攒的旧任务丢最旧，不无限排队
+    private final ExecutorService configLoadExecutor = boundedSingle("config-load");
+    private final ExecutorService jarLoadExecutor = boundedSingle("jar-load");
+    private final ExecutorService danmuSearchExecutor = boundedSingle("danmu-search");
+
+    private static ExecutorService boundedSingle(String name) {
+        return new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+                new java.util.concurrent.ArrayBlockingQueue<>(8), r -> {
+                    Thread thread = new Thread(r, name);
+                    thread.setDaemon(true);
+                    return thread;
+                }, new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+    }
     private final Set<String> warmedSearchSpiderKeys = new HashSet<>();
     // 切换接口迟钝根因之一：旧接口的配置拉取/jar 下载占着单线程队列，
     // 新接口只能排队等它超时。代次号 + 可取消 Call：新切换直接取消旧请求，
@@ -246,6 +259,10 @@ public class ApiConfig {
             callback.error("-1");
             return;
         }
+        if (isNodeConfigUrl(apiUrl)) {
+            callback.error("不支持猫源接口，请换普通接口");
+            return;
+        }
         // The script catalog is regenerated at the same URL whenever custom sources change.
         final boolean allowCachedConfig = !LocalConfigSources.SCRIPT_CATALOG_URL.equals(apiUrl)
                 && !LocalConfigSources.isManaged(App.getInstance(), apiUrl);
@@ -354,6 +371,27 @@ public class ApiConfig {
      * 本地缓存，不再等一次配置网络往返。只补缺失缓存、只走 http、
      * 异步 enqueue 不占 configLoadExecutor 单线程队列，失败静默。
      */
+    private static final java.util.regex.Pattern URL_AUTH_PATTERN =
+            java.util.regex.Pattern.compile("^(https?)://([^/@]+)@",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /** 带账号地址（user:pass@host）拉取必须带 Authorization，OkHttp 不会自动带。 */
+    private static okhttp3.Request.Builder authRequest(String url) {
+        okhttp3.Request.Builder b = new okhttp3.Request.Builder();
+        if (url == null) return b;
+        java.util.regex.Matcher m = URL_AUTH_PATTERN.matcher(url.trim());
+        if (m.find()) {
+            try {
+                String credentials = java.net.URLDecoder.decode(m.group(2), "UTF-8");
+                b.header("Authorization", "Basic " + Base64.encodeToString(
+                        credentials.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                        Base64.NO_WRAP));
+            } catch (Throwable ignored) {}
+            return b.url(m.replaceFirst("$1://"));
+        }
+        return b.url(url);
+    }
+
     public void prefetchConfig(String url) {
         if (url == null) return;
         final String apiUrl = url.trim();
@@ -367,7 +405,7 @@ public class ApiConfig {
         try {
             okhttp3.OkHttpClient client = OkGoHelper.getDefaultClient();
             if (client == null) client = com.github.catvod.net.OkHttp.client();
-            okhttp3.Request request = new okhttp3.Request.Builder().url(apiUrl).build();
+            okhttp3.Request request = authRequest(apiUrl).build();
             client.newCall(request).enqueue(new okhttp3.Callback() {
                 @Override public void onFailure(okhttp3.Call call, java.io.IOException e) {
                     prefetchingConfigs.remove(apiUrl);
@@ -375,7 +413,7 @@ public class ApiConfig {
                 @Override public void onResponse(okhttp3.Call call, okhttp3.Response response) {
                     try {
                         if (response.isSuccessful() && response.body() != null) {
-                            String body = response.body().string();
+                            String body = BoundedBody.string(response.body());
                             String result = fixContentPath(apiUrl, FindResult(body, null));
                             // 强校验再落缓存：旧版只验含 "{"，错误页/半截 JSON
                             // 也写进缓存，切换时命中坏缓存反而更慢/失败。
@@ -432,6 +470,10 @@ public class ApiConfig {
         }
         if (apiUrl.isEmpty()) {
             callback.error("-1");
+            return;
+        }
+        if (isNodeConfigUrl(apiUrl)) {
+            callback.error("不支持猫源接口，请换普通直播接口");
             return;
         }
         final String liveApiUrl = apiUrl;
@@ -619,8 +661,7 @@ public class ApiConfig {
                 okhttp3.Response response = null;
                 okhttp3.Call call = null;
                 try {
-                    okhttp3.Request.Builder requestBuilder = new okhttp3.Request.Builder()
-                            .url(requestUrl)
+                    okhttp3.Request.Builder requestBuilder = authRequest(requestUrl)
                             .header("Cache-Control", "no-cache")
                             .header("Pragma", "no-cache");
                     // 手动直播源 UA：顶层正式拉取与探测保存同口径带上，
@@ -652,7 +693,7 @@ public class ApiConfig {
                     } else if (response.body() == null) {
                         error = "empty body";
                     } else {
-                        result = FindResult(response.body().string(), configKey);
+                        result = FindResult(BoundedBody.string(response.body()), configKey);
                         if (apiUrl.startsWith("clan")) {
                             result = clanContentFix(clanToAddress(apiUrl), result);
                         }
@@ -713,8 +754,7 @@ public class ApiConfig {
                     File cacheDir = cache.getParentFile();
                     if (cacheDir != null && !cacheDir.exists()) cacheDir.mkdirs();
                     if (temp.exists()) temp.delete();
-                    okhttp3.Request request = new okhttp3.Request.Builder()
-                            .url(url)
+                    okhttp3.Request request = authRequest(url)
                             .header("User-Agent", userAgent)
                             .header("Cache-Control", "no-cache")
                             .header("Pragma", "no-cache")
@@ -732,8 +772,8 @@ public class ApiConfig {
                     } else if (response.body() == null) {
                         error = "empty body";
                     } else if (isJarInImg) {
-                        String respData = response.body().string();
-                        LOG.i("echo---jar Response: " + respData);
+                        String respData = BoundedBody.string(response.body());
+                        LOG.i("echo---jar Response length: " + (respData == null ? 0 : respData.length()));
                         byte[] imgJar = getImgJar(respData);
                         if (imgJar == null || imgJar.length == 0) {
                             error = "empty img jar";
@@ -750,7 +790,10 @@ public class ApiConfig {
                         outputStream = new FileOutputStream(temp);
                         byte[] buffer = new byte[16384];
                         int bytesRead;
+                        long total = 0;
                         while ((bytesRead = inputStream.read(buffer)) != -1) {
+                            total += bytesRead;
+                            if (total > 128L * 1024 * 1024) throw new IOException("jar 过大");
                             outputStream.write(buffer, 0, bytesRead);
                         }
                         outputStream.flush();
@@ -963,7 +1006,8 @@ public class ApiConfig {
                     apiLines.add(HistoryHelper.buildApiLine(name, url));
                 }
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable th) {
+            LOG.i("echo-api-lines-parse-error " + th.getMessage());
         }
         return apiLines;
     }
@@ -1846,10 +1890,6 @@ public class ApiConfig {
     }
 
     public Spider getCSP(SourceBean sourceBean) {
-        if (nodeSpiderFactory != null && isNodeJsSource(sourceBean)) {
-            currentPyKey = "";
-            return nodeSpiderFactory.create(sourceBean);
-        }
         if (sourceBean.getApi().endsWith(".js") || sourceBean.getApi().contains(".js?")){
             currentPyKey = "";
             return jsLoader().getSpider(sourceBean.getKey(), sourceBean.getApi(), sourceBean.getExt(), sourceBean.getJar());
@@ -1865,128 +1905,12 @@ public class ApiConfig {
         }
     }
 
-    /**
-     * NodeJS 源判定：api 是 node 本地服务的相对路径（/spider/{key}/{type}），
-     * 由 app-mobile 的 NodeJsSpiderService 注入工厂；TV 端不注入，行为不变。
-     */
-    public static boolean isNodeJsSource(SourceBean sourceBean) {
-        String api = sourceBean == null ? "" : sourceBean.getApi();
-        return api.startsWith("/spider/") && !api.contains("://");
-    }
-
-    /** app-mobile 注入的 NodeSpider 工厂（core 不依赖 mobile，反向桥接） */
-    public interface NodeSpiderFactory {
-        Spider create(SourceBean sourceBean);
-    }
-
-    private volatile NodeSpiderFactory nodeSpiderFactory;
-
-    public void setNodeSpiderFactory(NodeSpiderFactory factory) {
-        this.nodeSpiderFactory = factory;
-    }
-
-    /**
-     * 应用 node 服务的 /config（{video:{sites:[]}, read:{sites:[]}, ...}）。
-     * 五组站点按 video/read/comic/music/pan 顺序合成一份列表并整体替换旧配置。
-     */
-    public int applyNodeConfig(String json) {
-        if (json == null || json.trim().isEmpty()) {
-            throw new IllegalArgumentException("node 配置为空");
-        }
-        JsonObject root = JsonParser.parseString(json).getAsJsonObject();
-        JsonObject video = root.has("video") && root.get("video").isJsonObject()
-                ? root.getAsJsonObject("video") : root;
-        LinkedHashMap<String, JsonElement> merged = new LinkedHashMap<>();
-        appendNodeSites(merged, video.get("sites"));
-        appendNodeSites(merged, groupSites(root, "read"));
-        appendNodeSites(merged, groupSites(root, "comic"));
-        appendNodeSites(merged, groupSites(root, "music"));
-        appendNodeSites(merged, groupSites(root, "pan"));
-        if (merged.isEmpty()) {
-            throw new IllegalStateException("接口返回 0 个站点");
-        }
-        JsonArray sites = new JsonArray();
-        for (JsonElement element : merged.values()) {
-            sites.add(element);
-        }
-        JsonObject normalized = new JsonObject();
-        normalized.add("sites", sites);
-        for (String key : new String[]{"parses", "flags", "logo", "spider", "wallpaper", "danmaku", "rules", "ads"}) {
-            if (root.has(key)) {
-                normalized.add(key, root.get(key));
-            }
-        }
-        // Node/猫源自带弹幕常挂在 video 组内（danmaku/danmakuSearchUrl），根上没有时从 video 带入
-        if (TextUtils.isEmpty(danmakuFromConfig(normalized)) && video != root) {
-            String dm = danmakuFromConfig(video);
-            if (!TextUtils.isEmpty(dm)) normalized.addProperty("danmaku", dm);
-        }
-        synchronized (this) {
-            com.github.tvbox.osc.viewmodel.SourceViewModel.clearRuntimeCache();
-            String selected = Hawk.get(HawkConfig.HOME_API, "");
-            resetConfigData();
-            parseJson("node://local", normalized.toString());
-            // Match saved keys with or without the nodejs_ prefix.
-            String selectedKey = selected.startsWith("nodejs_") ? selected.substring(7) : selected;
-            for (SourceBean source : sourceBeanList.values()) {
-                String key = source.getKey();
-                if (!selectedKey.isEmpty() && selectedKey.equals(key.startsWith("nodejs_") ? key.substring(7) : key)) {
-                    setSourceBean(source);
-                    break;
-                }
-            }
-            if (sourceBeanList.isEmpty()) {
-                throw new IllegalStateException("接口站点配置不完整");
-            }
-            return sourceBeanList.size();
-        }
-    }
-
-    private static JsonElement groupSites(JsonObject root, String group) {
-        if (!root.has(group) || !root.get(group).isJsonObject()) {
-            return null;
-        }
-        return root.getAsJsonObject(group).get("sites");
-    }
-
-    private static void appendNodeSites(LinkedHashMap<String, JsonElement> target, JsonElement sites) {
-        if (sites == null || !sites.isJsonArray()) {
-            return;
-        }
-        for (JsonElement element : sites.getAsJsonArray()) {
-            if (!element.isJsonObject()) {
-                continue;
-            }
-            JsonObject obj = element.getAsJsonObject();
-            String key = obj.has("key") && obj.get("key").isJsonPrimitive()
-                    ? obj.get("key").getAsString().trim() : "";
-            if (key.isEmpty() || !obj.has("type") || !obj.has("api")) {
-                continue;
-            }
-            if (!obj.get("type").isJsonPrimitive() || !obj.get("api").isJsonPrimitive()) {
-                continue;
-            }
-            if (obj.has("hide") && obj.get("hide").isJsonPrimitive() && obj.get("hide").getAsInt() == 1) {
-                // Hidden Node push handlers still serve the home push entry.
-                SourceBean source = new SourceBean();
-                source.setKey(key);
-                source.setApi(obj.get("api").getAsString().trim());
-                source.setPush(DefaultConfig.safeJsonInt(obj, "push", 0));
-                if (!source.isPush()) continue;
-            }
-            target.put(key, obj);
-        }
-    }
-
-    /** 切回普通接口时先摘掉 node 站点，避免加载失败时留着旧列表 */
-    public void clearNodeSites() {
-        synchronized (this) {
-            com.github.tvbox.osc.viewmodel.SourceViewModel.clearRuntimeCache();
-            sourceBeanList.values().removeIf(ApiConfig::isNodeJsSource);
-            if (isNodeJsSource(mHomeSource)) {
-                mHomeSource = null;
-            }
-        }
+    public static boolean isNodeConfigUrl(String url) {
+        if (url == null) return false;
+        String u = url.trim();
+        int q = u.indexOf('?');
+        if (q >= 0) u = u.substring(0, q);
+        return u.endsWith("index.js.md5");
     }
 
     /** 按给定 key 顺序原地重排站点，并刷新搜索源缓存。 */
@@ -2072,7 +1996,7 @@ public class ApiConfig {
                     if (home != null && TextUtils.equals(home.getKey(), source.getKey())) continue;
                     // 同类 Spider 可能通过静态状态保存 ext，不能在后台预热时交替初始化。
                     if (sharedSpiderApis.contains(source.getJar() + "|" + source.getApi())) continue;
-                    if (eligibleCount >= 30) break;
+                    if (eligibleCount >= (android.os.Process.is64Bit() ? 30 : 8)) break;
                     eligibleCount++;
                     String warmKey = source.getKey() + "|" + source.getApi() + "|" + source.getJar() + "|" + source.getExt();
                     synchronized (warmedSearchSpiderKeys) {

@@ -26,7 +26,12 @@ public class JsLoader {
     private static final ConcurrentHashMap<String, Spider> spiderBySite = new ConcurrentHashMap<>();
 
     public static void destroy() {
-        for (Spider spider : spiders.values()){
+        // 快照后销毁并清表，与 clear/getSpider 并发时不留已销毁的缓存
+        java.util.List<Spider> snapshot = new java.util.ArrayList<>(spiders.values());
+        spiders.clear();
+        spiderBySite.clear();
+        classes.clear();
+        for (Spider spider : snapshot) {
             spider.cancelByTag();
             spider.destroy();
         }
@@ -157,6 +162,7 @@ public class JsLoader {
                 return proxyFun.proxyLocal(params);
             }
         } catch (Throwable th) {
+            LOG.i("echo-js-proxy-error " + th.getMessage());
         }
         return null;
     }

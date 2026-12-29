@@ -7,25 +7,19 @@ import androidx.annotation.NonNull;
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.ProxyRule;
-import com.github.tvbox.osc.player.danmu.Parser;
-import com.github.tvbox.osc.picasso.MyOkhttpDownLoader;
 import com.github.tvbox.osc.util.net.OkProxySelector;
 import com.github.tvbox.osc.util.net.ProxyAuthenticator;
-import com.github.tvbox.osc.util.SSL.SSLSocketFactoryCompat;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.lzy.okgo.OkGo;
-import com.lzy.okgo.https.HttpsUtils;
 import com.lzy.okgo.interceptor.HttpLoggingInterceptor;
 import com.lzy.okgo.model.HttpHeaders;
 import com.orhanobut.hawk.Hawk;
-import com.squareup.picasso.Picasso;
 
 import java.io.File;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.security.cert.CertificateException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -39,10 +33,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 
-import javax.net.ssl.SSLSocketFactory;
-import javax.net.ssl.X509TrustManager;
 
 import okhttp3.Cache;
+import okhttp3.ConnectionPool;
+import okhttp3.Dispatcher;
 import okhttp3.Dns;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -133,15 +127,11 @@ public class OkGoHelper {
         builder.proxyAuthenticator(proxyAuthenticator());
 
 
-        try {
-            setOkHttpSsl(builder);
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
-
-//        builder.dns(dnsOverHttps);
+        // 证书：从默认客户端派生时已继承严格+降级拦截器；无默认客户端时自加一份
+        Object[] sslFallback = base == null ? addSslFallback(builder) : null;
         builder.dns(new CustomDns());
-        ItvClient=builder.build();
+        ItvClient = builder.build();
+        if (sslFallback != null) bindSslFallback(ItvClient, sslFallback);
 
         if (com.github.tvbox.osc.security.ExecutionGuard.available("media3")) {
             ExoMediaSourceHelper.getInstance(App.getInstance()).setOkClient(ItvClient);
@@ -231,12 +221,9 @@ public class OkGoHelper {
             loggingInterceptor.setColorLevel(Level.OFF);
         }
         builder.addInterceptor(loggingInterceptor);
-        try {
-            setOkHttpSsl(builder);
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
-        builder.cache(new Cache(new File(App.getInstance().getCacheDir().getAbsolutePath(), "dohcache"), 100 * 1024 * 1024));
+        // DoH 端点是正规服务，证书严格校验不降级
+        builder.connectionPool(new ConnectionPool(1, 1, TimeUnit.MINUTES));
+        builder.cache(new Cache(new File(App.getInstance().getCacheDir().getAbsolutePath(), "dohcache"), 10 * 1024 * 1024));
         OkHttpClient dohClient = builder.build();
         String dohUrl = getDohUrl(Hawk.get(HawkConfig.DOH_URL, 0));
 //        if (!dohUrl.isEmpty()) is_doh = true;
@@ -330,7 +317,7 @@ public class OkGoHelper {
     static OkHttpClient defaultClient = null;
     static OkHttpClient noRedirectClient = null;
 
-    // 启动优化：三个 OkHttpClient + Picasso + DoH 解析不在 Application.onCreate
+    // 启动优化：OkHttpClient + DoH 解析不在 Application.onCreate
     // 主线程同步做（弱电视上拖首帧）。后台线程初始化，真正取 client 时
     // ensureInit 等它完成，语义与同步 init 一致，不会拿到 null。
     private static volatile boolean initDone = false;
@@ -637,16 +624,12 @@ public class OkGoHelper {
                     throw new java.io.IOException("HTTP " + code);
                 }
                 okhttp3.ResponseBody body = resp.body();
-                byte[] bytes = body == null ? null : body.bytes();
+                byte[] bytes = body == null ? null : BoundedBody.bytes(body);
                 if (bytes != null && bytes.length > 2
                         && (bytes[0] & 0xFF) == 0x1F && (bytes[1] & 0xFF) == 0x8B) {
                     try (java.util.zip.GZIPInputStream gz = new java.util.zip.GZIPInputStream(
                             new java.io.ByteArrayInputStream(bytes))) {
-                        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
-                        byte[] buf = new byte[8192];
-                        int n;
-                        while ((n = gz.read(buf)) > 0) out.write(buf, 0, n);
-                        bytes = out.toByteArray();
+                        bytes = BoundedBody.read(gz, BoundedBody.MAX_TEXT_BYTES);
                     }
                 }
                 String text = bytes == null ? null
@@ -668,6 +651,13 @@ public class OkGoHelper {
         initDnsOverHttps();
 
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
+        // 连接封顶：空闲连接只留 3 条 2 分钟，并发请求封顶 24/单站 4，
+        // 星河封面多域名时不攒一堆连接和线程吃堆（192MB 盒子爆满崩）。
+        builder.connectionPool(new ConnectionPool(3, 2, TimeUnit.MINUTES));
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(24);
+        dispatcher.setMaxRequestsPerHost(4);
+        builder.dispatcher(dispatcher);
         HttpLoggingInterceptor loggingInterceptor = new HttpLoggingInterceptor("OkGo");
 
         if (Hawk.get(HawkConfig.DEBUG_OPEN, false)) {
@@ -689,25 +679,29 @@ public class OkGoHelper {
         builder.dns(new CustomDns());
         builder.proxySelector(proxySelector());
         builder.proxyAuthenticator(proxyAuthenticator());
-        try {
-            setOkHttpSsl(builder);
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
+        Object[] sslFallback = addSslFallback(builder);
 
         HttpHeaders.setUserAgent(Version.userAgent());
 
         OkHttpClient okHttpClient = builder.build();
+        bindSslFallback(okHttpClient, sslFallback);
         OkGo.getInstance().setOkHttpClient(okHttpClient);
 
         defaultClient = okHttpClient;
 
+        // 不重定向客户端与默认共用连接池/调度器，不再各攒一份；
+        // 降级拦截器换一份自己的，孪生客户端也保持不重定向
+        builder.connectionPool(okHttpClient.connectionPool());
+        builder.dispatcher(okHttpClient.dispatcher());
         builder.followRedirects(false);
         builder.followSslRedirects(false);
+        builder.interceptors().remove((okhttp3.Interceptor) sslFallback[0]);
+        Object[] noRedirectFallback = addSslFallback(builder);
         noRedirectClient = builder.build();
+        bindSslFallback(noRedirectClient, noRedirectFallback);
 
         initExoOkHttpClient();
-        initPicasso(okHttpClient);
+        // 图片库界面没在用，不开机初始化占内存；jar 源真用到时它自己建单例。
         initDone = true;
     }
 
@@ -715,6 +709,13 @@ public class OkGoHelper {
         initDnsOverHttps();
 
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
+        // 连接封顶：空闲连接只留 3 条 2 分钟，并发请求封顶 24/单站 4，
+        // 星河封面多域名时不攒一堆连接和线程吃堆（192MB 盒子爆满崩）。
+        builder.connectionPool(new ConnectionPool(3, 2, TimeUnit.MINUTES));
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(24);
+        dispatcher.setMaxRequestsPerHost(4);
+        builder.dispatcher(dispatcher);
         HttpLoggingInterceptor loggingInterceptor = new HttpLoggingInterceptor("OkGo");
 
         if (Hawk.get(HawkConfig.DEBUG_OPEN, false)) {
@@ -734,61 +735,48 @@ public class OkGoHelper {
         builder.dns(new CustomDns());
         builder.proxySelector(proxySelector());
         builder.proxyAuthenticator(proxyAuthenticator());
-        try {
-            setOkHttpSsl(builder);
-        } catch (Throwable th) {
-            th.printStackTrace();
-        }
+        Object[] sslFallback = addSslFallback(builder);
 
         HttpHeaders.setUserAgent(Version.userAgent());
 
         OkHttpClient okHttpClient = builder.build();
+        bindSslFallback(okHttpClient, sslFallback);
         OkGo.getInstance().setOkHttpClient(okHttpClient);
 
         defaultClient = okHttpClient;
 
+        // 不重定向客户端与默认共用连接池/调度器，不再各攒一份；
+        // 降级拦截器换一份自己的，孪生客户端也保持不重定向
+        builder.connectionPool(okHttpClient.connectionPool());
+        builder.dispatcher(okHttpClient.dispatcher());
         builder.followRedirects(false);
         builder.followSslRedirects(false);
+        builder.interceptors().remove((okhttp3.Interceptor) sslFallback[0]);
+        Object[] noRedirectFallback = addSslFallback(builder);
         noRedirectClient = builder.build();
+        bindSslFallback(noRedirectClient, noRedirectFallback);
 
         initExoOkHttpClient();
-        Parser.resetHttpClient();
         com.github.catvod.net.OkHttp.resetClient();
     }
 
-    static void initPicasso(OkHttpClient client) {
-        client.dispatcher().setMaxRequestsPerHost(10);
-        MyOkhttpDownLoader downloader = new MyOkhttpDownLoader(client);
-        Picasso picasso = new Picasso.Builder(App.getInstance())
-                .downloader(downloader)
-                .defaultBitmapConfig(Bitmap.Config.RGB_565)
-                .build();
-        Picasso.setSingletonInstance(picasso);
+
+    /**
+     * 证书严格校验 + 坏证书降级：builder 建严格客户端，证书失败时
+     * SslCompat 拦截器用信任所有证书的孪生客户端重试一次。
+     * 返回 [拦截器, 孪生引用]，build 后调 bindSslFallback 绑定。
+     */
+    private static Object[] addSslFallback(OkHttpClient.Builder builder) {
+        java.util.concurrent.atomic.AtomicReference<OkHttpClient> twin =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        okhttp3.Interceptor fallback = SslCompat.fallbackInterceptor(twin);
+        builder.addInterceptor(fallback);
+        return new Object[]{fallback, twin};
     }
 
-    private static synchronized void setOkHttpSsl(OkHttpClient.Builder builder) {
-        try {
-            // 自定义一个信任所有证书的TrustManager，添加SSLSocketFactory的时候要用到
-            final X509TrustManager trustAllCert =
-                    new X509TrustManager() {
-                        @Override
-                        public void checkClientTrusted(java.security.cert.X509Certificate[] chain, String authType) throws CertificateException {
-                        }
-
-                        @Override
-                        public void checkServerTrusted(java.security.cert.X509Certificate[] chain, String authType) throws CertificateException {
-                        }
-
-                        @Override
-                        public java.security.cert.X509Certificate[] getAcceptedIssuers() {
-                            return new java.security.cert.X509Certificate[]{};
-                        }
-                    };
-            final SSLSocketFactory sslSocketFactory = new SSLSocketFactoryCompat(trustAllCert);
-            builder.sslSocketFactory(sslSocketFactory, trustAllCert);
-            builder.hostnameVerifier(HttpsUtils.UnSafeHostnameVerifier);
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
+    @SuppressWarnings("unchecked")
+    private static void bindSslFallback(OkHttpClient client, Object[] fallback) {
+        SslCompat.bindUnsafeTwin(client, (okhttp3.Interceptor) fallback[0],
+                (java.util.concurrent.atomic.AtomicReference<OkHttpClient>) fallback[1]);
     }
 }
