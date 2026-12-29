@@ -48,5 +48,5 @@ dependencies {
         media3Api project(':mobile-' + module)
     }
     media3Api project(':mobile-media3-decoder-ffmpeg')
-    api 'xyz.doikki.android.dkplayer:dkplayer-ui:3.3.5'
+    // dkplayer-ui 已删：手势/旋转控制层电视不用，本地只留 EXO 内核
 }

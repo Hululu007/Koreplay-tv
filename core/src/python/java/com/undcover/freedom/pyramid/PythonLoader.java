@@ -41,21 +41,26 @@ public class PythonLoader {
     private final ConcurrentHashMap<String, Spider> spiders = new ConcurrentHashMap<>();
     private static PythonLoader sInstance;
     private Application app;
-    private final HashMap<String, JSONObject> siteMap;
+    private final ConcurrentHashMap<String, JSONObject> siteMap;
     Python pyInstance;
     PyObject pyApp;
     Python.Platform androidPlatform;
 
     public PythonLoader() {
-        siteMap = new HashMap<>();
+        siteMap = new ConcurrentHashMap<>();
     }
 
+    private final ConcurrentHashMap<String, Object> createLocks = new ConcurrentHashMap<>();
+    private volatile int generation;
+
     public void clear() {
+        generation++;
         for (Spider spider : spiders.values()) {
             spider.destroy();
         }
         spiders.clear();
         siteMap.clear();
+        createLocks.clear();
     }
 
     public static PythonLoader getInstance() {
@@ -162,9 +167,22 @@ public class PythonLoader {
             PyLog.d(key + " :缓存加载成功！");
             return cached;
         }
+        // 同 key 并发只建一个，防重复 init 串状态
+        Object lock = createLocks.computeIfAbsent(cacheKey, k -> new Object());
+        synchronized (lock) {
+            cached = spiders.get(cacheKey);
+            if (cached != null) return cached;
+            return createSpider(key, url, ext, cacheKey);
+        }
+    }
 
-        // 使用ExecutorService来管理线程
-        ExecutorService executor = Executors.newSingleThreadExecutor();
+    private Spider createSpider(String key, String url, String ext, String cacheKey) {
+        int gen = generation;
+        ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "py-init");
+            thread.setDaemon(true);
+            return thread;
+        });
         Future<?> future = null;
         try {
             PythonSpider sp = new PythonSpider(key, cache);
@@ -181,8 +199,11 @@ public class PythonLoader {
             // 等待线程完成，最多30秒
             future.get(30, TimeUnit.SECONDS);
 
-            // 任务成功，缓存并返回
-            if (!sp.isLoadSuccess()) return new SpiderNull();
+            // 任务成功，缓存并返回；期间 clear 过就不复活旧 spider
+            if (!sp.isLoadSuccess() || gen != generation) {
+                sp.destroy();
+                return new SpiderNull();
+            }
             spiders.put(cacheKey, sp);
             return sp;
         } catch (TimeoutException e) {
@@ -195,7 +216,7 @@ public class PythonLoader {
             if (future != null && !future.isDone()) {
                 future.cancel(true);  // 取消任务
             }
-            executor.shutdown();  // 关闭线程池
+            executor.shutdownNow();
         }
         return new SpiderNull();
     }

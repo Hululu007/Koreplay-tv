@@ -54,6 +54,35 @@ public final class ExoMediaSourceHelper {
 
     private ExoMediaSourceHelper(Context context) {
         mAppContext = context.getApplicationContext();
+        cleanLegacyTrailerCache(mAppContext);
+    }
+
+    // 详情预告片功能已删：旧版预告媒体缓存一次性清掉（后台删，不挡播放）。
+    private static volatile boolean legacyTrailerCleaned;
+
+    private static void cleanLegacyTrailerCache(Context context) {
+        if (legacyTrailerCleaned) return;
+        legacyTrailerCleaned = true;
+        Thread thread = new Thread(() -> {
+            try {
+                File dir = new File(context.getNoBackupFilesDir(), "kp_cache/imdb_trailer_media");
+                deleteRecursively(dir);
+                File parent = dir.getParentFile();
+                if (parent != null) parent.delete(); // kp_cache 空了才删得掉
+            } catch (Throwable ignored) {
+            }
+        }, "legacy-trailer-clean");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) deleteRecursively(child);
+        }
+        file.delete();
     }
 
     public static ExoMediaSourceHelper getInstance(Context context) {
@@ -129,15 +158,6 @@ public final class ExoMediaSourceHelper {
                     .createMediaSource(buildMediaItem(contentUri, mediaId, null, null));
         } else if ("rtsp".equals(contentUri.getScheme())) {
             return new RtspMediaSource.Factory().createMediaSource(buildMediaItem(contentUri, mediaId, null, null));
-        }
-        if ("https".equalsIgnoreCase(contentUri.getScheme()) && contentUri.getHost() != null
-                && contentUri.getHost().toLowerCase(Locale.ROOT).endsWith(".media-imdb.com")) {
-            String format = formatHint(headers);
-            boolean offline = ImdbTrailerMediaCache.cacheOnly(contentUri, format);
-            String key = contentType == C.TYPE_OTHER || offline ? ImdbTrailerMediaCache.keyFor(uri, format) : null;
-            if (key != null) {
-                return ImdbTrailerMediaCache.get(mAppContext).mediaSource(key, contentUri, getHttpDataSourceFactory(headers), offline);
-            }
         }
         String preloadKey = preloadKeyHint(headers);
         boolean usePreloadCache = !isCache && contentType != TYPE_ISO
@@ -393,9 +413,13 @@ public final class ExoMediaSourceHelper {
     }
 
     private Cache newCache() {
+        // 通用播放磁盘缓存：64 位 512MB 不变；32 位轻量档减半 256MB
+        // （同下一集预缓存 128→64 的减半口径），LRU 淘汰不变。
+        // 旧缓存超 256MB 时，SimpleCache 初始化载入片段即按 LRU 修剪。
+        long maxBytes = (android.os.Process.is64Bit() ? 512L : 256L) * 1024 * 1024;
         return new SimpleCache(
                 new File(externalCacheDir(), "exo-video-cache"),//缓存目录
-                new LeastRecentlyUsedCacheEvictor(512 * 1024 * 1024),//缓存大小，默认512M，使用LRU算法实现
+                new LeastRecentlyUsedCacheEvictor(maxBytes),
                 new StandaloneDatabaseProvider(mAppContext));
     }
 
